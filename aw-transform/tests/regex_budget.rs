@@ -16,6 +16,19 @@ fn rejects_oversized_compiled_rules_with_all_matching_options() {
 }
 
 #[test]
+fn rejects_oversized_compiled_field_rules() {
+    for ignore_case in [false, true] {
+        let fields = [("title".to_owned(), "a{200000}z".to_owned())]
+            .into_iter()
+            .collect();
+        assert!(
+            RegexRule::from_fields(fields, ignore_case).is_err(),
+            "accepted oversized field regex: ignore_case={ignore_case}"
+        );
+    }
+}
+
+#[test]
 fn ordinary_and_fancy_rules_still_compile_and_match() {
     for (pattern, text) in [
         ("^(editor|terminal)$", "terminal"),

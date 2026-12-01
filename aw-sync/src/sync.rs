@@ -250,6 +250,9 @@ fn close_opened_datastores(
 #[allow(dead_code)]
 pub fn list_buckets(client: &AwClient) -> Result<(), Box<dyn Error>> {
     let sync_directory = crate::dirs::get_sync_dir().map_err(|_| "Could not get sync dir")?;
+    // The configured root may be a user-owned symlink; resolve it here so
+    // `setup_local_remote` only rejects links *under* it, where peers write.
+    let sync_directory = fs::canonicalize(&sync_directory)?;
     let sync_directory = sync_directory.as_path();
     let info = client.get_info()?;
 
@@ -282,7 +285,18 @@ fn maybe_setup_local_remote(
     mode: SyncMode,
 ) -> Result<Option<Datastore>, Box<dyn Error>> {
     if mode == SyncMode::Push || mode == SyncMode::Both {
-        Ok(Some(setup_local_remote(path, device_id)?))
+        // A push stages through `{root}/{hostname}`, which `push_sync_dir` has
+        // already resolved and lstat-checked; it must not be re-resolved here,
+        // because `canonicalize` would follow a peer-planted link at that last
+        // component and turn its target into the trusted base. `Both` comes
+        // from the daemon, where the path is the configured sync root itself
+        // and *is* allowed to be a user-owned symlink.
+        let resolved = if mode == SyncMode::Both {
+            fs::canonicalize(path)?
+        } else {
+            path.to_path_buf()
+        };
+        Ok(Some(setup_local_remote(&resolved, device_id)?))
     } else {
         // `get_sync_dir()` is path construction only. Push/Both used to create
         // the root as a side effect of staging; pull-only still needs the root
@@ -296,9 +310,17 @@ fn maybe_setup_local_remote(
 fn setup_local_remote(path: &Path, device_id: &str) -> Result<Datastore, Box<dyn Error>> {
     // FIXME: Don't run twice if already exists
     fs::create_dir_all(path)?;
-    // A user-configured symlinked sync root is fine. Resolve it once so the
-    // checks below only reject links under it, where peers write.
-    let path = fs::canonicalize(path)?;
+    // A user-configured symlinked sync root is fine, and callers that pass the
+    // root resolve it before calling. Resolve the *parent* only and reject a
+    // link at the final component: `canonicalize` on the whole path would
+    // follow a link at `path` itself, and for push that component is the
+    // peer-replicated host directory. Laundering it into the resolved base
+    // would hide the redirect from every check below, so push would create and
+    // migrate `sync.db` inside an attacker-chosen directory.
+    let name = path.file_name().ok_or("sync path has no final component")?;
+    let parent = path.parent().ok_or("sync path has no parent")?;
+    let path = fs::canonicalize(parent)?.join(name);
+    refuse_symlink(&path)?;
 
     let remotedir = path.join(device_id);
     refuse_symlink(&remotedir)?;
@@ -1600,20 +1622,67 @@ mod pull_only_staging_tests {
         let ds = setup_local_remote(&dir, "device-local").unwrap();
 
         // Swap the (now real) device dir for a link to a foreign directory
-        // holding a database of the same name.
+        // holding a database of the same name. The foreign file must be a real
+        // SQLite database: with a non-database fixture the open would fail on
+        // the WAL pragma anyway, so the test could pass without the re-check
+        // ever firing. With a valid database, removing the re-check lets the
+        // open succeed through the link and `unwrap_err` fails.
         let foreign = outside.join("staging").join("sync.db");
         fs::create_dir_all(foreign.parent().unwrap()).unwrap();
-        fs::write(&foreign, b"not an aw-sync database").unwrap();
+        {
+            let conn = rusqlite::Connection::open(&foreign).unwrap();
+            conn.execute_batch("CREATE TABLE moz_places (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
         let before = fs::read(&foreign).unwrap();
         fs::rename(&device_dir, dir.join("device-local-moved")).unwrap();
         std::os::unix::fs::symlink(outside.join("staging"), &device_dir).unwrap();
 
+        // The error must come from the re-check itself, not from SQLite
+        // refusing the foreign file.
         let err = ensure_staging_open(&ds, &device_dir).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
         assert_eq!(fs::read(&foreign).unwrap(), before, "foreign db modified");
+        assert!(!outside.join("staging").join("sync.db-wal").exists());
         ds.close();
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// The host directory is replicated by peers, so a link planted there
+    /// after `push_sync_dir` lstat-checked it must not become the base for the
+    /// staging db. `setup_local_remote` resolves only the parent and rejects a
+    /// link at the final component.
+    #[cfg(unix)]
+    #[test]
+    fn setup_refuses_symlinked_host_dir_planted_after_push_check() {
+        let dir = fs::canonicalize(temp_dir()).unwrap();
+        let outside = fs::canonicalize(temp_dir()).unwrap();
+        let host = dir.join("my-host");
+        std::os::unix::fs::symlink(&outside, &host).unwrap();
+
+        let err = setup_local_remote(&host, "device-local").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A user-configured symlinked sync root stays usable: callers that pass
+    /// the root resolve it first, so only links *under* it are rejected.
+    #[cfg(unix)]
+    #[test]
+    fn setup_allows_symlinked_root_resolved_by_caller() {
+        let dir = fs::canonicalize(temp_dir()).unwrap();
+        let real_root = dir.join("real-root");
+        fs::create_dir(&real_root).unwrap();
+        let root = dir.join("configured-root");
+        std::os::unix::fs::symlink(&real_root, &root).unwrap();
+
+        let resolved = fs::canonicalize(&root).unwrap();
+        let ds = setup_local_remote(&resolved, "device-local").unwrap();
+        ds.close();
+        assert!(real_root.join("device-local").join("sync.db").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A leftover legacy sidecar symlink is never opened or moved when no

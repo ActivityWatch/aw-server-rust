@@ -200,7 +200,8 @@ pub fn sync_run(
     // Push local server buckets to sync folder
     if let Some(ds_local) = &ds_localremote {
         info!("Pushing...");
-        match ensure_staging_open(ds_local)
+        let staging_dir = sync_spec.path.join(device_id);
+        match ensure_staging_open(ds_local, &staging_dir)
             .and_then(|()| sync_datastores(client, ds_local, true, Some(device_id), sync_spec))
         {
             Ok(buckets) => report.pushed = buckets,
@@ -322,10 +323,13 @@ fn setup_local_remote(path: &Path, device_id: &str) -> Result<Datastore, Box<dyn
 /// datastore and report success. Check right before pushing, not at setup:
 /// the first request waits for the staging write lock, which must not hold up
 /// the pull that runs first in `Both` mode.
-fn ensure_staging_open(ds: &Datastore) -> Result<(), String> {
-    ds.get_buckets()
-        .map(|_| ())
-        .map_err(|e| format!("could not open the sync staging database: {e:?}"))
+fn ensure_staging_open(ds: &Datastore, staging_dir: &Path) -> Result<(), String> {
+    ds.get_buckets().map(|_| ()).map_err(|e| {
+        format!(
+            "could not open the sync staging database in {}: {e:?}",
+            staging_dir.display()
+        )
+    })
 }
 
 /// Fail if `path` itself is a symlink; a missing path is fine.
@@ -1533,8 +1537,9 @@ mod pull_only_staging_tests {
         fs::write(device_dir.join("sync.db"), vec![0xABu8; 8192]).unwrap();
 
         let ds = setup_local_remote(&dir, "device-local").unwrap();
-        let err = ensure_staging_open(&ds).unwrap_err();
+        let err = ensure_staging_open(&ds, &device_dir).unwrap_err();
         assert!(err.contains("staging database"), "{err}");
+        assert!(err.contains(&device_dir.display().to_string()), "{err}");
         ds.close();
         let _ = fs::remove_dir_all(&dir);
     }

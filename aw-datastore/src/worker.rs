@@ -367,6 +367,11 @@ impl DatastoreWorker {
             DatastoreMethod::File(path) => {
                 Connection::open(path).expect("Failed to create datastore")
             }
+            DatastoreMethod::FileNoFollow(path) => Connection::open_with_flags(
+                path,
+                OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .expect("Failed to create datastore (symlinked path refused)"),
             DatastoreMethod::FileReadOnly(path) => {
                 open_readonly_connection(path).expect("Failed to open datastore read-only")
             }
@@ -410,7 +415,7 @@ impl DatastoreWorker {
 
         // After the WAL switch: that needs an exclusive lock a concurrent
         // reader would hold up. Encrypted files would need the key; skipped.
-        if let DatastoreMethod::File(path) = &method {
+        if let DatastoreMethod::File(path) | DatastoreMethod::FileNoFollow(path) = &method {
             spawn_integrity_check(path.clone());
         }
 
@@ -891,6 +896,18 @@ impl Datastore {
     ) -> Self {
         let method = DatastoreMethod::File(dbpath);
         Datastore::_new_internal(method, legacy_import_opts)
+    }
+
+    /// Like [`Datastore::new`] (no legacy import), but SQLite refuses to open
+    /// `dbpath` if any component of it is a symlink (`SQLITE_OPEN_NOFOLLOW`).
+    /// The worker then exits and every request fails, so nothing is written
+    /// through the link. Pass a canonicalized path: a symlink anywhere in it,
+    /// including a parent the caller trusts, is refused.
+    pub fn new_nofollow(dbpath: String) -> Self {
+        Datastore::_new_internal(
+            DatastoreMethod::FileNoFollow(dbpath),
+            LegacyImportOptions::default(),
+        )
     }
 
     /// Open an existing database without writing to it.

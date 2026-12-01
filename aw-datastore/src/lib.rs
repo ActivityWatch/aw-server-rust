@@ -35,6 +35,11 @@ pub use self::worker::LegacyImportOptions;
 pub enum DatastoreMethod {
     Memory(),
     File(String),
+    /// Like `File`, but opened with `SQLITE_OPEN_NOFOLLOW`: SQLite refuses the
+    /// open when any component of the path is a symlink. For a database in a
+    /// folder a peer can write to (aw-sync's own staging db); pass a
+    /// canonicalized path.
+    FileNoFollow(String),
     /// Existing file, opened `mode=ro&immutable=1`. Never migrates, never
     /// creates `-wal`/`-shm`. Used by aw-sync when reading a peer's db.
     FileReadOnly(String),
@@ -54,6 +59,7 @@ impl fmt::Debug for DatastoreMethod {
         match self {
             DatastoreMethod::Memory() => write!(f, "Memory()"),
             DatastoreMethod::File(p) => write!(f, "File({p:?})"),
+            DatastoreMethod::FileNoFollow(p) => write!(f, "FileNoFollow({p:?})"),
             DatastoreMethod::FileReadOnly(p) => write!(f, "FileReadOnly({p:?})"),
             DatastoreMethod::FileReader(p) => write!(f, "FileReader({p:?})"),
             #[cfg(any(feature = "encryption", feature = "encryption-vendored"))]

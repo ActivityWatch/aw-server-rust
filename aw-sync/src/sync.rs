@@ -293,6 +293,9 @@ fn maybe_setup_local_remote(
 fn setup_local_remote(path: &Path, device_id: &str) -> Result<Datastore, Box<dyn Error>> {
     // FIXME: Don't run twice if already exists
     fs::create_dir_all(path)?;
+    // A user-configured symlinked sync root is fine. Resolve it once so the
+    // NOFOLLOW open below only rejects links under it, where peers write.
+    let path = fs::canonicalize(path)?;
 
     let remotedir = path.join(device_id);
     refuse_symlink(&remotedir)?;
@@ -305,8 +308,11 @@ fn setup_local_remote(path: &Path, device_id: &str) -> Result<Datastore, Box<dyn
         info!("Creating new database file: {}", dbfile.display());
     }
 
-    let ds_localremote = create_datastore(&dbfile)?;
-    Ok(ds_localremote)
+    // The checks above give a clear error; this open closes the window
+    // between them and SQLite opening the file. SQLite itself opens the
+    // -wal/-journal/-shm sidecars with O_NOFOLLOW.
+    let pathstr = utf8_db_path(&dbfile)?;
+    Ok(Datastore::new_nofollow(pathstr.to_string()))
 }
 
 /// Fail if `path` itself is a symlink; a missing path is fine.
@@ -448,6 +454,7 @@ fn local_staging_db_path(remotedir: &Path) -> Result<PathBuf, Box<dyn Error>> {
 /// here aborts the app on Android, aw-android#220) and rather than lossily
 /// converting it, which would silently open a *different* file than the caller
 /// asked for.
+#[allow(dead_code)] // public lib API (re-exported); the aw-sync binary copy no longer calls it
 pub fn create_datastore(path: &Path) -> Result<Datastore, String> {
     let pathstr = utf8_db_path(path)?;
     Ok(Datastore::new(pathstr.to_string(), false))
@@ -1500,6 +1507,40 @@ mod pull_only_staging_tests {
             fs::create_dir_all(&target).unwrap();
             std::os::unix::fs::symlink(&target, device_dir).unwrap();
         });
+    }
+
+    /// The lstat checks run before SQLite opens the file, so a peer can swap
+    /// in a link between the two. The staging open itself must refuse it,
+    /// whether the db or the device dir is the link.
+    #[cfg(unix)]
+    #[test]
+    fn staging_open_refuses_symlink_swapped_in_after_checks() {
+        for link_dir in [false, true] {
+            let dir = fs::canonicalize(temp_dir()).unwrap();
+            let outside = fs::canonicalize(temp_dir()).unwrap();
+            let foreign = outside.join("sync.db");
+            {
+                let conn = rusqlite::Connection::open(&foreign).unwrap();
+                conn.execute_batch("CREATE TABLE moz_places (id INTEGER PRIMARY KEY);")
+                    .unwrap();
+            }
+            let before = fs::read(&foreign).unwrap();
+            let dbfile = if link_dir {
+                std::os::unix::fs::symlink(&outside, dir.join("device-local")).unwrap();
+                dir.join("device-local").join("sync.db")
+            } else {
+                let link = dir.join("sync.db");
+                std::os::unix::fs::symlink(&foreign, &link).unwrap();
+                link
+            };
+
+            let ds = Datastore::new_nofollow(dbfile.to_str().unwrap().to_string());
+            assert!(ds.get_buckets().is_err(), "link_dir={link_dir}: opened");
+            assert_eq!(fs::read(&foreign).unwrap(), before, "link_dir={link_dir}");
+            assert!(!outside.join("sync.db-wal").exists());
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&outside);
+        }
     }
 
     /// A leftover legacy sidecar symlink is never opened or moved when no

@@ -327,10 +327,21 @@ fn local_staging_db_path(remotedir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let legacy = remotedir.join("test.db");
     let current = remotedir.join("sync.db");
 
-    // Validate both names and all SQLite sidecars before moving anything.
-    // A peer can replicate symlinks here; checking after the rename can strand
-    // committed WAL frames under test.db-wal when sync.db-wal is a symlink.
-    for dbfile in [&legacy, &current] {
+    // Validate the names this run will open or move, with their SQLite
+    // sidecars, before moving anything. A peer can replicate symlinks here;
+    // checking after the rename can strand committed WAL frames under
+    // test.db-wal when sync.db-wal is a symlink. The legacy names only matter
+    // when the migration below will move them: a leftover test.db-* symlink
+    // next to a usable sync.db (or with no test.db at all) is never touched,
+    // so it must not block push.
+    refuse_symlink(&current)?;
+    let migrating = legacy.exists() && !current.exists();
+    let checked: &[&PathBuf] = if migrating {
+        &[&legacy, &current]
+    } else {
+        &[&current]
+    };
+    for dbfile in checked {
         refuse_symlink(dbfile)?;
         for suffix in ["-wal", "-shm", "-journal"] {
             let mut sidecar = dbfile.as_os_str().to_os_string();
@@ -1489,6 +1500,34 @@ mod pull_only_staging_tests {
             fs::create_dir_all(&target).unwrap();
             std::os::unix::fs::symlink(&target, device_dir).unwrap();
         });
+    }
+
+    /// A leftover legacy sidecar symlink is never opened or moved when no
+    /// migration runs, so it must not block push.
+    #[cfg(unix)]
+    #[test]
+    fn push_ignores_symlinked_legacy_sidecar_without_migration() {
+        for with_current in [false, true] {
+            let dir = temp_dir();
+            let device_dir = dir.join("device-local");
+            fs::create_dir_all(&device_dir).unwrap();
+            if with_current {
+                setup_local_remote(&dir, "device-local").unwrap().close();
+            }
+            let foreign = dir.join("foreign");
+            fs::write(&foreign, b"foreign-bytes").unwrap();
+            std::os::unix::fs::symlink(&foreign, device_dir.join("test.db-wal")).unwrap();
+
+            let ds = setup_local_remote(&dir, "device-local")
+                .unwrap_or_else(|e| panic!("with_current={with_current}: {e}"));
+            ds.close();
+            assert_eq!(fs::read(&foreign).unwrap(), b"foreign-bytes");
+            assert!(fs::symlink_metadata(device_dir.join("test.db-wal"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[cfg(unix)]

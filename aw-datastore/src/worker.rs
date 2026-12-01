@@ -89,9 +89,13 @@ fn open_readonly_connection(path: &str) -> rusqlite::Result<Connection> {
 /// Returns the problems found (empty when the database is healthy). A file
 /// too damaged to even prepare the statement is reported as a problem rather
 /// than an error, so callers can tell "corrupt" from "could not check".
-fn quick_check(path: &str) -> rusqlite::Result<Vec<String>> {
+fn quick_check(path: &str, nofollow: bool) -> rusqlite::Result<Vec<String>> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    if nofollow {
+        flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    }
     let run = || -> rusqlite::Result<Vec<String>> {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn = Connection::open_with_flags(path, flags)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut stmt = conn.prepare("PRAGMA quick_check(20)")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -119,12 +123,14 @@ fn quick_check(path: &str) -> rusqlite::Result<Vec<String>> {
 /// gaps, and nothing says why (ActivityWatch/aw-server-rust#467). The check
 /// reads the whole file, so it runs on its own read-only connection in the
 /// background: WAL readers never block the writer.
-fn spawn_integrity_check(path: String) {
+/// `nofollow` reopens with `SQLITE_OPEN_NOFOLLOW`, for a path the writer
+/// opened that way: a link swapped in afterwards must not be read either.
+fn spawn_integrity_check(path: String, nofollow: bool) {
     let spawned = thread::Builder::new()
         .name("aw-datastore-quick-check".to_string())
         .spawn(move || {
             let start = std::time::Instant::now();
-            match quick_check(&path) {
+            match quick_check(&path, nofollow) {
                 Ok(problems) if problems.is_empty() => info!(
                     "Database integrity check (quick_check) passed in {:.2?}",
                     start.elapsed()
@@ -415,8 +421,10 @@ impl DatastoreWorker {
 
         // After the WAL switch: that needs an exclusive lock a concurrent
         // reader would hold up. Encrypted files would need the key; skipped.
-        if let DatastoreMethod::File(path) | DatastoreMethod::FileNoFollow(path) = &method {
-            spawn_integrity_check(path.clone());
+        match &method {
+            DatastoreMethod::File(path) => spawn_integrity_check(path.clone(), false),
+            DatastoreMethod::FileNoFollow(path) => spawn_integrity_check(path.clone(), true),
+            _ => (),
         }
 
         let mut ds = DatastoreInstance::new(&conn, !read_only).unwrap();
@@ -1400,8 +1408,26 @@ mod integrity_tests {
         let path = dir.path().join("fresh.db").to_str().unwrap().to_string();
         let ds = Datastore::new(path.clone(), false);
         ds.force_commit().unwrap();
-        assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
+        assert_eq!(quick_check(&path, false).unwrap(), Vec::<String>::new());
         ds.close();
+    }
+
+    /// The staging db's integrity check must not read through a link that
+    /// was swapped in after the writer's NOFOLLOW open.
+    #[cfg(unix)]
+    #[test]
+    fn quick_check_nofollow_refuses_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.db");
+        Connection::open(&target)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (id INTEGER);")
+            .unwrap();
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link = link.to_str().unwrap();
+        assert_eq!(quick_check(link, false).unwrap(), Vec::<String>::new());
+        assert!(quick_check(link, true).is_err(), "read through the link");
     }
 
     #[test]
@@ -1431,7 +1457,7 @@ mod integrity_tests {
         file.write_all(&[0xAB; 4096 * 4]).unwrap();
         drop(file);
 
-        let problems = quick_check(path.to_str().unwrap()).unwrap();
+        let problems = quick_check(path.to_str().unwrap(), false).unwrap();
         assert!(!problems.is_empty(), "corruption went unreported");
     }
 

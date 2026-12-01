@@ -312,7 +312,18 @@ fn setup_local_remote(path: &Path, device_id: &str) -> Result<Datastore, Box<dyn
     // between them and SQLite opening the file. SQLite itself opens the
     // -wal/-journal/-shm sidecars with O_NOFOLLOW.
     let pathstr = utf8_db_path(&dbfile)?;
-    Ok(Datastore::new_nofollow(pathstr.to_string()))
+    let ds = Datastore::new_nofollow(pathstr.to_string());
+    // The worker opens the file asynchronously and exits if SQLite refuses
+    // it. Surface that now: a push with no matching buckets would otherwise
+    // never touch the datastore and report success.
+    if let Err(e) = ds.get_buckets() {
+        return Err(format!(
+            "could not open sync staging database {}: {e:?}",
+            dbfile.display()
+        )
+        .into());
+    }
+    Ok(ds)
 }
 
 /// Fail if `path` itself is a symlink; a missing path is fine.
@@ -1507,6 +1518,26 @@ mod pull_only_staging_tests {
             fs::create_dir_all(&target).unwrap();
             std::os::unix::fs::symlink(&target, device_dir).unwrap();
         });
+    }
+
+    /// The staging db opens on the worker thread. If SQLite refuses it, setup
+    /// must fail rather than hand back a datastore that a push with no
+    /// matching buckets never touches, reporting success.
+    #[test]
+    fn staging_open_failure_is_returned_by_setup() {
+        let dir = temp_dir();
+        let device_dir = dir.join("device-local");
+        fs::create_dir_all(&device_dir).unwrap();
+        fs::write(device_dir.join("sync.db"), vec![0xABu8; 8192]).unwrap();
+
+        match setup_local_remote(&dir, "device-local") {
+            Ok(ds) => {
+                ds.close();
+                panic!("setup returned a datastore SQLite could not open");
+            }
+            Err(e) => assert!(e.to_string().contains("staging database"), "{e}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The lstat checks run before SQLite opens the file, so a peer can swap

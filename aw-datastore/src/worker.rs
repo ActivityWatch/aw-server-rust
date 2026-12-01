@@ -907,10 +907,14 @@ impl Datastore {
     }
 
     /// Like [`Datastore::new`] (no legacy import), but SQLite refuses to open
-    /// `dbpath` if any component of it is a symlink (`SQLITE_OPEN_NOFOLLOW`).
-    /// The worker then exits and every request fails, so nothing is written
-    /// through the link. Pass a canonicalized path: a symlink anywhere in it,
-    /// including a parent the caller trusts, is refused.
+    /// `dbpath` if the final path component is a symlink
+    /// (`SQLITE_OPEN_NOFOLLOW`). The worker then exits and every request
+    /// fails, so nothing is written through that link.
+    ///
+    /// `O_NOFOLLOW` applies to the last component only. A symlinked *parent*
+    /// directory is followed by the kernel during `open()`, so a caller that
+    /// needs the whole path pinned must canonicalize it and check its parents
+    /// itself — this constructor does not do that.
     pub fn new_nofollow(dbpath: String) -> Self {
         Datastore::_new_internal(
             DatastoreMethod::FileNoFollow(dbpath),

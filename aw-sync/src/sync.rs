@@ -292,6 +292,9 @@ fn maybe_setup_local_remote(
         // from the daemon, where the path is the configured sync root itself
         // and *is* allowed to be a user-owned symlink.
         let resolved = if mode == SyncMode::Both {
+            // `canonicalize` fails on a missing root (fresh install, or the
+            // user deleted the sync folder); staging used to create it.
+            fs::create_dir_all(path)?;
             fs::canonicalize(path)?
         } else {
             path.to_path_buf()
@@ -349,10 +352,13 @@ fn setup_local_remote(path: &Path, device_id: &str) -> Result<Datastore, Box<dyn
 /// the first request waits for the staging write lock, which must not hold up
 /// the pull that runs first in `Both` mode.
 ///
-/// Residual race: the device dir is re-checked here because the NOFOLLOW open
-/// only protects the database filename. A peer that swaps the device dir for a
-/// symlink between this check and the worker's open is still followed, so the
-/// window is narrowed to the thread hand-off rather than closed. Closing it
+/// Residual race: the worker thread opens the database (WAL, migrations) as
+/// soon as `Datastore::new_nofollow` returns, so the real window runs from the
+/// `refuse_symlink` lstat in `setup_local_remote` to that open, and this
+/// re-check cannot narrow it. What it does do is refuse to push through a
+/// device dir that was swapped for a symlink after the open, where the
+/// worker's connection would otherwise keep serving requests from a diverted
+/// path. NOFOLLOW only protects the database filename; closing the window
 /// needs the directory opened with `O_DIRECTORY|O_NOFOLLOW` and the database
 /// opened relative to that handle, which SQLite cannot be handed today
 /// (`sqlite3_open_v2` takes a path and opens `-wal`/`-shm` beside it).
@@ -1479,6 +1485,19 @@ mod pull_only_staging_tests {
     }
 
     #[test]
+    fn both_creates_missing_sync_root_before_resolving_it() {
+        let dir = temp_dir();
+        let root = dir.join("fresh-root");
+        assert!(!root.exists());
+        let ds = maybe_setup_local_remote(&root, "device-local", SyncMode::Both)
+            .unwrap()
+            .expect("Both stages locally");
+        assert!(root.join("device-local").is_dir());
+        ds.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pull_creates_missing_sync_root_without_local_staging() {
         let dir = temp_dir();
         fs::remove_dir_all(&dir).unwrap();
@@ -1620,6 +1639,12 @@ mod pull_only_staging_tests {
         let outside = fs::canonicalize(temp_dir()).unwrap();
         let device_dir = dir.join("device-local");
         let ds = setup_local_remote(&dir, "device-local").unwrap();
+        // The worker opens its database on its own thread. Wait for that open
+        // so the swap below always lands after it: otherwise a slow thread
+        // start (seen on macOS CI) opens the database through the link and
+        // creates `sync.db-wal` in the foreign directory, which is the
+        // documented residual race, not what this test pins.
+        ds.get_buckets().unwrap();
 
         // Swap the (now real) device dir for a link to a foreign directory
         // holding a database of the same name. The foreign file must be a real

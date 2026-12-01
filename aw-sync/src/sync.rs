@@ -200,7 +200,9 @@ pub fn sync_run(
     // Push local server buckets to sync folder
     if let Some(ds_local) = &ds_localremote {
         info!("Pushing...");
-        match sync_datastores(client, ds_local, true, Some(device_id), sync_spec) {
+        match ensure_staging_open(ds_local)
+            .and_then(|()| sync_datastores(client, ds_local, true, Some(device_id), sync_spec))
+        {
             Ok(buckets) => report.pushed = buckets,
             Err(e) => {
                 report.record_push_failure(&e);
@@ -312,18 +314,18 @@ fn setup_local_remote(path: &Path, device_id: &str) -> Result<Datastore, Box<dyn
     // between them and SQLite opening the file. SQLite itself opens the
     // -wal/-journal/-shm sidecars with O_NOFOLLOW.
     let pathstr = utf8_db_path(&dbfile)?;
-    let ds = Datastore::new_nofollow(pathstr.to_string());
-    // The worker opens the file asynchronously and exits if SQLite refuses
-    // it. Surface that now: a push with no matching buckets would otherwise
-    // never touch the datastore and report success.
-    if let Err(e) = ds.get_buckets() {
-        return Err(format!(
-            "could not open sync staging database {}: {e:?}",
-            dbfile.display()
-        )
-        .into());
-    }
-    Ok(ds)
+    Ok(Datastore::new_nofollow(pathstr.to_string()))
+}
+
+/// The staging worker opens its file asynchronously and exits if SQLite
+/// refuses it, so a push with no matching buckets would never touch the
+/// datastore and report success. Check right before pushing, not at setup:
+/// the first request waits for the staging write lock, which must not hold up
+/// the pull that runs first in `Both` mode.
+fn ensure_staging_open(ds: &Datastore) -> Result<(), String> {
+    ds.get_buckets()
+        .map(|_| ())
+        .map_err(|e| format!("could not open the sync staging database: {e:?}"))
 }
 
 /// Fail if `path` itself is a symlink; a missing path is fine.
@@ -1520,23 +1522,20 @@ mod pull_only_staging_tests {
         });
     }
 
-    /// The staging db opens on the worker thread. If SQLite refuses it, setup
-    /// must fail rather than hand back a datastore that a push with no
-    /// matching buckets never touches, reporting success.
+    /// The staging db opens on the worker thread. If SQLite refuses it, the
+    /// push must fail rather than skip a datastore it never touches (no
+    /// matching buckets) and report success.
     #[test]
-    fn staging_open_failure_is_returned_by_setup() {
+    fn staging_open_failure_fails_the_push_check() {
         let dir = temp_dir();
         let device_dir = dir.join("device-local");
         fs::create_dir_all(&device_dir).unwrap();
         fs::write(device_dir.join("sync.db"), vec![0xABu8; 8192]).unwrap();
 
-        match setup_local_remote(&dir, "device-local") {
-            Ok(ds) => {
-                ds.close();
-                panic!("setup returned a datastore SQLite could not open");
-            }
-            Err(e) => assert!(e.to_string().contains("staging database"), "{e}"),
-        }
+        let ds = setup_local_remote(&dir, "device-local").unwrap();
+        let err = ensure_staging_open(&ds).unwrap_err();
+        assert!(err.contains("staging database"), "{err}");
+        ds.close();
         let _ = fs::remove_dir_all(&dir);
     }
 

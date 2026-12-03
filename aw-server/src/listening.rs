@@ -111,7 +111,6 @@ mod tests {
             log_level: rocket::config::LogLevel::Off,
             shutdown: rocket::config::Shutdown {
                 ctrlc: false,
-                signals: Default::default(),
                 ..Default::default()
             },
             ..Default::default()

@@ -31,7 +31,7 @@ impl ListeningPort {
         port != 0 && self.0.load(Ordering::SeqCst) == port
     }
 
-    /// Launch `rocket`, recording its port while it is listening. The record is
+    /// Launch `rocket`, recording its port until shutdown starts. The record is
     /// also cleared when the launch future panics or is dropped.
     pub async fn launch(&'static self, rocket: Rocket<Build>) -> Result<(), Box<rocket::Error>> {
         // Dropped with the launch, so it only ever clears this launch's record:
@@ -59,16 +59,23 @@ struct Record {
 
 struct ClearOnDrop(Arc<Record>);
 
-impl Drop for ClearOnDrop {
-    fn drop(&mut self) {
-        let port = self.0.port.load(Ordering::SeqCst);
+impl Record {
+    fn clear(&self) {
+        // Take this launch's record once: its later drop must not clear a
+        // replacement server that bound the same port during shutdown.
+        let port = self.port.swap(0, Ordering::SeqCst);
         if port != 0 {
             let _ = self
-                .0
                 .target
                 .0
                 .compare_exchange(port, 0, Ordering::SeqCst, Ordering::SeqCst);
         }
+    }
+}
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -79,7 +86,7 @@ impl Fairing for OnLiftoff {
     fn info(&self) -> Info {
         Info {
             name: "Listening port record",
-            kind: Kind::Liftoff,
+            kind: Kind::Liftoff | Kind::Shutdown,
         }
     }
 
@@ -90,6 +97,12 @@ impl Fairing for OnLiftoff {
             self.0.port.store(config.port, Ordering::SeqCst);
             self.0.target.0.store(config.port, Ordering::SeqCst);
         }
+    }
+
+    async fn on_shutdown(&self, _rocket: &Rocket<Orbit>) {
+        // Rocket can release the listener while draining existing connections,
+        // before launch() returns and the drop guard runs.
+        self.0.clear();
     }
 }
 
@@ -168,6 +181,75 @@ mod tests {
             let _ = server.await;
             assert!(!state.is_listening(port));
         });
+    }
+
+    #[test]
+    fn shutdown_clears_ownership_before_launch_returns() {
+        let state = state();
+        rocket::async_test(async {
+            let shutdown_entered = Arc::new(rocket::tokio::sync::Notify::new());
+            let finish_shutdown = Arc::new(rocket::tokio::sync::Notify::new());
+            let (send_shutdown, receive_shutdown) = rocket::tokio::sync::oneshot::channel();
+            let rocket = rocket_on(0)
+                .attach(rocket::fairing::AdHoc::on_liftoff(
+                    "Capture shutdown",
+                    |r| Box::pin(async move { send_shutdown.send(r.shutdown()).unwrap() }),
+                ))
+                .attach(rocket::fairing::AdHoc::on_shutdown("Hold shutdown", {
+                    let entered = shutdown_entered.clone();
+                    let finish = finish_shutdown.clone();
+                    move |_| {
+                        Box::pin(async move {
+                            entered.notify_one();
+                            finish.notified().await;
+                        })
+                    }
+                }));
+            let server = rocket::tokio::spawn(state.launch(rocket));
+            let port = wait_for_port(state).await;
+            receive_shutdown.await.unwrap().notify();
+            rocket::tokio::time::timeout(Duration::from_secs(5), shutdown_entered.notified())
+                .await
+                .unwrap();
+            // Shutdown fairings run concurrently. Allow the ownership fairing
+            // to run while the other one holds launch() open.
+            for _ in 0..100 {
+                if !state.is_listening(port) {
+                    break;
+                }
+                rocket::tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!server.is_finished());
+            assert!(
+                !state.is_listening(port),
+                "shutdown still reports ownership"
+            );
+            finish_shutdown.notify_one();
+            rocket::tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn dropping_shutdown_record_keeps_same_port_replacement() {
+        let state = state();
+        let port = 5600;
+        let record = Arc::new(Record {
+            target: state,
+            port: AtomicU16::new(port),
+        });
+        let guard = ClearOnDrop(record.clone());
+        state.0.store(port, Ordering::SeqCst);
+        record.clear();
+        assert!(!state.is_listening(port));
+
+        // A replacement launches after shutdown clears the old record.
+        state.0.store(port, Ordering::SeqCst);
+        drop(guard);
+        assert!(state.is_listening(port));
     }
 
     #[test]

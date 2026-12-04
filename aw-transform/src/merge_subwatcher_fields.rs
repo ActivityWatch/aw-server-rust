@@ -5,6 +5,9 @@ use chrono::{DateTime, Utc};
 
 use aw_models::Event;
 
+/// (sub, sub_end, clipped start, clipped end) of a sub overlapping one base event.
+type Overlap<'a> = (&'a Event, DateTime<Utc>, DateTime<Utc>, DateTime<Utc>);
+
 /// Split each event in `base_events` on overlapping subwatcher boundaries and
 /// copy the named `keys` from the matching subwatcher event into each
 /// segment's `data`.
@@ -72,7 +75,8 @@ pub fn merge_subwatcher_fields(
             active.remove(&index);
         }
 
-        let mut overlapping: Vec<(&Event, DateTime<Utc>)> = Vec::new();
+        // In ascending sub_sorted order.
+        let mut overlapping: Vec<Overlap> = Vec::new();
         let mut boundaries = vec![base_start, base_end];
         let candidates = active.iter().map(|&i| &sub_sorted[i]).chain(
             sub_sorted[next_sub..]
@@ -86,7 +90,7 @@ pub fn merge_subwatcher_fields(
             let start = sub.timestamp.max(base_start);
             let end = sub_end.min(base_end);
             if start < end {
-                overlapping.push((sub, sub_end));
+                overlapping.push((sub, sub_end, start, end));
                 boundaries.push(start);
                 boundaries.push(end);
             }
@@ -100,31 +104,45 @@ pub fn merge_subwatcher_fields(
         boundaries.sort();
         boundaries.dedup();
 
+        // Sweep the windows once. Every clipped start/end is a boundary, so a sub
+        // covers a window iff it entered at or before its start and has not yet
+        // ended. The newest active sub is the set's maximum: latest start, then
+        // latest end, then (Reverse) the first in input order, as before. This
+        // keeps a window O(log K) instead of a scan of every overlapping sub
+        // (cubic on heavily overlapping input, #925).
+        let mut by_start: Vec<usize> = (0..overlapping.len()).collect();
+        by_start.sort_by_key(|&i| overlapping[i].2);
+        let mut next_start = 0;
+        let mut window_active = BTreeSet::new();
+        let mut window_endings = BinaryHeap::new();
+
         let mut segments: Vec<Event> = Vec::new();
         for window in boundaries.windows(2) {
             let (start, end) = (window[0], window[1]);
 
-            let mut best: Option<(&Event, DateTime<Utc>)> = None;
-            for &(sub, sub_end) in &overlapping {
-                if sub.timestamp.max(start) >= sub_end.min(end) {
-                    continue;
-                }
-                let newer = match best {
-                    None => true,
-                    Some((b, b_end)) => {
-                        sub.timestamp > b.timestamp
-                            || (sub.timestamp == b.timestamp && sub_end > b_end)
-                    }
-                };
-                if newer {
-                    best = Some((sub, sub_end));
-                }
+            while next_start < by_start.len() && overlapping[by_start[next_start]].2 <= start {
+                let i = by_start[next_start];
+                let (sub, sub_end, _, clipped_end) = overlapping[i];
+                window_active.insert((sub.timestamp, sub_end, Reverse(i)));
+                window_endings.push(Reverse((clipped_end, i)));
+                next_start += 1;
             }
+            while let Some(&Reverse((clipped_end, i))) = window_endings.peek() {
+                if clipped_end > start {
+                    break;
+                }
+                window_endings.pop();
+                let (sub, sub_end, _, _) = overlapping[i];
+                window_active.remove(&(sub.timestamp, sub_end, Reverse(i)));
+            }
+            let best = window_active
+                .last()
+                .map(|&(_, _, Reverse(i))| overlapping[i].0);
 
             let mut enriched = base.clone();
             enriched.timestamp = start;
             enriched.duration = end - start;
-            if let Some((sub, _)) = best {
+            if let Some(sub) = best {
                 for key in keys {
                     if let Some(value) = sub.data.get(key) {
                         if conflict == "base_wins" && enriched.data.contains_key(key) {
@@ -382,5 +400,57 @@ mod tests {
         let sub = vec![ev(m(0), m(60), json!({"project": "p"}))];
         let err = merge_subwatcher_fields(base, sub, &keys(&["project"]), "invalid").unwrap_err();
         assert!(err.contains("conflict must be"));
+    }
+
+    #[test]
+    fn test_heavy_overlap_matches_newest_covering_sub() {
+        // Many mutually overlapping subs, with start/end ties (#925). Each output
+        // segment must carry the newest sub covering its start: latest start, then
+        // latest end, then the earliest in input order.
+        let mut seed: u64 = 925;
+        let mut next = |modulo: i64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as i64) % modulo
+        };
+        let sub: Vec<Event> = (0..300)
+            .map(|i| ev(m(next(40)), m(1 + next(30)), json!({"k": format!("v{i}")})))
+            .collect();
+        let base: Vec<Event> = (0..40)
+            .map(|i| {
+                ev(
+                    m(next(50)),
+                    m(1 + next(30)),
+                    json!({"app": format!("a{i}")}),
+                )
+            })
+            .collect();
+        let r =
+            merge_subwatcher_fields(base.clone(), sub.clone(), &keys(&["k"]), "sub_wins").unwrap();
+        assert_eq!(total(&r), total(&base));
+        for seg in &r {
+            let t = seg.timestamp;
+            let mut best: Option<&Event> = None;
+            for s in &sub {
+                if !(s.timestamp <= t && t < s.calculate_endtime()) {
+                    continue;
+                }
+                let newer = match best {
+                    None => true,
+                    Some(b) => {
+                        (s.timestamp, s.calculate_endtime()) > (b.timestamp, b.calculate_endtime())
+                    }
+                };
+                if newer {
+                    best = Some(s);
+                }
+            }
+            assert_eq!(
+                seg.data.get("k"),
+                best.and_then(|b| b.data.get("k")),
+                "at {t}"
+            );
+        }
     }
 }

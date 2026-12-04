@@ -904,8 +904,7 @@ pub fn scan_sync_dir(
         .collect();
 
     if sync_directory.exists() {
-        for child in fs::read_dir(sync_directory)? {
-            let child = child?;
+        for child in fs::read_dir(sync_directory)?.flatten() {
             let path = child.path();
             if path.is_file() {
                 entries.push(file_at_root(path));
@@ -918,8 +917,15 @@ pub fn scan_sync_dir(
             if name.as_ref().is_some_and(|n| known_hosts.contains(n)) {
                 // Host folder already walked by list_remote_dbs. Only pick
                 // leftover 2-level *.db files sitting beside device_id dirs.
-                for file in fs::read_dir(&path)? {
-                    let fp = file?.path();
+                let files = match fs::read_dir(&path) {
+                    Ok(it) => it,
+                    Err(e) => {
+                        entries.push(unreadable_dir(path, &e));
+                        continue;
+                    }
+                };
+                for file in files.flatten() {
+                    let fp = file.path();
                     if fp.is_file()
                         && fp.extension().unwrap_or_else(|| OsStr::new("")) == "db"
                         && !remote_paths.contains(&fp)
@@ -996,6 +1002,24 @@ fn file_at_root(path: PathBuf) -> SyncDirEntry {
     }
 }
 
+/// A directory the scan could not read (permissions, or removed mid-scan).
+///
+/// Listed instead of aborting so `aw-sync status` still reports every other
+/// entry, matching how [`list_remote_dbs`] skips unreadable peers
+/// (ActivityWatch/aw-server-rust#929).
+fn unreadable_dir(path: PathBuf, err: &std::io::Error) -> SyncDirEntry {
+    SyncDirEntry {
+        path,
+        db_path: None,
+        db_size: None,
+        layout: None,
+        kind: SyncEntryKind::Unrecognised,
+        hostname_folder: None,
+        device_id: None,
+        not_visible_to_daemon: Some(format!("cannot read directory: {err}")),
+    }
+}
+
 fn classify_top_dir(
     dir: &Path,
     local_device_id: Option<&str>,
@@ -1004,8 +1028,14 @@ fn classify_top_dir(
     let top_name = file_name_string(dir);
     let mut db_files = Vec::new();
     let mut subdirs = Vec::new();
-    for child in fs::read_dir(dir)? {
-        let child = child?;
+    let children = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) => {
+            entries.push(unreadable_dir(dir.to_path_buf(), &e));
+            return Ok(());
+        }
+    };
+    for child in children.flatten() {
         let path = child.path();
         if path.is_dir() {
             subdirs.push(path);
@@ -1029,8 +1059,15 @@ fn classify_top_dir(
     for sub in &subdirs {
         let device_id = file_name_string(sub);
         let mut sub_dbs = Vec::new();
-        for child in fs::read_dir(sub)? {
-            let path = child?.path();
+        let children = match fs::read_dir(sub) {
+            Ok(it) => it,
+            Err(e) => {
+                entries.push(unreadable_dir(sub.clone(), &e));
+                continue;
+            }
+        };
+        for child in children.flatten() {
+            let path = child.path();
             if path.extension().unwrap_or_else(|| OsStr::new("")) == "db" {
                 sub_dbs.push(path);
             }
@@ -1509,6 +1546,57 @@ mod scan_tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_sync_dir_reports_unreadable_dirs_instead_of_aborting() {
+        // aw-server-rust#929: `aw-sync status` must still list the readable
+        // peers and name the directory it could not read.
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_sync_dir();
+        let good = root.join("host-a").join("dev-a").join("sync.db");
+        touch_db(&good, 16);
+        // Unknown top-level dir (classify_top_dir path).
+        let locked_top = root.join("host-b");
+        fs::create_dir_all(locked_top.join("dev-b")).unwrap();
+        // Device dir inside a 2-level leftover folder (classify_top_dir subdir path).
+        let locked_sub = root.join("host-c").join("dev-c");
+        fs::create_dir_all(&locked_sub).unwrap();
+        for dir in [&locked_top, &locked_sub] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        if fs::read_dir(&locked_top).is_ok() {
+            for dir in [&locked_top, &locked_sub] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let _ = fs::remove_dir_all(&root);
+            eprintln!("skipping: process can read a mode 0o000 directory (running as root?)");
+            return;
+        }
+
+        let res = scan_sync_dir(&root, None);
+
+        for dir in [&locked_top, &locked_sub] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
+        let entries = res.expect("one unreadable directory aborted the whole scan");
+        assert!(entries
+            .iter()
+            .any(|e| e.db_path.as_deref() == Some(good.as_path())));
+        for dir in [&locked_top, &locked_sub] {
+            let entry = entries
+                .iter()
+                .find(|e| &e.path == dir)
+                .unwrap_or_else(|| panic!("no entry for unreadable {dir:?}: {entries:?}"));
+            assert_eq!(entry.kind, SyncEntryKind::Unrecognised);
+            assert!(entry.db_path.is_none());
+            let reason = entry.not_visible_to_daemon.as_deref().unwrap_or("");
+            assert!(reason.starts_with("cannot read directory"), "{reason}");
+        }
     }
 
     #[test]

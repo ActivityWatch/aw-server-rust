@@ -915,8 +915,9 @@ pub fn scan_sync_dir(
             }
             let name = file_name_string(&path);
             if name.as_ref().is_some_and(|n| known_hosts.contains(n)) {
-                // Host folder already walked by list_remote_dbs. Only pick
-                // leftover 2-level *.db files sitting beside device_id dirs.
+                // Host folder already walked by list_remote_dbs. Pick up
+                // leftover 2-level *.db files and unreadable device dirs
+                // skipped by that walk, without duplicating readable peers.
                 let files = match fs::read_dir(&path) {
                     Ok(it) => it,
                     Err(e) => {
@@ -926,7 +927,11 @@ pub fn scan_sync_dir(
                 };
                 for file in files.flatten() {
                     let fp = file.path();
-                    if fp.is_file()
+                    if fp.is_dir() && !is_dot_dir(&fp) {
+                        if let Err(e) = fs::read_dir(&fp) {
+                            entries.push(unreadable_dir(fp, &e));
+                        }
+                    } else if fp.is_file()
                         && fp.extension().unwrap_or_else(|| OsStr::new("")) == "db"
                         && !remote_paths.contains(&fp)
                     {
@@ -1564,12 +1569,16 @@ mod scan_tests {
         // Device dir inside a 2-level leftover folder (classify_top_dir subdir path).
         let locked_sub = root.join("host-c").join("dev-c");
         fs::create_dir_all(&locked_sub).unwrap();
-        for dir in [&locked_top, &locked_sub] {
+        // A readable sibling makes host-a a known host; its unreadable
+        // device directory must still appear in the status overlay.
+        let locked_known = root.join("host-a").join("dev-x");
+        fs::create_dir_all(&locked_known).unwrap();
+        for dir in [&locked_top, &locked_sub, &locked_known] {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
         }
 
         if fs::read_dir(&locked_top).is_ok() {
-            for dir in [&locked_top, &locked_sub] {
+            for dir in [&locked_top, &locked_sub, &locked_known] {
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
             }
             let _ = fs::remove_dir_all(&root);
@@ -1579,7 +1588,7 @@ mod scan_tests {
 
         let res = scan_sync_dir(&root, None);
 
-        for dir in [&locked_top, &locked_sub] {
+        for dir in [&locked_top, &locked_sub, &locked_known] {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let _ = fs::remove_dir_all(&root);
@@ -1587,7 +1596,7 @@ mod scan_tests {
         assert!(entries
             .iter()
             .any(|e| e.db_path.as_deref() == Some(good.as_path())));
-        for dir in [&locked_top, &locked_sub] {
+        for dir in [&locked_top, &locked_sub, &locked_known] {
             let entry = entries
                 .iter()
                 .find(|e| &e.path == dir)

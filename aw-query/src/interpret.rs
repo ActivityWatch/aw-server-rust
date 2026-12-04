@@ -228,7 +228,16 @@ fn interpret_expr(
         If(ifs) => {
             for (cond, block) in ifs {
                 let c = interpret_expr(env, ds, *cond, deadline)?;
-                if c.query_eq(&DataType::Bool(true))? {
+                let c = match c {
+                    DataType::Bool(b) => b,
+                    other => {
+                        return Err(QueryError::InvalidType(format!(
+                            "if condition must be a boolean, got {}",
+                            other.describe()
+                        )))
+                    }
+                };
+                if c {
                     for expr in block {
                         check_deadline(deadline, "the next statement of an if block")?;
                         interpret_expr(env, ds, expr, deadline)?;

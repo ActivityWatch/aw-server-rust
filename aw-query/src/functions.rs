@@ -259,16 +259,16 @@ mod qfunctions {
                     DataType::String(s) => s.as_str(),
                     _ => {
                         return Err(QueryError::InvalidFunctionParameters(format!(
-                            "function contains got second argument {:?}, expected type String",
-                            args[0]
+                            "function contains got second argument {}, expected type String",
+                            args[1].describe()
                         )))
                     }
                 };
                 Ok(DataType::Bool(dict.contains_key(s)))
             }
             _ => Err(QueryError::InvalidFunctionParameters(format!(
-                "function contains got first argument {:?}, expected type List or Dict",
-                args[0]
+                "function contains got first argument {}, expected type List or Dict",
+                args[0].describe()
             ))),
         }
     }
@@ -416,7 +416,8 @@ mod qfunctions {
             DataType::List(events) => events,
             invalid_type => {
                 return Err(QueryError::InvalidFunctionParameters(format!(
-                    "Expected function parameter of type List, got {invalid_type:?}"
+                    "Expected function parameter of type List, got {}",
+                    invalid_type.describe()
                 )))
             }
         };
@@ -430,9 +431,12 @@ mod qfunctions {
                         )
                     })?
                 }
-                invalid_type => return Err(QueryError::InvalidFunctionParameters(format!(
-                    "Expected function parameter of type List of Events, list contains {invalid_type:?}"
-                ))),
+                invalid_type => {
+                    return Err(QueryError::InvalidFunctionParameters(format!(
+                        "Expected function parameter of type List of Events, list contains {}",
+                        invalid_type.describe()
+                    )))
+                }
             }
         }
         // Nanosecond precision, like event durations are serialized. Flooring to milliseconds made

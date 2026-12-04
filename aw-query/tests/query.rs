@@ -514,6 +514,58 @@ mod query_tests {
     }
 
     #[test]
+    fn test_filter_period_intersect_overlapping_events() {
+        use chrono::{DateTime, Utc};
+        use std::str::FromStr;
+
+        let ds = setup_datastore_with_bucket();
+        let mut bucket = ds.get_bucket(BUCKET_ID).unwrap();
+        for id in ["b2", "f"] {
+            bucket.id = id.to_string();
+            bucket.bid = None;
+            ds.create_bucket(&bucket).unwrap();
+        }
+        let t0: DateTime<Utc> = DateTime::from_str("2000-01-01T00:00:00Z").unwrap();
+        let ev = |start: i64, duration: i64, app: &str| Event {
+            id: None,
+            timestamp: t0 + Duration::seconds(start),
+            duration: Duration::seconds(duration),
+            data: json_map! {"app": json!(app)},
+        };
+        ds.insert_events(BUCKET_ID, &[ev(0, 10, "a")]).unwrap();
+        ds.insert_events("b2", &[ev(1, 1, "b")]).unwrap();
+        ds.insert_events("f", &[ev(0, 5, ""), ev(6, 2, "")])
+            .unwrap();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        let code = format!(
+            r#"return filter_period_intersect(concat(query_bucket("{BUCKET_ID}"), query_bucket("b2")), query_bucket("f"));"#
+        );
+        let res: Vec<(i64, i64, String)> = match aw_query::query(&code, &interval, &ds).unwrap() {
+            aw_query::DataType::List(l) => l
+                .into_iter()
+                .map(|e| match e {
+                    aw_query::DataType::Event(e) => (
+                        (e.timestamp - t0).num_seconds(),
+                        e.duration.num_seconds(),
+                        e.data["app"].as_str().unwrap().to_string(),
+                    ),
+                    ref data => panic!("Wrong datatype, {data:?}"),
+                })
+                .collect(),
+            ref data => panic!("Wrong datatype, {data:?}"),
+        };
+        assert_eq!(
+            res,
+            vec![
+                (0, 5, "a".to_string()),
+                (1, 1, "b".to_string()),
+                (6, 2, "a".to_string())
+            ]
+        );
+    }
+
+    #[test]
     fn test_all_functions() {
         let ds = setup_datastore_populated();
         let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();

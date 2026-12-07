@@ -33,7 +33,7 @@ rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 
 # sync-v2 dependencies (optional)
 zstd = { version = "0.14", optional = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = "0.10"
 
 aw-server = { path = "../aw-server" }
 aw-models = { path = "../aw-models" }
@@ -56,4 +56,4 @@ tempfile = "3"
 [features]
 default = ["cli"]
 cli = ["clap", "ctrlc", "dep:rusqlite"]
-sync-v2 = ["dep:zstd", "dep:sha2"]
+sync-v2 = ["dep:zstd"]

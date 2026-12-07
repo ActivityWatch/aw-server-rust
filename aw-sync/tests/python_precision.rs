@@ -78,6 +78,13 @@ impl AccessMethod for PythonDestination {
         AccessMethod::get_event(&self.0, bucket_id, event_id)
     }
 
+    fn get_sync_state(&self, key: &str) -> Result<serde_json::Value, String> {
+        AccessMethod::get_sync_state(&self.0, key)
+    }
+    fn set_sync_state(&self, key: &str, value: &serde_json::Value) -> Result<(), String> {
+        AccessMethod::set_sync_state(&self.0, key, value)
+    }
+
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
         if events.iter().any(|event| event.id.is_some()) && self.1.get() == Some(usize::MAX) {
             self.1.set(None);
@@ -1021,11 +1028,9 @@ fn partial_import_is_reserved_before_new_event_at_its_cut_is_matched() {
     }
 }
 
-// Executable known failure: incremental writes can advance the implicit cursor
-// beyond a failed final replacement. Requires durable retry/checkpoint semantics;
-// do not disguise this as solved by merely reordering the two write operations.
+// Incremental writes can advance the implicit cursor beyond a failed final
+// replacement. Retry must use the persisted cursor, not the newest inserted row.
 #[test]
-#[ignore = "known failure: deferred tail write needs a durable retry checkpoint (PR 938)"]
 fn failed_tail_write_does_not_leave_cursor_beyond_its_edit_window() {
     let (source, dest, timestamp) = setup();
     write(

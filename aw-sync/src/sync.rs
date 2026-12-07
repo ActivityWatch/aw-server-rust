@@ -21,6 +21,7 @@ use aw_datastore::{Datastore, DatastoreError};
 use aw_models::{Bucket, Event};
 
 use crate::accessmethod::AccessMethod;
+use crate::checkpoint::{self, Checkpoint};
 use crate::report::{BucketReport, PeerReport};
 use crate::util::{
     find_remotes_nonlocal_selection, list_remote_dbs, select_remote_dbs_detailed, RemoteDb,
@@ -923,7 +924,7 @@ pub fn sync_datastores(
             Err(e) => {
                 warn!(
                     " ! Skipping sync for bucket '{bucket_id}': {e}. \
-                     Destination may already contain a partial write; next pass resumes from dest newest"
+                     Destination may already contain a partial write; next pass uses the saved resume checkpoint"
                 );
                 last_err = Some(e);
             }
@@ -965,6 +966,11 @@ fn is_partial_import(src: &Event, dst: &Event) -> bool {
         && dst.data == src.data
 }
 
+enum ReconcileMode {
+    EditWindow(Option<DateTime<Utc>>),
+    RetryPage,
+}
+
 /// Reconcile complete rows in the bounded edit window, including live timestamp
 /// ties. A clipped row is not an event identity: Python rounds query bounds to
 /// milliseconds and can return a different duration from the Rust source.
@@ -981,14 +987,19 @@ fn reconcile_updated_events(
     ds_to: &dyn AccessMethod,
     bucket_from: &Bucket,
     bucket_to: &Bucket,
-    resume_sync_at: Option<DateTime<Utc>>,
-    newest_timestamp: Option<DateTime<Utc>>,
+    window_start: Option<DateTime<Utc>>,
+    reconcile_through: Option<DateTime<Utc>>,
+    mode: ReconcileMode,
 ) -> Result<Reconciliation, String> {
+    let (newest_timestamp, insert_missing) = match mode {
+        ReconcileMode::EditWindow(newest) => (newest, true),
+        ReconcileMode::RetryPage => (None, false),
+    };
     let mut reconciled = Reconciliation::default();
-    let Some(resume) = resume_sync_at else {
+    let Some(resume) = reconcile_through else {
         return Ok(reconciled);
     };
-    let lookback_start = start_cohort(resume - EDIT_RECONCILE_LOOKBACK);
+    let lookback_start = window_start.map(start_cohort);
     // Include the entire resume millisecond, even when the destination's latest
     // row is a point floored to its beginning. Source siblings can start later.
     let cohort_end = start_cohort(resume) + Duration::milliseconds(1);
@@ -997,13 +1008,13 @@ fn reconcile_updated_events(
     // boundary rows. This also preserves events straddling the lookback start.
     let mut source_events = ds_from.get_events_unclipped(
         bucket_from.id.as_str(),
-        Some(lookback_start),
+        lookback_start,
         Some(cohort_end),
         None,
     )?;
     let mut dest_events = ds_to.get_events_unclipped(
         bucket_to.id.as_str(),
-        Some(lookback_start),
+        lookback_start,
         Some(cohort_end),
         None,
     )?;
@@ -1014,7 +1025,7 @@ fn reconcile_updated_events(
     let boundary_starts: HashSet<_> = source_events
         .iter()
         .chain(&dest_events)
-        .filter(|event| event.timestamp < lookback_start)
+        .filter(|event| lookback_start.is_some_and(|start| event.timestamp < start))
         .map(|event| start_cohort(event.timestamp))
         .collect();
     for timestamp in boundary_starts {
@@ -1185,6 +1196,13 @@ fn reconcile_updated_events(
             }
         }
         for mut src in other_edits {
+            if dsts.is_empty() && !insert_missing {
+                // Recovery only matches rows already written. Let incremental
+                // copying insert missing occurrences with its original clipping
+                // (especially an intentional first-import start within a ms).
+                reconciled.source_ids.remove(&src.id.unwrap());
+                continue;
+            }
             // Both title and duration may change together. Replace one existing
             // row per source row; additional source siblings get fresh IDs.
             src.id = match dsts.pop() {
@@ -1237,6 +1255,38 @@ fn reconcile_updated_events(
     Ok(reconciled)
 }
 
+/// Re-reading a failed pass can revisit pages already committed on the
+/// destination. Match only this page's interval (plus complete boundary cohorts),
+/// not the entire checkpoint-to-newest history, so first-import retries remain
+/// paged too. The persisted cursor protects unread arrivals while these edits run.
+fn reconcile_retry_page(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    bucket_from: &Bucket,
+    bucket_to: &Bucket,
+    chunk: &mut Vec<Event>,
+) -> Result<(), String> {
+    // Python/Peewee computes event ends in SQL floating point. A point at
+    // exactly the lower bound can compare just below it; select from the
+    // preceding millisecond so it is included in this complete cohort read.
+    let start = chunk
+        .iter()
+        .map(|event| start_cohort(event.timestamp) - Duration::milliseconds(1))
+        .min();
+    let end = chunk.iter().map(|event| event.timestamp).max();
+    let page = reconcile_updated_events(
+        ds_from,
+        ds_to,
+        bucket_from,
+        bucket_to,
+        start,
+        end,
+        ReconcileMode::RetryPage,
+    )?;
+    chunk.retain(|event| !event.id.is_some_and(|id| page.source_ids.contains(&id)));
+    Ok(())
+}
+
 /// Syncs a single bucket from one datastore to another
 fn sync_one(
     ds_from: &dyn AccessMethod,
@@ -1256,10 +1306,25 @@ fn sync_one(
     // If the destination bucket already has events, resume from where it left off.
     // Otherwise (first sync of this bucket), fall back to sync_spec.start, if specified.
     let newest_timestamp = most_recent_events.first().map(|e| e.timestamp);
-    let resume_sync_at = most_recent_events
-        .first()
-        .map(|e| e.timestamp + e.duration)
-        .or(sync_spec.start);
+    let implicit_resume = most_recent_events.first().map(|e| e.timestamp + e.duration);
+    let checkpoint_key = checkpoint::key(&bucket_to);
+    let pending = Checkpoint::load(ds_to, &checkpoint_key, &bucket_from, &bucket_to)?;
+    let recovering = pending.is_some();
+    let state = pending.unwrap_or_else(|| {
+        Checkpoint::new(
+            &bucket_from,
+            &bucket_to,
+            implicit_resume.or(sync_spec.start),
+            implicit_resume.is_none(),
+        )
+    });
+    let resume_sync_at = state.resume;
+    // Save before reconciliation too: an older duration edit may advance the
+    // implicit cursor just as an incremental insert does. A failed pass keeps
+    // this cursor until all pages and deferred replacements are durable.
+    if !recovering {
+        state.save(ds_to, &checkpoint_key)?;
+    }
 
     if let Some(resume_time) = resume_sync_at {
         info!("   + Resuming at {:?}", resume_time);
@@ -1267,14 +1332,22 @@ fn sync_one(
         info!("   + Starting from beginning");
     }
 
-    let reconciliation = reconcile_updated_events(
-        ds_from,
-        ds_to,
-        &bucket_from,
-        &bucket_to,
-        resume_sync_at,
-        newest_timestamp,
-    )?;
+    let reconciliation = if recovering && state.initial_import {
+        // Every row in an interrupted first import is handled by its recovery
+        // page. Reconciliation at the import cut must not insert missing source
+        // siblings as full rows before that intentional cut.
+        Reconciliation::default()
+    } else {
+        reconcile_updated_events(
+            ds_from,
+            ds_to,
+            &bucket_from,
+            &bucket_to,
+            resume_sync_at.map(|start| start - EDIT_RECONCILE_LOOKBACK),
+            resume_sync_at,
+            ReconcileMode::EditWindow(newest_timestamp),
+        )?
+    };
 
     // Fetch events in bounded chunks to avoid OOM on devices with limited RAM (e.g. Android).
     // get_events returns events in descending order (newest first), so we paginate backwards
@@ -1385,6 +1458,9 @@ fn sync_one(
                 !e.id
                     .is_some_and(|id| reconciliation.source_ids.contains(&id))
             });
+            if recovering && !chunk.is_empty() {
+                reconcile_retry_page(ds_from, ds_to, &bucket_from, &bucket_to, &mut chunk)?;
+            }
             for event in &mut chunk {
                 event.id = None;
             }
@@ -1412,6 +1488,9 @@ fn sync_one(
                 !e.id
                     .is_some_and(|id| reconciliation.source_ids.contains(&id))
             });
+            if recovering && !chunk.is_empty() {
+                reconcile_retry_page(ds_from, ds_to, &bucket_from, &bucket_to, &mut chunk)?;
+            }
             for event in &mut chunk {
                 event.id = None;
             }
@@ -1426,7 +1505,14 @@ fn sync_one(
             // A reconciled tail already has its own source row accounted for.
             // Every remaining row is distinct; heartbeat would collapse a new
             // same-payload point at the old cursor into that tail.
-            if !chunk.is_empty() && pages_written == 0 && !reconciliation.tail_reconciled {
+            // After a failed pass the destination can already hold a new
+            // occurrence. Heartbeat would merge a missing identical sibling
+            // into it; recovery must preserve counted source multiplicity.
+            if !chunk.is_empty()
+                && pages_written == 0
+                && !reconciliation.tail_reconciled
+                && !recovering
+            {
                 let oldest = chunk.remove(0);
                 ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
                 events_sent += 1;
@@ -1479,6 +1565,8 @@ fn sync_one(
             }
         }
     }
+
+    ds_to.set_sync_state(&checkpoint_key, &serde_json::Value::Null)?;
 
     Ok(BucketReport {
         bucket_id: bucket_to.id,

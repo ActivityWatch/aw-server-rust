@@ -1109,19 +1109,45 @@ fn reconcile_updated_events(
                 .filter_map(|dst| dst.id)
         })
         .collect();
+    // A partial retains the source payload and end (within input flooring and
+    // microsecond duration rounding). Index that evidence instead of scanning
+    // the whole seven-day destination window for every rounded source row.
+    let mut partial_by_data: HashMap<_, HashMap<_, Vec<_>>> = HashMap::new();
+    for (timestamp, dsts) in &dest_by_start {
+        for dst in dsts {
+            if let Some(id) = dst.id.filter(|id| !complete_candidates.contains(id)) {
+                partial_by_data
+                    .entry(dst.data.clone())
+                    .or_default()
+                    .entry((dst.timestamp + dst.duration).timestamp_millis())
+                    .or_default()
+                    .push((*timestamp, id));
+            }
+        }
+    }
     for (_, srcs) in &mut source_groups {
         let mut remaining = Vec::new();
         for src in srcs.drain(..) {
-            let partial = dest_by_start.iter().find_map(|(timestamp, dsts)| {
-                dsts.iter()
-                    .position(|dst| {
-                        !dst.id.is_some_and(|id| complete_candidates.contains(&id))
-                            && is_partial_import(&src, dst)
-                    })
-                    .map(|idx| (*timestamp, idx))
+            let source_end = (src.timestamp + src.duration).timestamp_millis();
+            let partial = partial_by_data.get_mut(&src.data).and_then(|by_end| {
+                // is_partial_import accepts floor(cut +/- 1us): a retained end
+                // can lie two milliseconds below or one above its source cohort.
+                (-2..=1).find_map(|offset| {
+                    let candidates = by_end.get_mut(&(source_end + offset))?;
+                    let (candidate, timestamp, idx) = candidates.iter().enumerate().find_map(
+                        |(candidate, (timestamp, id))| {
+                            let idx = dest_by_start.get(timestamp)?.iter().position(|dst| {
+                                dst.id == Some(*id) && is_partial_import(&src, dst)
+                            })?;
+                            Some((candidate, *timestamp, idx))
+                        },
+                    )?;
+                    candidates.swap_remove(candidate);
+                    Some((timestamp, idx))
+                })
             });
             if let Some((timestamp, idx)) = partial {
-                dest_by_start.get_mut(&timestamp).unwrap().remove(idx);
+                dest_by_start.get_mut(&timestamp).unwrap().swap_remove(idx);
                 reconciled.source_ids.insert(
                     src.id
                         .ok_or("Cannot reconcile a source event without an ID")?,

@@ -1070,3 +1070,46 @@ fn python_complete_same_payload_sibling_is_not_reserved_as_an_import_cut() {
         assert_rows(&dest, &rounded(&expected));
     }
 }
+
+#[test]
+fn python_unchanged_distinct_start_rows_preserve_ids_at_scale() {
+    for count in [1_000, 4_000] {
+        let (source, dest, timestamp) = setup();
+        let expected: Vec<_> = (0..count)
+            .map(|index| {
+                event(
+                    timestamp + Duration::seconds(index) + Duration::microseconds(345),
+                    Duration::seconds(1),
+                    &format!("row-{index}"),
+                )
+            })
+            .collect();
+        write(&source, &expected);
+        pull(&source, &dest);
+        let initial: HashMap<_, _> = rows(&dest)
+            .into_iter()
+            .map(|row| (row.data["title"].as_str().unwrap().to_owned(), row))
+            .collect();
+        assert_eq!(initial.len(), count as usize);
+        let expected: HashMap<_, _> = rounded(&expected)
+            .into_iter()
+            .map(|row| (row.data["title"].as_str().unwrap().to_owned(), row))
+            .collect();
+
+        let started = std::time::Instant::now();
+        pull(&source, &dest);
+        let elapsed = started.elapsed();
+        eprintln!("unchanged Python pull: {count} distinct-start rows in {elapsed:?}");
+
+        let actual = rows(&dest);
+        assert_eq!(actual.len(), count as usize);
+        let mut initial = initial;
+        for row in actual {
+            let title = row.data["title"].as_str().unwrap();
+            let before = initial.remove(title).expect("unexpected or repeated title");
+            assert_eq!(row.id, before.id, "destination ID changed for {title}");
+            assert_eq!(row, expected[title], "row contents changed for {title}");
+        }
+        assert!(initial.is_empty());
+    }
+}

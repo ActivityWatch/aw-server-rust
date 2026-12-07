@@ -5,6 +5,7 @@
 //! floored to milliseconds, while durations retain microsecond precision. A
 //! bounded read can return 190.200 seconds for a row clipped by a 190.199255-second
 //! cursor even though an unbounded read preserves the original duration.
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use aw_datastore::{Datastore, DatastoreError};
@@ -423,6 +424,430 @@ fn python_growing_old_short_sibling_reuses_id_when_it_enters_lookback() {
         assert_eq!(
             updated_id, original_dest_id,
             "update the original short row by ID"
+        );
+    }
+}
+
+#[test]
+fn python_submillisecond_start_title_and_growth_edits_preserve_one_row() {
+    let (source, dest, timestamp) = setup();
+    let timestamp = timestamp + Duration::microseconds(345);
+    write(&source, &[event(timestamp, Duration::seconds(10), "old")]);
+    pull(&source, &dest);
+    let original_dest_id = rows(&dest)[0].id;
+    let mut edited = source.get_events(SOURCE, None, None, None).unwrap()[0].clone();
+    for (duration, title) in [(20, "new"), (30, "newer"), (30, "newer")] {
+        edited.duration = Duration::seconds(duration);
+        edited.data.insert("title".into(), json!(title));
+        write(&source, std::slice::from_ref(&edited));
+        pull(&source, &dest);
+        assert_rows(&dest, &[input_event(edited.clone())]);
+        assert_eq!(rows(&dest)[0].id, original_dest_id);
+    }
+}
+
+#[test]
+fn python_same_millisecond_distinct_starts_preserve_identical_row_multiplicity() {
+    let (source, dest, timestamp) = setup();
+    let expected = [
+        event(
+            timestamp + Duration::microseconds(345),
+            Duration::seconds(10),
+            "same",
+        ),
+        event(
+            timestamp + Duration::microseconds(678),
+            Duration::seconds(10),
+            "same",
+        ),
+    ];
+    write(&source, &expected);
+    let rounded = expected.map(input_event);
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(&dest, &rounded);
+    }
+}
+
+#[test]
+fn python_same_millisecond_distinct_starts_preserve_both_payload_edits() {
+    let (source, dest, timestamp) = setup();
+    write(
+        &source,
+        &[
+            event(
+                timestamp + Duration::microseconds(345),
+                Duration::seconds(10),
+                "alpha",
+            ),
+            event(
+                timestamp + Duration::microseconds(678),
+                Duration::seconds(20),
+                "beta",
+            ),
+        ],
+    );
+    pull(&source, &dest);
+    let mut edited = source.get_events(SOURCE, None, None, None).unwrap();
+    for row in &mut edited {
+        row.duration += Duration::seconds(10);
+        row.data.insert(
+            "title".into(),
+            json!(format!("{}-edited", row.data["title"].as_str().unwrap())),
+        );
+    }
+    write(&source, &edited);
+    let rounded: Vec<_> = edited.into_iter().map(input_event).collect();
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(&dest, &rounded);
+    }
+}
+
+// ActivityWatch/aw-server-rust#937: millisecond cohort matching for
+// submillisecond starts, lookback straddling, native precision, partial imports,
+// and interrupted fetches.
+
+/// Expected rows as the Python destination stores them (start floored to ms).
+fn rounded(events: &[Event]) -> Vec<Event> {
+    events.iter().cloned().map(input_event).collect()
+}
+
+/// Order-independent multiset comparison for a destination without the adapter.
+fn assert_multiset(mut actual: Vec<Event>, expected: &[Event]) {
+    assert_eq!(actual.len(), expected.len(), "destination rows: {actual:?}");
+    for event in expected {
+        let position = actual
+            .iter()
+            .position(|row| row == event)
+            .unwrap_or_else(|| panic!("missing {event:?}; remaining rows: {actual:?}"));
+        actual.remove(position);
+    }
+}
+
+fn sync_with(
+    source: &dyn AccessMethod,
+    dest: &dyn AccessMethod,
+    spec: &SyncSpec,
+) -> Result<(), String> {
+    sync_datastores(source, dest, false, None, spec).map(|_| ())
+}
+
+/// Point events whose precise starts lie beyond the rounded resume cursor.
+/// Re-pulls must match them to the destination rows already written, not
+/// re-insert them as new rows.
+#[test]
+fn python_zero_duration_cohort_beyond_rounded_resume_is_not_duplicated() {
+    let (source, dest, timestamp) = setup();
+    let a = event(
+        timestamp + Duration::microseconds(345),
+        Duration::zero(),
+        "a",
+    );
+    let b = event(
+        timestamp + Duration::microseconds(678),
+        Duration::zero(),
+        "b",
+    );
+    write(&source, &[a.clone(), b.clone()]);
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(&dest, &rounded(&[a.clone(), b.clone()]));
+    }
+    let c = event(
+        timestamp + Duration::microseconds(900),
+        Duration::zero(),
+        "c",
+    );
+    write(&source, std::slice::from_ref(&c));
+    for _ in 0..2 {
+        pull(&source, &dest);
+        assert_rows(&dest, &rounded(&[a.clone(), b.clone(), c.clone()]));
+    }
+}
+
+/// Resume is T0+7d+500us, so the lookback starts at T0+500us. The ms cohort at
+/// T0 straddles it: `short` (ends T0+300us) is wholly outside the window and
+/// `long` (starts T0+900us) is inside. Editing `long` must leave `short` intact
+/// and duplicate neither row.
+#[test]
+fn python_submillisecond_straddle_of_seven_day_lookback_keeps_outside_sibling() {
+    let (source, dest, timestamp) = setup();
+    let short = event(
+        timestamp + Duration::microseconds(100),
+        Duration::microseconds(200),
+        "short",
+    );
+    let long = event(
+        timestamp + Duration::microseconds(900),
+        Duration::seconds(10),
+        "long",
+    );
+    let latest = event(
+        timestamp + Duration::days(7),
+        Duration::microseconds(500),
+        "latest",
+    );
+    write(&source, &[short.clone(), long.clone(), latest.clone()]);
+    pull(&source, &dest);
+    assert_rows(&dest, &rounded(&[short.clone(), long, latest.clone()]));
+
+    let original = source
+        .get_events(SOURCE, None, None, None)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.data["title"] == "long")
+        .unwrap();
+    source
+        .delete_events_by_id(SOURCE, vec![original.id.unwrap()])
+        .unwrap();
+    let edited = event(
+        timestamp + Duration::microseconds(900),
+        Duration::seconds(20),
+        "long",
+    );
+    write(&source, std::slice::from_ref(&edited));
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(
+            &dest,
+            &rounded(&[short.clone(), edited.clone(), latest.clone()]),
+        );
+    }
+}
+
+/// The native Datastore destination stores starts and durations at full
+/// precision, so no rounding applies on write.
+#[test]
+fn native_datastore_destination_keeps_precise_submillisecond_starts() {
+    let (source, _, timestamp) = setup();
+    let dest = Datastore::new_in_memory(false);
+    let expected = [
+        event(
+            timestamp + Duration::microseconds(345),
+            Duration::seconds(10),
+            "same",
+        ),
+        event(
+            timestamp + Duration::microseconds(345),
+            Duration::seconds(10),
+            "same",
+        ),
+        event(
+            timestamp + Duration::microseconds(678),
+            Duration::seconds(10),
+            "same",
+        ),
+        event(
+            timestamp + Duration::microseconds(678),
+            Duration::zero(),
+            "point",
+        ),
+    ];
+    write(&source, &expected);
+    for _ in 0..3 {
+        sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+        assert_multiset(dest.get_events(DEST, None, None, None).unwrap(), &expected);
+    }
+}
+
+/// An intentional first import clipped to S = T0+50.000700s. The source row
+/// starts at T0+0.000345s and ends T0+100.000345s. The Python destination floors
+/// the stored start to T0+50s, so the stored end is 700us short of the source
+/// end. The clipped head is intentional, so later pulls keep that one row and
+/// do not re-insert the source tail as a boundary fragment.
+#[test]
+fn python_partial_first_import_with_submillisecond_start_gains_no_fragment() {
+    let (source, dest, timestamp) = setup();
+    let original = event(
+        timestamp + Duration::microseconds(345),
+        Duration::seconds(100),
+        "partial",
+    );
+    write(&source, std::slice::from_ref(&original));
+    let start = timestamp + Duration::seconds(50) + Duration::microseconds(700);
+    let spec = SyncSpec {
+        start: Some(start),
+        ..SyncSpec::default()
+    };
+    sync_with(&source, &dest, &spec).unwrap();
+    let clipped = event(start, Duration::microseconds(49_999_645), "partial");
+
+    assert_rows(&dest, &rounded(std::slice::from_ref(&clipped)));
+    for _ in 0..2 {
+        pull(&source, &dest);
+        assert_rows(&dest, &rounded(std::slice::from_ref(&clipped)));
+    }
+
+    let newer = event(
+        timestamp + Duration::seconds(120),
+        Duration::zero(),
+        "newer",
+    );
+    write(&source, std::slice::from_ref(&newer));
+    pull(&source, &dest);
+    assert_rows(&dest, &rounded(&[clipped.clone(), newer]));
+}
+
+/// Source wrapper whose next incremental read (start set, end unset) fails once.
+/// Copied from `sync_reconcile_retry.rs`, since integration-test crates cannot
+/// share helpers.
+#[derive(Debug)]
+struct FlakySource {
+    store: Datastore,
+    fail_next: Cell<bool>,
+}
+
+impl AccessMethod for FlakySource {
+    fn get_buckets(&self) -> Result<HashMap<String, Bucket>, String> {
+        AccessMethod::get_buckets(&self.store)
+    }
+
+    fn get_bucket(&self, bucket_id: &str) -> Result<Bucket, DatastoreError> {
+        self.store.get_bucket(bucket_id)
+    }
+
+    fn create_bucket(&self, bucket: &Bucket) -> Result<(), DatastoreError> {
+        AccessMethod::create_bucket(&self.store, bucket)
+    }
+
+    fn get_events(
+        &self,
+        bucket_id: &str,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        limit: Option<u64>,
+    ) -> Result<Vec<Event>, String> {
+        if start.is_some() && end.is_none() && self.fail_next.replace(false) {
+            return Err("injected incremental read failure".to_string());
+        }
+        AccessMethod::get_events(&self.store, bucket_id, start, end, limit)
+    }
+
+    fn get_events_unclipped(
+        &self,
+        bucket_id: &str,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        limit: Option<u64>,
+    ) -> Result<Vec<Event>, String> {
+        AccessMethod::get_events_unclipped(&self.store, bucket_id, start, end, limit)
+    }
+
+    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String> {
+        AccessMethod::get_event(&self.store, bucket_id, event_id)
+    }
+
+    fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
+        AccessMethod::insert_events(&self.store, bucket_id, events)
+    }
+
+    fn get_event_count(&self, bucket_id: &str) -> Result<i64, String> {
+        AccessMethod::get_event_count(&self.store, bucket_id)
+    }
+
+    fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String> {
+        AccessMethod::heartbeat(&self.store, bucket_id, event, duration)
+    }
+
+    fn delete_events_by_id(&self, bucket_id: &str, event_ids: Vec<i64>) -> Result<(), String> {
+        AccessMethod::delete_events_by_id(&self.store, bucket_id, event_ids)
+    }
+}
+
+/// A growing submillisecond-start row plus a submillisecond arrival. The first
+/// pass fails at the incremental read, so the tail write is deferred and the
+/// arrival is not copied. The retry then applies both.
+#[test]
+fn python_retry_after_interrupted_fetch_applies_tail_and_submillisecond_arrival() {
+    let (store, dest, timestamp) = setup();
+    let source = FlakySource {
+        store,
+        fail_next: Cell::new(false),
+    };
+    let growing = event(
+        timestamp + Duration::microseconds(345),
+        Duration::seconds(10),
+        "growing",
+    );
+    write(&source.store, std::slice::from_ref(&growing));
+    sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+    assert_rows(&dest, &rounded(std::slice::from_ref(&growing)));
+
+    let grown = event(
+        timestamp + Duration::microseconds(345),
+        Duration::seconds(20),
+        "growing",
+    );
+    let arrival = event(
+        timestamp + Duration::seconds(12) + Duration::microseconds(678),
+        Duration::seconds(1),
+        "arrival",
+    );
+    let id = source.store.get_events(SOURCE, None, None, None).unwrap()[0]
+        .id
+        .unwrap();
+    source.store.delete_events_by_id(SOURCE, vec![id]).unwrap();
+    write(&source.store, &[grown.clone(), arrival.clone()]);
+
+    source.fail_next.set(true);
+    let error = sync_with(&source, &dest, &SyncSpec::default()).unwrap_err();
+    assert!(
+        error.contains("injected incremental read failure"),
+        "{error}"
+    );
+    assert!(
+        !source.fail_next.get(),
+        "fault must fire in the incremental read"
+    );
+    assert_rows(&dest, &rounded(std::slice::from_ref(&growing)));
+
+    sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+    assert_rows(&dest, &rounded(&[grown, arrival]));
+}
+
+/// A full page can end inside a genuine same-start run. Distinct source
+/// occurrences must survive even when that run exceeds the production page size.
+#[test]
+fn python_submillisecond_cohort_larger_than_page_keeps_every_occurrence() {
+    let (source, dest, timestamp) = setup();
+    let mut expected = vec![
+        event(
+            timestamp + Duration::microseconds(345),
+            Duration::zero(),
+            "same"
+        );
+        5001
+    ];
+    expected.push(event(
+        timestamp + Duration::microseconds(678),
+        Duration::zero(),
+        "other",
+    ));
+    write(&source, &expected);
+    for _ in 0..2 {
+        pull(&source, &dest);
+        assert_rows(&dest, &rounded(&expected));
+    }
+}
+
+/// A floored-looking row does not establish that the destination is Python.
+/// A native source can move its start within the millisecond without changing
+/// its payload or duration. Always preserve that edit's original timestamp.
+#[test]
+fn native_start_edit_within_millisecond_is_not_mistaken_for_python_flooring() {
+    let (source, _, timestamp) = setup();
+    let dest = Datastore::new_in_memory(false);
+    write(&source, &[event(timestamp, Duration::seconds(10), "same")]);
+    sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+    let mut edited = source.get_events(SOURCE, None, None, None).unwrap()[0].clone();
+    edited.timestamp += Duration::microseconds(345);
+    write(&source, std::slice::from_ref(&edited));
+    for _ in 0..3 {
+        sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+        assert_multiset(
+            dest.get_events(DEST, None, None, None).unwrap(),
+            std::slice::from_ref(&edited),
         );
     }
 }

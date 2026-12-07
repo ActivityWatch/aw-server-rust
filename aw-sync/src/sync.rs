@@ -947,12 +947,19 @@ struct Reconciliation {
     tail_stale: Vec<i64>,
 }
 
+/// A comparison cohort, not a write-time timestamp conversion. Python floors
+/// input starts to milliseconds; native destinations retain the original starts.
+fn start_cohort(timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(timestamp.timestamp_millis()).unwrap()
+}
+
 /// Reconcile complete rows in the bounded edit window, including live timestamp
 /// ties. A clipped row is not an event identity: Python rounds query bounds to
 /// milliseconds and can return a different duration from the Rust source.
 ///
 /// Match exact rows first, one for one, then changed rows at the same start.
-/// Prefer equal payloads, then durations, before pairing remaining edits.
+/// Compare millisecond cohorts without rounding write timestamps. Match exact
+/// original rows first, then prefer equal payloads and durations for other edits.
 /// Updates use the destination's own ID; source IDs are only returned to
 /// suppress their fragments in the incremental fetch.
 /// Surplus rows with different durations are left for explicit historical
@@ -969,20 +976,23 @@ fn reconcile_updated_events(
     let Some(resume) = resume_sync_at else {
         return Ok(reconciled);
     };
-    let lookback_start = resume - EDIT_RECONCILE_LOOKBACK;
+    let lookback_start = start_cohort(resume - EDIT_RECONCILE_LOOKBACK);
+    // Include the entire resume millisecond, even when the destination's latest
+    // row is a point floored to its beginning. Source siblings can start later.
+    let cohort_end = start_cohort(resume) + Duration::milliseconds(1);
 
     // Keep the bounded selection (no post-cursor backlog), but recover full
     // boundary rows. This also preserves events straddling the lookback start.
     let mut source_events = ds_from.get_events_unclipped(
         bucket_from.id.as_str(),
         Some(lookback_start),
-        Some(resume),
+        Some(cohort_end),
         None,
     )?;
     let mut dest_events = ds_to.get_events_unclipped(
         bucket_to.id.as_str(),
         Some(lookback_start),
-        Some(resume),
+        Some(cohort_end),
         None,
     )?;
 
@@ -993,7 +1003,7 @@ fn reconcile_updated_events(
         .iter()
         .chain(&dest_events)
         .filter(|event| event.timestamp < lookback_start)
-        .map(|event| event.timestamp)
+        .map(|event| start_cohort(event.timestamp))
         .collect();
     for timestamp in boundary_starts {
         for (access, bucket, events) in [
@@ -1003,14 +1013,14 @@ fn reconcile_updated_events(
             let group = access.get_events_unclipped(
                 bucket.id.as_str(),
                 Some(timestamp),
-                Some(timestamp),
+                Some(timestamp + Duration::milliseconds(1)),
                 None,
             )?;
-            events.retain(|event| event.timestamp != timestamp);
+            events.retain(|event| start_cohort(event.timestamp) != timestamp);
             events.extend(
                 group
                     .into_iter()
-                    .filter(|event| event.timestamp == timestamp),
+                    .filter(|event| start_cohort(event.timestamp) == timestamp),
             );
         }
     }
@@ -1018,15 +1028,18 @@ fn reconcile_updated_events(
     let mut dest_by_start: HashMap<DateTime<Utc>, Vec<Event>> = HashMap::new();
     for event in dest_events {
         dest_by_start
-            .entry(event.timestamp)
+            .entry(start_cohort(event.timestamp))
             .or_default()
             .push(event);
     }
     let mut src_by_start: HashMap<DateTime<Utc>, Vec<Event>> = HashMap::new();
     for src in source_events {
         // A rounded HTTP end bound can also select rows beyond the cursor.
-        if src.timestamp <= resume {
-            src_by_start.entry(src.timestamp).or_default().push(src);
+        if start_cohort(src.timestamp) <= start_cohort(resume) {
+            src_by_start
+                .entry(start_cohort(src.timestamp))
+                .or_default()
+                .push(src);
         }
     }
 
@@ -1036,7 +1049,8 @@ fn reconcile_updated_events(
             unmatched_starts.extend(srcs);
             continue;
         };
-        reconciled.tail_reconciled |= Some(timestamp) == newest_timestamp;
+        let is_tail = Some(timestamp) == newest_timestamp.map(start_cohort);
+        reconciled.tail_reconciled |= is_tail;
         let source_durations: HashSet<Duration> = srcs.iter().map(|src| src.duration).collect();
         let mut unmatched = Vec::new();
         for src in srcs {
@@ -1050,6 +1064,9 @@ fn reconcile_updated_events(
                 unmatched.push(src);
             }
         }
+        // Non-exact matches are always rewritten with the original source
+        // timestamp. A floored destination may be Python, but it may also be a
+        // native row whose start was edited: never infer a storage capability.
         let mut replacements = Vec::new();
         let mut title_edits = Vec::new();
         // Match payloads across the whole group before title edits: A/10, B/20
@@ -1106,11 +1123,7 @@ fn reconcile_updated_events(
             .filter(|dst| source_durations.contains(&dst.duration))
             .filter_map(|dst| dst.id)
             .collect();
-        if Some(timestamp) == newest_timestamp
-            && replacements
-                .iter()
-                .any(|e| e.timestamp + e.duration > resume)
-        {
+        if is_tail {
             // Advancing the tail now would move the next pass's resume cursor
             // past arrivals we have not read yet if the incremental copy fails.
             // Their fragments are still skipped; apply full tail rows only
@@ -1128,14 +1141,17 @@ fn reconcile_updated_events(
         }
     }
     // A first pull with SyncSpec.start can intentionally store only the tail
-    // of a source row. Its start differs, but its end and payload still match.
+    // of a source row. Its start differs, but its inferred cut and payload match.
     // Use only destination rows left after same-start reconciliation, and
     // consume matches once so genuine same-end/data siblings are preserved.
     let mut partials: Vec<Event> = dest_by_start.into_values().flatten().collect();
     for src in unmatched_starts {
         if let Some(idx) = partials.iter().position(|dst| {
+            // Infer the original cut from the preserved duration. Python may
+            // have floored that cut on input, shortening the represented end.
+            let cut = src.timestamp + src.duration - dst.duration;
             dst.timestamp > src.timestamp
-                && dst.timestamp + dst.duration == src.timestamp + src.duration
+                && (dst.timestamp == cut || dst.timestamp == start_cohort(cut))
                 && dst.data == src.data
         }) {
             partials.swap_remove(idx);
@@ -1190,7 +1206,8 @@ fn sync_one(
     // Fetch events in bounded chunks to avoid OOM on devices with limited RAM (e.g. Android).
     // get_events returns events in descending order (newest first), so we paginate backwards
     // using the `end` parameter. Each chunk is written to `ds_to` as soon as it is fetched,
-    // so peak memory is O(BATCH_SIZE), not O(total events in the bucket).
+    // so ordinary pages use O(BATCH_SIZE) memory. A timestamp tie larger than
+    // one page requires the complete tied group (no offset cursor is available).
     //
     // Each chunk is reversed before writing so events are inserted oldest-first (matching the
     // insertion order in the source DB). This preserves consistent ID assignment across source
@@ -1253,10 +1270,33 @@ fn sync_one(
                 }
                 fetch_end = Some(boundary_ts);
             } else {
-                // Pathological case: every event in this full page shares the exact same
-                // timestamp, so we can't tell where the tied run ends without an unbounded
-                // query. This can't occur with AW's event model in practice (activity records
-                // span seconds+) — accept the page as-is rather than looping forever.
+                // A genuine tied run can exceed a page (including point events).
+                // Read the complete boundary group instead of silently discarding
+                // its remaining occurrences. Recover full rows before clipping to
+                // the requested import range, not to the point-query bounds.
+                chunk = ds_from.get_events_unclipped(
+                    bucket_from.id.as_str(),
+                    Some(boundary_ts),
+                    Some(boundary_ts),
+                    None,
+                )?;
+                chunk.retain(|event| {
+                    event.timestamp == boundary_ts
+                        || resume_sync_at == Some(boundary_ts) && event.timestamp < boundary_ts
+                });
+                for event in &mut chunk {
+                    if let Some(start) = resume_sync_at {
+                        if event.timestamp < start {
+                            event.duration -= start - event.timestamp;
+                            event.timestamp = start;
+                        }
+                    }
+                    if let Some(end) = fetch_end {
+                        if event.timestamp + event.duration > end {
+                            event.duration = end - event.timestamp;
+                        }
+                    }
+                }
                 fetch_end = Some(boundary_ts - Duration::nanoseconds(1));
             }
 

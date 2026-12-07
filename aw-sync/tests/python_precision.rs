@@ -441,13 +441,7 @@ fn python_pull_preserves_coverage_of_distinct_overlapping_same_payload_rows() {
     write(&source, std::slice::from_ref(&second));
     for _ in 0..3 {
         pull(&source, &dest);
-        let actual = rows(&dest);
-        assert!(
-            actual
-                .iter()
-                .any(|row| row.timestamp + row.duration == timestamp + Duration::seconds(15)),
-            "lost tail coverage: {actual:?}"
-        );
+        assert_rows(&dest, &[first.clone(), second.clone()]);
     }
 }
 
@@ -510,4 +504,39 @@ fn python_coalesced_recovery_preserves_mixed_payload_timestamp_ties() {
         "coalesced source row must be restored in full: {:?}",
         rows(&dest)
     );
+}
+
+#[test]
+fn python_coalesced_recovery_survives_anchor_title_edit() {
+    let (source, dest, timestamp) = setup();
+    write(&source, &[event(timestamp, Duration::seconds(10), "old")]);
+    pull(&source, &dest);
+    let second = event(
+        timestamp + Duration::seconds(9),
+        Duration::seconds(6),
+        "old",
+    );
+    write(&source, std::slice::from_ref(&second));
+    dest.heartbeat(
+        DEST,
+        event(
+            timestamp + Duration::seconds(10),
+            Duration::seconds(5),
+            "old",
+        ),
+        0.0,
+    )
+    .unwrap();
+    let mut first = source
+        .get_events(SOURCE, None, None, None)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.timestamp == timestamp)
+        .unwrap();
+    first.data.insert("title".into(), json!("new"));
+    write(&source, std::slice::from_ref(&first));
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(&dest, &[first.clone(), second.clone()]);
+    }
 }

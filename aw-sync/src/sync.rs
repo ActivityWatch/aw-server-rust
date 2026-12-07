@@ -1045,9 +1045,7 @@ fn reconcile_updated_events(
                     && dst.timestamp + dst.duration >= src.timestamp + src.duration
                     && dst.data == src.data
                     && src_by_start.get(&dst.timestamp).is_some_and(|anchors| {
-                        anchors
-                            .iter()
-                            .any(|anchor| anchor.data == dst.data && anchor.duration < dst.duration)
+                        anchors.iter().any(|anchor| anchor.duration < dst.duration)
                     })
             })
         })
@@ -1179,6 +1177,24 @@ fn reconcile_updated_events(
                 src.id
                     .ok_or("Cannot reconcile a source event without an ID")?,
             );
+        } else if newest_timestamp.is_some()
+            && src.timestamp < resume
+            && src.timestamp + src.duration > resume
+        {
+            // No stored partial accounts for this source row. Copy it whole,
+            // rather than creating a fragment that the next pass would mistake
+            // for an intentional start cut.
+            reconciled.source_ids.insert(
+                src.id
+                    .ok_or("Cannot reconcile a source event without an ID")?,
+            );
+            let mut complete = src;
+            complete.id = None;
+            if complete.timestamp + complete.duration > resume {
+                reconciled.tail_replacements.push(complete);
+            } else {
+                ds_to.insert_events(bucket_to.id.as_str(), vec![complete])?;
+            }
         }
     }
     Ok(reconciled)

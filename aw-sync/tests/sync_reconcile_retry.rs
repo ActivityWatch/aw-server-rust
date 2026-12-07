@@ -12,6 +12,7 @@ use serde_json::json;
 struct FailNextIncrementalRead {
     datastore: Datastore,
     fail_next: Cell<bool>,
+    fail_tail_write: Cell<bool>,
 }
 
 impl AccessMethod for FailNextIncrementalRead {
@@ -55,6 +56,13 @@ impl AccessMethod for FailNextIncrementalRead {
     }
 
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
+        if events
+            .iter()
+            .any(|event| event.id.is_some() && event.duration == Duration::seconds(20))
+            && self.fail_tail_write.replace(false)
+        {
+            return Err("injected deferred tail write failure".to_string());
+        }
         AccessMethod::insert_events(&self.datastore, bucket_id, events)
     }
 
@@ -76,6 +84,7 @@ fn retry_after_incremental_failure_keeps_rows_inside_latest_extension() {
     let source = FailNextIncrementalRead {
         datastore: Datastore::new_in_memory(false),
         fail_next: Cell::new(false),
+        fail_tail_write: Cell::new(false),
     };
     let dest = Datastore::new_in_memory(false);
     let bucket: Bucket = serde_json::from_value(json!({
@@ -129,4 +138,55 @@ fn retry_after_incremental_failure_keeps_rows_inside_latest_extension() {
     assert!(got
         .iter()
         .any(|e| e.timestamp == timestamp && e.duration == Duration::seconds(20)));
+}
+
+#[test]
+#[ignore = "known failure: deferred tail write needs recoverable ordering before cursor jumps beyond lookback"]
+fn retry_after_tail_write_failure_keeps_edit_before_eight_day_jump() {
+    let source = Datastore::new_in_memory(false);
+    let dest = FailNextIncrementalRead {
+        datastore: Datastore::new_in_memory(false),
+        fail_next: Cell::new(false),
+        fail_tail_write: Cell::new(false),
+    };
+    let bucket: Bucket = serde_json::from_value(json!({
+        "id": "retry", "type": "test", "hostname": "peer", "client": "test"
+    }))
+    .unwrap();
+    source.create_bucket(&bucket).unwrap();
+    let timestamp: DateTime<Utc> = "2026-11-29T14:20:05.102Z".parse().unwrap();
+    let first = Event::new(
+        timestamp,
+        Duration::seconds(10),
+        json!({"value":"growing"}).as_object().unwrap().clone(),
+    );
+    source.insert_events("retry", &[first]).unwrap();
+    source.force_commit().unwrap();
+    sync_datastores(&source, &dest, false, None, &SyncSpec::default()).unwrap();
+    let mut growing = source.get_events("retry", None, None, None).unwrap()[0].clone();
+    growing.duration = Duration::seconds(20);
+    let later = Event::new(
+        timestamp + Duration::days(8),
+        Duration::seconds(1),
+        json!({"value":"later"}).as_object().unwrap().clone(),
+    );
+    source
+        .insert_events("retry", &[growing.clone(), later.clone()])
+        .unwrap();
+    source.force_commit().unwrap();
+    dest.fail_tail_write.set(true);
+    assert!(
+        sync_datastores(&source, &dest, false, None, &SyncSpec::default())
+            .unwrap_err()
+            .contains("injected deferred tail write failure")
+    );
+    for _ in 0..2 {
+        sync_datastores(&source, &dest, false, None, &SyncSpec::default()).unwrap();
+        let got = dest
+            .get_events("retry-synced-from-peer", None, None, None)
+            .unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&growing), "retry lost pending growth: {got:?}");
+        assert!(got.contains(&later));
+    }
 }

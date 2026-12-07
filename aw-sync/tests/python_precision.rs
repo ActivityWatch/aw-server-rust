@@ -371,3 +371,18 @@ fn python_pull_applies_simultaneous_title_and_duration_edits_to_timestamp_ties()
         assert_rows(&dest, &edited);
     }
 }
+
+#[test]
+fn python_pull_keeps_genuine_point_at_old_cursor_while_tail_grows() {
+    let (source, dest, timestamp) = setup();
+    write(&source, &[event(timestamp, Duration::seconds(10), "same")]);
+    pull(&source, &dest);
+    let mut growing = source.get_events(SOURCE, None, None, None).unwrap()[0].clone();
+    growing.duration = Duration::seconds(20);
+    let point = event(timestamp + Duration::seconds(10), Duration::zero(), "same");
+    write(&source, &[growing.clone(), point.clone()]);
+    for _ in 0..2 {
+        pull(&source, &dest);
+        assert_rows(&dest, &[growing.clone(), point.clone()]);
+    }
+}

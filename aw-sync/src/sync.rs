@@ -939,6 +939,14 @@ pub fn sync_datastores(
     Ok(buckets)
 }
 
+#[derive(Default)]
+struct Reconciliation {
+    source_ids: HashSet<i64>,
+    tail_reconciled: bool,
+    tail_replacements: Vec<Event>,
+    tail_stale: Vec<i64>,
+}
+
 /// Reconcile complete rows in the bounded edit window, including live timestamp
 /// ties. A clipped row is not an event identity: Python rounds query bounds to
 /// milliseconds and can return a different duration from the Rust source.
@@ -955,8 +963,9 @@ fn reconcile_updated_events(
     bucket_from: &Bucket,
     bucket_to: &Bucket,
     resume_sync_at: Option<DateTime<Utc>>,
-) -> Result<HashSet<i64>, String> {
-    let mut reconciled = HashSet::new();
+    newest_timestamp: Option<DateTime<Utc>>,
+) -> Result<Reconciliation, String> {
+    let mut reconciled = Reconciliation::default();
     let Some(resume) = resume_sync_at else {
         return Ok(reconciled);
     };
@@ -998,13 +1007,14 @@ fn reconcile_updated_events(
             unmatched_starts.extend(srcs);
             continue;
         };
+        reconciled.tail_reconciled |= Some(timestamp) == newest_timestamp;
         let source_durations: HashSet<Duration> = srcs.iter().map(|src| src.duration).collect();
         let mut unmatched = Vec::new();
         for src in srcs {
             let id = src
                 .id
                 .ok_or("Cannot reconcile a source event without an ID")?;
-            reconciled.insert(id);
+            reconciled.source_ids.insert(id);
             if let Some(idx) = dsts.iter().position(|dst| dst == &src) {
                 dsts.remove(idx);
             } else {
@@ -1060,10 +1070,6 @@ fn reconcile_updated_events(
             };
             replacements.push(src);
         }
-        if !replacements.is_empty() {
-            ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
-            info!("   ~ Reconciled edited event at {:?}", timestamp);
-        }
         // Preserve the existing interrupted-title-edit cleanup, but do not
         // delete different-duration rows that may be historical corruption.
         let stale: Vec<i64> = dsts
@@ -1071,8 +1077,25 @@ fn reconcile_updated_events(
             .filter(|dst| source_durations.contains(&dst.duration))
             .filter_map(|dst| dst.id)
             .collect();
-        if !stale.is_empty() {
-            ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
+        if Some(timestamp) == newest_timestamp
+            && replacements
+                .iter()
+                .any(|e| e.timestamp + e.duration > resume)
+        {
+            // Advancing the tail now would move the next pass's resume cursor
+            // past arrivals we have not read yet if the incremental copy fails.
+            // Their fragments are still skipped; apply full tail rows only
+            // after the incremental copy succeeds.
+            reconciled.tail_replacements = replacements;
+            reconciled.tail_stale = stale;
+        } else {
+            if !replacements.is_empty() {
+                ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
+                info!("   ~ Reconciled edited event at {:?}", timestamp);
+            }
+            if !stale.is_empty() {
+                ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
+            }
         }
     }
     // A first pull with SyncSpec.start can intentionally store only the tail
@@ -1087,7 +1110,7 @@ fn reconcile_updated_events(
                 && dst.data == src.data
         }) {
             partials.swap_remove(idx);
-            reconciled.insert(
+            reconciled.source_ids.insert(
                 src.id
                     .ok_or("Cannot reconcile a source event without an ID")?,
             );
@@ -1114,6 +1137,7 @@ fn sync_one(
     let most_recent_events = ds_to.get_events(bucket_to.id.as_str(), None, None, Some(1))?;
     // If the destination bucket already has events, resume from where it left off.
     // Otherwise (first sync of this bucket), fall back to sync_spec.start, if specified.
+    let newest_timestamp = most_recent_events.first().map(|e| e.timestamp);
     let resume_sync_at = most_recent_events
         .first()
         .map(|e| e.timestamp + e.duration)
@@ -1125,8 +1149,14 @@ fn sync_one(
         info!("   + Starting from beginning");
     }
 
-    let reconciled_source_ids =
-        reconcile_updated_events(ds_from, ds_to, &bucket_from, &bucket_to, resume_sync_at)?;
+    let reconciliation = reconcile_updated_events(
+        ds_from,
+        ds_to,
+        &bucket_from,
+        &bucket_to,
+        resume_sync_at,
+        newest_timestamp,
+    )?;
 
     // Fetch events in bounded chunks to avoid OOM on devices with limited RAM (e.g. Android).
     // get_events returns events in descending order (newest first), so we paginate backwards
@@ -1201,7 +1231,10 @@ fn sync_one(
                 fetch_end = Some(boundary_ts - Duration::nanoseconds(1));
             }
 
-            chunk.retain(|e| !e.id.is_some_and(|id| reconciled_source_ids.contains(&id)));
+            chunk.retain(|e| {
+                !e.id
+                    .is_some_and(|id| reconciliation.source_ids.contains(&id))
+            });
             for event in &mut chunk {
                 event.id = None;
             }
@@ -1217,7 +1250,10 @@ fn sync_one(
             // These source IDs were already matched or copied as complete rows.
             // Filtering by ID avoids rounding fingerprints or consuming a genuine
             // point event that happens to share another event's end and payload.
-            chunk.retain(|e| !e.id.is_some_and(|id| reconciled_source_ids.contains(&id)));
+            chunk.retain(|e| {
+                !e.id
+                    .is_some_and(|id| reconciliation.source_ids.contains(&id))
+            });
             for event in &mut chunk {
                 event.id = None;
             }
@@ -1229,7 +1265,10 @@ fn sync_one(
             // can correctly merge an adjacent new event into it (delta=0.0 → exact adjacency).
             // In multi-page syncs, newer pages are already in dest, so heartbeat() would
             // compare against the wrong row — insert directly instead.
-            if !chunk.is_empty() && pages_written == 0 {
+            // A reconciled tail already has its own source row accounted for.
+            // Every remaining row is distinct; heartbeat would collapse a new
+            // same-payload point at the old cursor into that tail.
+            if !chunk.is_empty() && pages_written == 0 && !reconciliation.tail_reconciled {
                 let oldest = chunk.remove(0);
                 ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
                 events_sent += 1;
@@ -1246,6 +1285,14 @@ fn sync_one(
 
             break;
         }
+    }
+
+    if !reconciliation.tail_replacements.is_empty() {
+        ds_to.insert_events(bucket_to.id.as_str(), reconciliation.tail_replacements)?;
+        info!("   ~ Reconciled latest timestamp group");
+    }
+    if !reconciliation.tail_stale.is_empty() {
+        ds_to.delete_events_by_id(bucket_to.id.as_str(), reconciliation.tail_stale)?;
     }
 
     let eventcount_to_new = ds_to.get_event_count(bucket_to.id.as_str())?;

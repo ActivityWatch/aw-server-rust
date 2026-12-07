@@ -386,3 +386,43 @@ fn python_pull_keeps_genuine_point_at_old_cursor_while_tail_grows() {
         assert_rows(&dest, &[growing.clone(), point.clone()]);
     }
 }
+
+#[test]
+fn python_growing_old_short_sibling_reuses_id_when_it_enters_lookback() {
+    let (source, dest, timestamp) = setup();
+    let short = event(timestamp, Duration::hours(1), "alpha");
+    let long = event(timestamp, Duration::days(2), "beta");
+    let latest = event(
+        timestamp + Duration::days(8),
+        Duration::seconds(1),
+        "latest",
+    );
+    write(&source, &[short, long.clone(), latest.clone()]);
+    pull(&source, &dest);
+    let original_dest_id = rows(&dest)
+        .into_iter()
+        .find(|row| row.data["title"] == "alpha")
+        .unwrap()
+        .id;
+    let mut growing = source
+        .get_events(SOURCE, None, None, None)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.data["title"] == "alpha")
+        .unwrap();
+    growing.duration = Duration::days(3);
+    write(&source, std::slice::from_ref(&growing));
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(&dest, &[growing.clone(), long.clone(), latest.clone()]);
+        let updated_id = rows(&dest)
+            .into_iter()
+            .find(|row| row.data["title"] == "alpha")
+            .unwrap()
+            .id;
+        assert_eq!(
+            updated_id, original_dest_id,
+            "update the original short row by ID"
+        );
+    }
+}

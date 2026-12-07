@@ -973,18 +973,47 @@ fn reconcile_updated_events(
 
     // Keep the bounded selection (no post-cursor backlog), but recover full
     // boundary rows. This also preserves events straddling the lookback start.
-    let source_events = ds_from.get_events_unclipped(
+    let mut source_events = ds_from.get_events_unclipped(
         bucket_from.id.as_str(),
         Some(lookback_start),
         Some(resume),
         None,
     )?;
-    let dest_events = ds_to.get_events_unclipped(
+    let mut dest_events = ds_to.get_events_unclipped(
         bucket_to.id.as_str(),
         Some(lookback_start),
         Some(resume),
         None,
     )?;
+
+    // A duration edit can move a row across the lookback boundary while its
+    // original (or a legitimate short sibling) remains outside the query.
+    // Complete both sides of those timestamp groups before matching any row.
+    let boundary_starts: HashSet<_> = source_events
+        .iter()
+        .chain(&dest_events)
+        .filter(|event| event.timestamp < lookback_start)
+        .map(|event| event.timestamp)
+        .collect();
+    for timestamp in boundary_starts {
+        for (access, bucket, events) in [
+            (ds_from, bucket_from, &mut source_events),
+            (ds_to, bucket_to, &mut dest_events),
+        ] {
+            let group = access.get_events_unclipped(
+                bucket.id.as_str(),
+                Some(timestamp),
+                Some(timestamp),
+                None,
+            )?;
+            events.retain(|event| event.timestamp != timestamp);
+            events.extend(
+                group
+                    .into_iter()
+                    .filter(|event| event.timestamp == timestamp),
+            );
+        }
+    }
 
     let mut dest_by_start: HashMap<DateTime<Utc>, Vec<Event>> = HashMap::new();
     for event in dest_events {

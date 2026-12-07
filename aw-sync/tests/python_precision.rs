@@ -426,3 +426,88 @@ fn python_growing_old_short_sibling_reuses_id_when_it_enters_lookback() {
         );
     }
 }
+
+#[test]
+fn python_pull_preserves_coverage_of_distinct_overlapping_same_payload_rows() {
+    let (source, dest, timestamp) = setup();
+    let first = event(timestamp, Duration::seconds(10), "same");
+    write(&source, std::slice::from_ref(&first));
+    pull(&source, &dest);
+    let second = event(
+        timestamp + Duration::seconds(9),
+        Duration::seconds(6),
+        "same",
+    );
+    write(&source, std::slice::from_ref(&second));
+    for _ in 0..3 {
+        pull(&source, &dest);
+        let actual = rows(&dest);
+        assert!(
+            actual
+                .iter()
+                .any(|row| row.timestamp + row.duration == timestamp + Duration::seconds(15)),
+            "lost tail coverage: {actual:?}"
+        );
+    }
+}
+
+#[test]
+fn python_pull_restores_rows_previously_coalesced_by_heartbeat() {
+    let (source, dest, timestamp) = setup();
+    let first = event(timestamp, Duration::seconds(10), "same");
+    write(&source, std::slice::from_ref(&first));
+    pull(&source, &dest);
+    let second = event(
+        timestamp + Duration::seconds(9),
+        Duration::seconds(6),
+        "same",
+    );
+    write(&source, std::slice::from_ref(&second));
+    // Model an older sync's heartbeat merge: A[0,10] + clipped B[10,15].
+    dest.heartbeat(
+        DEST,
+        event(
+            timestamp + Duration::seconds(10),
+            Duration::seconds(5),
+            "same",
+        ),
+        0.0,
+    )
+    .unwrap();
+    assert_rows(&dest, &[event(timestamp, Duration::seconds(15), "same")]);
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(&dest, &[first.clone(), second.clone()]);
+    }
+}
+
+#[test]
+fn python_coalesced_recovery_preserves_mixed_payload_timestamp_ties() {
+    let (source, dest, timestamp) = setup();
+    let first = event(timestamp, Duration::seconds(10), "same");
+    write(&source, std::slice::from_ref(&first));
+    pull(&source, &dest);
+    let second = event(
+        timestamp + Duration::seconds(9),
+        Duration::seconds(6),
+        "same",
+    );
+    let sibling = event(second.timestamp, Duration::seconds(7), "different");
+    write(&source, &[second.clone(), sibling]);
+    dest.heartbeat(
+        DEST,
+        event(
+            timestamp + Duration::seconds(10),
+            Duration::seconds(5),
+            "same",
+        ),
+        0.0,
+    )
+    .unwrap();
+    pull(&source, &dest);
+    assert!(
+        rows(&dest).iter().any(|row| row == &second),
+        "coalesced source row must be restored in full: {:?}",
+        rows(&dest)
+    );
+}

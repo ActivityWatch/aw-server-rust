@@ -1030,6 +1030,42 @@ fn reconcile_updated_events(
         }
     }
 
+    // Older syncs could heartbeat-merge distinct overlapping/adjacent rows.
+    // Restore those source rows before shrinking their containing destination
+    // row back to its source duration. Otherwise the old resume cursor skips
+    // the restored coverage, importing at most a zero-length end fragment.
+    // Insert first: a failed write must leave the original coverage intact.
+    let coalesced: Vec<Event> = src_by_start
+        .iter()
+        .filter(|(timestamp, _)| !dest_by_start.contains_key(timestamp))
+        .flat_map(|(_, srcs)| srcs)
+        .filter(|src| {
+            dest_by_start.values().flatten().any(|dst| {
+                dst.timestamp < src.timestamp
+                    && dst.timestamp + dst.duration >= src.timestamp + src.duration
+                    && dst.data == src.data
+                    && src_by_start.get(&dst.timestamp).is_some_and(|anchors| {
+                        anchors
+                            .iter()
+                            .any(|anchor| anchor.data == dst.data && anchor.duration < dst.duration)
+                    })
+            })
+        })
+        .cloned()
+        .collect();
+    for mut src in coalesced {
+        reconciled.source_ids.insert(
+            src.id
+                .ok_or("Cannot reconcile a source event without an ID")?,
+        );
+        src_by_start
+            .get_mut(&src.timestamp)
+            .unwrap()
+            .retain(|event| event.id != src.id);
+        src.id = None;
+        ds_to.insert_events(bucket_to.id.as_str(), vec![src])?;
+    }
+
     let mut unmatched_starts = Vec::new();
     for (timestamp, srcs) in src_by_start {
         let Some(mut dsts) = dest_by_start.remove(&timestamp) else {

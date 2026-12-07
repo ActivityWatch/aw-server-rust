@@ -1113,3 +1113,117 @@ fn python_unchanged_distinct_start_rows_preserve_ids_at_scale() {
         assert!(initial.is_empty());
     }
 }
+
+#[test]
+fn python_pull_preserves_coverage_of_distinct_overlapping_same_payload_rows() {
+    let (source, dest, timestamp) = setup();
+    let first = event(timestamp, Duration::seconds(10), "same");
+    write(&source, std::slice::from_ref(&first));
+    pull(&source, &dest);
+    let second = event(
+        timestamp + Duration::seconds(9),
+        Duration::seconds(6),
+        "same",
+    );
+    write(&source, std::slice::from_ref(&second));
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(&dest, &[first.clone(), second.clone()]);
+    }
+}
+
+#[test]
+fn python_pull_restores_rows_previously_coalesced_by_heartbeat() {
+    let (source, dest, timestamp) = setup();
+    let first = event(timestamp, Duration::seconds(10), "same");
+    write(&source, std::slice::from_ref(&first));
+    pull(&source, &dest);
+    let second = event(
+        timestamp + Duration::seconds(9),
+        Duration::seconds(6),
+        "same",
+    );
+    write(&source, std::slice::from_ref(&second));
+    // Model an older sync's heartbeat merge: A[0,10] + clipped B[10,15].
+    dest.heartbeat(
+        DEST,
+        event(
+            timestamp + Duration::seconds(10),
+            Duration::seconds(5),
+            "same",
+        ),
+        0.0,
+    )
+    .unwrap();
+    assert_rows(&dest, &[event(timestamp, Duration::seconds(15), "same")]);
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(&dest, &[first.clone(), second.clone()]);
+    }
+}
+
+#[test]
+fn python_coalesced_recovery_preserves_mixed_payload_timestamp_ties() {
+    let (source, dest, timestamp) = setup();
+    let first = event(timestamp, Duration::seconds(10), "same");
+    write(&source, std::slice::from_ref(&first));
+    pull(&source, &dest);
+    let second = event(
+        timestamp + Duration::seconds(9),
+        Duration::seconds(6),
+        "same",
+    );
+    let sibling = event(second.timestamp, Duration::seconds(7), "different");
+    write(&source, &[second.clone(), sibling]);
+    dest.heartbeat(
+        DEST,
+        event(
+            timestamp + Duration::seconds(10),
+            Duration::seconds(5),
+            "same",
+        ),
+        0.0,
+    )
+    .unwrap();
+    pull(&source, &dest);
+    assert!(
+        rows(&dest).iter().any(|row| row == &second),
+        "coalesced source row must be restored in full: {:?}",
+        rows(&dest)
+    );
+}
+
+#[test]
+fn python_coalesced_recovery_survives_anchor_title_edit() {
+    let (source, dest, timestamp) = setup();
+    write(&source, &[event(timestamp, Duration::seconds(10), "old")]);
+    pull(&source, &dest);
+    let second = event(
+        timestamp + Duration::seconds(9),
+        Duration::seconds(6),
+        "old",
+    );
+    write(&source, std::slice::from_ref(&second));
+    dest.heartbeat(
+        DEST,
+        event(
+            timestamp + Duration::seconds(10),
+            Duration::seconds(5),
+            "old",
+        ),
+        0.0,
+    )
+    .unwrap();
+    let mut first = source
+        .get_events(SOURCE, None, None, None)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.timestamp == timestamp)
+        .unwrap();
+    first.data.insert("title".into(), json!("new"));
+    write(&source, std::slice::from_ref(&first));
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(&dest, &[first.clone(), second.clone()]);
+    }
+}

@@ -441,3 +441,44 @@ fn retry_includes_point_on_an_inexact_http_query_lower_bound() {
     sync(&source, &dest, &SyncSpec::default()).unwrap();
     assert_multiset(&rows(&dest), &[growing, arrival]);
 }
+
+#[test]
+fn recreated_destination_does_not_reuse_an_old_pending_resume_cursor() {
+    let source = source();
+    let dest = FaultDestination::new(Datastore::new_in_memory(false));
+    let historical = vec![
+        event(timestamp(), Duration::seconds(10), "oldest"),
+        event(
+            timestamp() + Duration::days(1),
+            Duration::seconds(10),
+            "later",
+        ),
+    ];
+    write(&source, historical.clone());
+    sync(&source, &dest, &SyncSpec::default()).unwrap();
+    assert_multiset(&rows(&dest), &historical);
+    let source_created = source.get_bucket(SOURCE).unwrap().created;
+    assert_eq!(dest.get_bucket(DEST).unwrap().created, source_created);
+
+    let arrival = event(timestamp() + Duration::days(8), Duration::zero(), "arrival");
+    write(&source, vec![arrival.clone()]);
+    dest.fail_insert.set(Some(0));
+    let error = sync(&source, &dest, &SyncSpec::default()).unwrap_err();
+    assert!(
+        error.contains("injected insert response failure"),
+        "{error}"
+    );
+    dest.store.delete_bucket(DEST).unwrap();
+    dest.store.force_commit().unwrap();
+    assert!(dest.get_bucket(DEST).is_err());
+
+    sync(&source, &dest, &SyncSpec::default()).unwrap();
+    let mut expected = historical;
+    expected.push(arrival);
+    assert_multiset(&rows(&dest), &expected);
+    assert_eq!(
+        dest.get_bucket(DEST).unwrap().created,
+        source_created,
+        "creation metadata must remain the source creation time, not an instance token"
+    );
+}

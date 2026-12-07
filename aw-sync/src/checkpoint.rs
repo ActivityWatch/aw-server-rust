@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::accessmethod::AccessMethod;
 
+pub(crate) const INSTANCE_KEY: &str = "$aw.sync.instance";
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Checkpoint {
@@ -14,6 +16,7 @@ pub(crate) struct Checkpoint {
     source_id: String,
     source_created: Option<DateTime<Utc>>,
     destination_created: Option<DateTime<Utc>>,
+    destination_instance: Option<String>,
     pub resume: Option<DateTime<Utc>>,
     pub initial_import: bool,
 }
@@ -38,6 +41,11 @@ impl Checkpoint {
             source_id: source.id.clone(),
             source_created: source.created,
             destination_created: destination.created,
+            destination_instance: destination
+                .data
+                .get(INSTANCE_KEY)
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
             resume,
             initial_import,
         }
@@ -65,6 +73,8 @@ impl Checkpoint {
         if state.source_id != source.id
             || state.source_created != source.created
             || state.destination_created != bucket.created
+            || state.destination_instance.as_deref()
+                != bucket.data.get(INSTANCE_KEY).and_then(|v| v.as_str())
         {
             return Ok(None);
         }

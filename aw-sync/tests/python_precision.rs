@@ -851,3 +851,63 @@ fn native_start_edit_within_millisecond_is_not_mistaken_for_python_flooring() {
         );
     }
 }
+
+#[test]
+fn python_rounded_partial_cut_near_millisecond_edge_survives_paginated_resume() {
+    let (source, dest, timestamp) = setup();
+    let original = event(
+        timestamp + Duration::microseconds(345),
+        Duration::nanoseconds(100_001_000_100),
+        "partial",
+    );
+    write(&source, &[original]);
+    let spec = SyncSpec {
+        start: Some(timestamp + Duration::seconds(50) + Duration::nanoseconds(999_700)),
+        ..SyncSpec::default()
+    };
+    sync_with(&source, &dest, &spec).unwrap();
+    let initial = rows(&dest);
+    assert_eq!(initial.len(), 1);
+    let later: Vec<_> = (0..5001)
+        .map(|i| {
+            event(
+                timestamp + Duration::seconds(200 + i),
+                Duration::zero(),
+                "later",
+            )
+        })
+        .collect();
+    write(&source, &later);
+    pull(&source, &dest);
+    let actual = rows(&dest);
+    assert_eq!(
+        actual.len(),
+        5002,
+        "partial import must not gain a fragment"
+    );
+    assert!(
+        actual.contains(&initial[0]),
+        "partial row must be unchanged"
+    );
+}
+
+#[test]
+fn python_source_full_page_tie_does_not_create_negative_duration_at_precise_cut() {
+    let (store, _, timestamp) = setup();
+    let mut events = vec![event(timestamp, Duration::zero(), "before-cut"); 5001];
+    events.push(event(timestamp, Duration::seconds(10), "overlaps-cut"));
+    write(&store, &events);
+    let source = PythonDestination(store);
+    let dest = Datastore::new_in_memory(false);
+    let spec = SyncSpec {
+        start: Some(timestamp + Duration::microseconds(300)),
+        ..SyncSpec::default()
+    };
+    sync_with(&source, &dest, &spec).unwrap();
+    let actual = dest.get_events(DEST, None, None, None).unwrap();
+    assert!(
+        actual.iter().all(|row| row.duration >= Duration::zero()),
+        "negative duration at cut"
+    );
+    assert_eq!(actual.len(), 1, "rows ending before cut are not imported");
+}

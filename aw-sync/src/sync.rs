@@ -1148,10 +1148,14 @@ fn reconcile_updated_events(
     for src in unmatched_starts {
         if let Some(idx) = partials.iter().position(|dst| {
             // Infer the original cut from the preserved duration. Python may
-            // have floored that cut on input, shortening the represented end.
+            // have floored that cut on input, shortening the represented end;
+            // timedelta rounding can move the inferred cut across a ms edge.
             let cut = src.timestamp + src.duration - dst.duration;
             dst.timestamp > src.timestamp
-                && (dst.timestamp == cut || dst.timestamp == start_cohort(cut))
+                && (dst.timestamp == cut
+                    || dst.timestamp == start_cohort(cut)
+                    || dst.timestamp == start_cohort(cut - Duration::microseconds(1))
+                    || dst.timestamp == start_cohort(cut + Duration::microseconds(1)))
                 && dst.data == src.data
         }) {
             partials.swap_remove(idx);
@@ -1281,8 +1285,10 @@ fn sync_one(
                     None,
                 )?;
                 chunk.retain(|event| {
-                    event.timestamp == boundary_ts
-                        || resume_sync_at == Some(boundary_ts) && event.timestamp < boundary_ts
+                    (event.timestamp == boundary_ts
+                        || resume_sync_at == Some(boundary_ts) && event.timestamp < boundary_ts)
+                        && resume_sync_at
+                            .is_none_or(|start| event.timestamp + event.duration >= start)
                 });
                 for event in &mut chunk {
                     if let Some(start) = resume_sync_at {
@@ -1314,6 +1320,12 @@ fn sync_one(
             for batch in chunk.chunks(BATCH_SIZE) {
                 print!("({}/…)\r", events_sent);
                 ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
+            }
+            // Rounded HTTP bounds can keep returning the same pre-cursor
+            // millisecond. Once its complete group is handled, there is no
+            // earlier overlap left to fetch.
+            if fetch_end.is_some_and(|end| resume_sync_at.is_some_and(|start| end < start)) {
+                break;
             }
         } else {
             // These source IDs were already matched or copied as complete rows.

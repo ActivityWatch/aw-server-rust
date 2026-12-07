@@ -1055,8 +1055,53 @@ fn reconcile_updated_events(
         }
     }
 
+    // Reserve exact rows globally, then partial imports, before any cohort can
+    // reuse a destination ID for a newly arrived row at an old import cut.
+    let mut source_groups: Vec<_> = src_by_start.into_iter().collect();
+    for (timestamp, srcs) in &mut source_groups {
+        let Some(dsts) = dest_by_start.get_mut(timestamp) else {
+            continue;
+        };
+        let mut remaining = Vec::new();
+        for src in srcs.drain(..) {
+            if let Some(idx) = dsts.iter().position(|dst| dst == &src) {
+                dsts.remove(idx);
+                reconciled.source_ids.insert(
+                    src.id
+                        .ok_or("Cannot reconcile a source event without an ID")?,
+                );
+                reconciled.tail_reconciled |=
+                    Some(*timestamp) == newest_timestamp.map(start_cohort);
+            } else {
+                remaining.push(src);
+            }
+        }
+        *srcs = remaining;
+    }
+    for (_, srcs) in &mut source_groups {
+        let mut remaining = Vec::new();
+        for src in srcs.drain(..) {
+            let partial = dest_by_start.iter().find_map(|(timestamp, dsts)| {
+                dsts.iter()
+                    .position(|dst| is_partial_import(&src, dst))
+                    .map(|idx| (*timestamp, idx))
+            });
+            if let Some((timestamp, idx)) = partial {
+                dest_by_start.get_mut(&timestamp).unwrap().remove(idx);
+                reconciled.source_ids.insert(
+                    src.id
+                        .ok_or("Cannot reconcile a source event without an ID")?,
+                );
+                reconciled.tail_reconciled |= Some(timestamp) == newest_timestamp.map(start_cohort);
+            } else {
+                remaining.push(src);
+            }
+        }
+        *srcs = remaining;
+    }
+
     let mut unmatched_starts = Vec::new();
-    for (timestamp, srcs) in src_by_start {
+    for (timestamp, srcs) in source_groups {
         let Some(mut dsts) = dest_by_start.remove(&timestamp) else {
             unmatched_starts.extend(srcs);
             continue;
@@ -1086,12 +1131,6 @@ fn reconcile_updated_events(
         // Duration can also shrink (including Python's microsecond round-trip).
         unmatched.sort_by_key(|src| src.duration);
         for mut src in unmatched {
-            // A cut and the source start can be in the same millisecond.
-            // Reserve intentional partials before generic same-cohort edits.
-            if let Some(idx) = dsts.iter().position(|dst| is_partial_import(&src, dst)) {
-                dsts.remove(idx);
-                continue;
-            }
             let same_data = dsts
                 .iter()
                 .enumerate()

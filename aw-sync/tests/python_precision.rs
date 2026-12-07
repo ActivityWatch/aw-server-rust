@@ -58,7 +58,9 @@ impl AccessMethod for PythonDestination {
                     "Python source query budget exhausted (paging made no progress)".into(),
                 );
             }
-            self.1.set(Some(remaining - 1));
+            if remaining != usize::MAX {
+                self.1.set(Some(remaining - 1));
+            }
         }
         let start = start.map(floor_ms);
         let end = end.map(|end| {
@@ -77,6 +79,10 @@ impl AccessMethod for PythonDestination {
     }
 
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
+        if events.iter().any(|event| event.id.is_some()) && self.1.get() == Some(usize::MAX) {
+            self.1.set(None);
+            return Err("injected tail write failure".into());
+        }
         AccessMethod::insert_events(
             &self.0,
             bucket_id,
@@ -732,18 +738,8 @@ impl AccessMethod for FlakySource {
         AccessMethod::get_events(&self.store, bucket_id, start, end, limit)
     }
 
-    fn get_events_unclipped(
-        &self,
-        bucket_id: &str,
-        start: Option<DateTime<Utc>>,
-        end: Option<DateTime<Utc>>,
-        limit: Option<u64>,
-    ) -> Result<Vec<Event>, String> {
-        AccessMethod::get_events_unclipped(&self.store, bucket_id, start, end, limit)
-    }
-
-    // Deliberately omit get_event: existing wrappers overriding unclipped reads
-    // must continue to compile without implementing the optional ID endpoint.
+    // Deliberately omit both new methods: an existing wrapper must retain
+    // incremental behavior through the compatibility defaults.
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
         AccessMethod::insert_events(&self.store, bucket_id, events)
     }
@@ -995,4 +991,55 @@ fn python_source_mixed_page_at_precise_resume_keeps_overlapping_arrival() {
         actual.iter().any(|row| row.data == arrival.data),
         "overlapping arrival was dropped"
     );
+}
+
+#[test]
+fn partial_import_is_reserved_before_new_event_at_its_cut_is_matched() {
+    let (source, _, timestamp) = setup();
+    let dest = Datastore::new_in_memory(false);
+    write(
+        &source,
+        &[event(timestamp, Duration::seconds(100), "partial")],
+    );
+    let cut = timestamp + Duration::seconds(50);
+    sync_with(
+        &source,
+        &dest,
+        &SyncSpec {
+            start: Some(cut),
+            ..SyncSpec::default()
+        },
+    )
+    .unwrap();
+    let mut expected = dest.get_events(DEST, None, None, None).unwrap();
+    let arrival = event(cut, Duration::seconds(10), "arrival");
+    write(&source, std::slice::from_ref(&arrival));
+    expected.push(arrival);
+    for _ in 0..3 {
+        sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+        assert_multiset(dest.get_events(DEST, None, None, None).unwrap(), &expected);
+    }
+}
+
+// Executable known failure: incremental writes can advance the implicit cursor
+// beyond a failed final replacement. Requires durable retry/checkpoint semantics;
+// do not disguise this as solved by merely reordering the two write operations.
+#[test]
+#[ignore = "known failure: deferred tail write needs a durable retry checkpoint (PR 938)"]
+fn failed_tail_write_does_not_leave_cursor_beyond_its_edit_window() {
+    let (source, dest, timestamp) = setup();
+    write(
+        &source,
+        &[event(timestamp, Duration::seconds(10), "growing")],
+    );
+    pull(&source, &dest);
+    let mut growing = source.get_events(SOURCE, None, None, None).unwrap()[0].clone();
+    growing.duration = Duration::seconds(20);
+    let arrival = event(timestamp + Duration::days(8), Duration::zero(), "arrival");
+    write(&source, &[growing.clone(), arrival.clone()]);
+    dest.1.set(Some(usize::MAX));
+    let error = sync_with(&source, &dest, &SyncSpec::default()).unwrap_err();
+    assert!(error.contains("injected tail write failure"), "{error}");
+    pull(&source, &dest);
+    assert_rows(&dest, &[growing, arrival]);
 }

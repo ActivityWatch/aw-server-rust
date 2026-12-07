@@ -15,7 +15,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 
 #[derive(Debug)]
-struct PythonDestination(Datastore);
+struct PythonDestination(Datastore, Cell<Option<usize>>);
 
 fn floor_ms(timestamp: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(timestamp.timestamp_millis()).unwrap()
@@ -52,6 +52,14 @@ impl AccessMethod for PythonDestination {
         end: Option<DateTime<Utc>>,
         limit: Option<u64>,
     ) -> Result<Vec<Event>, String> {
+        if let Some(remaining) = self.1.get() {
+            if remaining == 0 {
+                return Err(
+                    "Python source query budget exhausted (paging made no progress)".into(),
+                );
+            }
+            self.1.set(Some(remaining - 1));
+        }
         let start = start.map(floor_ms);
         let end = end.map(|end| {
             let floor = floor_ms(end);
@@ -94,7 +102,7 @@ const DEST: &str = "window-peer-synced-from-peer";
 
 fn setup() -> (Datastore, PythonDestination, DateTime<Utc>) {
     let source = Datastore::new_in_memory(false);
-    let dest = PythonDestination(Datastore::new_in_memory(false));
+    let dest = PythonDestination(Datastore::new_in_memory(false), Cell::new(None));
     let bucket: Bucket = serde_json::from_value(json!({
         "id": SOURCE, "type": "currentwindow", "hostname": "peer", "client": "test"
     }))
@@ -734,10 +742,8 @@ impl AccessMethod for FlakySource {
         AccessMethod::get_events_unclipped(&self.store, bucket_id, start, end, limit)
     }
 
-    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String> {
-        AccessMethod::get_event(&self.store, bucket_id, event_id)
-    }
-
+    // Deliberately omit get_event: existing wrappers overriding unclipped reads
+    // must continue to compile without implementing the optional ID endpoint.
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
         AccessMethod::insert_events(&self.store, bucket_id, events)
     }
@@ -897,7 +903,7 @@ fn python_source_full_page_tie_does_not_create_negative_duration_at_precise_cut(
     let mut events = vec![event(timestamp, Duration::zero(), "before-cut"); 5001];
     events.push(event(timestamp, Duration::seconds(10), "overlaps-cut"));
     write(&store, &events);
-    let source = PythonDestination(store);
+    let source = PythonDestination(store, Cell::new(Some(20)));
     let dest = Datastore::new_in_memory(false);
     let spec = SyncSpec {
         start: Some(timestamp + Duration::microseconds(300)),
@@ -910,4 +916,83 @@ fn python_source_full_page_tie_does_not_create_negative_duration_at_precise_cut(
         "negative duration at cut"
     );
     assert_eq!(actual.len(), 1, "rows ending before cut are not imported");
+}
+
+#[test]
+fn native_partial_import_cut_within_source_millisecond_is_not_expanded() {
+    let (source, _, timestamp) = setup();
+    let dest = Datastore::new_in_memory(false);
+    let original = event(
+        timestamp + Duration::microseconds(100),
+        Duration::seconds(10),
+        "partial",
+    );
+    write(&source, &[original]);
+    let cut = timestamp + Duration::microseconds(700);
+    let spec = SyncSpec {
+        start: Some(cut),
+        ..SyncSpec::default()
+    };
+    sync_with(&source, &dest, &spec).unwrap();
+    let initial = dest.get_events(DEST, None, None, None).unwrap();
+    assert_eq!(initial[0].timestamp, cut);
+    for _ in 0..3 {
+        sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+        assert_multiset(dest.get_events(DEST, None, None, None).unwrap(), &initial);
+    }
+}
+
+#[test]
+fn python_source_oversized_group_advances_without_repeating_or_losing_older_rows() {
+    let (store, _, timestamp) = setup();
+    let mut expected = vec![event(timestamp, Duration::zero(), "same"); 5001];
+    // Native source precision must not be skipped by a millisecond-sized step,
+    // and the exactly aligned next bound must be consumed just once.
+    expected.push(event(
+        timestamp - Duration::microseconds(100),
+        Duration::zero(),
+        "older",
+    ));
+    expected.push(event(
+        timestamp - Duration::milliseconds(1),
+        Duration::zero(),
+        "next-bound",
+    ));
+    expected.push(event(
+        timestamp - Duration::seconds(1),
+        Duration::zero(),
+        "oldest",
+    ));
+    write(&store, &expected);
+    let source = PythonDestination(store, Cell::new(Some(20)));
+    let dest = Datastore::new_in_memory(false);
+    sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+    assert_multiset(dest.get_events(DEST, None, None, None).unwrap(), &expected);
+}
+
+#[test]
+fn python_source_mixed_page_at_precise_resume_keeps_overlapping_arrival() {
+    let (store, _, timestamp) = setup();
+    let old = event(timestamp, Duration::microseconds(500), "old");
+    write(&store, std::slice::from_ref(&old));
+    let source = PythonDestination(store, Cell::new(Some(30)));
+    let dest = Datastore::new_in_memory(false);
+    sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+    let arrival = event(
+        timestamp - Duration::days(8),
+        Duration::days(8) + Duration::seconds(10),
+        "arrival",
+    );
+    let mut later: Vec<_> = (1..5000)
+        .map(|i| event(timestamp + Duration::seconds(i), Duration::zero(), "later"))
+        .collect();
+    later.push(arrival.clone());
+    write(&source.0, &later);
+    sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+    let actual = dest.get_events(DEST, None, None, None).unwrap();
+    assert_eq!(actual.len(), 5001);
+    assert!(
+        actual.iter().any(|row| row.data == arrival.data),
+        "overlapping arrival was dropped"
+    );
 }

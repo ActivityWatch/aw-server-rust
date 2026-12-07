@@ -19,7 +19,10 @@ pub trait AccessMethod: std::fmt::Debug {
         end: Option<DateTime<Utc>>,
         limit: Option<u64>,
     ) -> Result<Vec<Event>, String>;
-    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String>;
+    /// Existing implementors may instead override `get_events_unclipped`.
+    fn get_event(&self, _bucket_id: &str, _event_id: i64) -> Result<Event, String> {
+        Err("AccessMethod does not support fetching an unclipped event by ID".into())
+    }
 
     /// Select overlapping events without using query-clipped rows as identities.
     /// HTTP has no bulk unclipped endpoint: recover only rows touching a bound.

@@ -953,6 +953,18 @@ fn start_cohort(timestamp: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(timestamp.timestamp_millis()).unwrap()
 }
 
+/// Recognize a retained tail from an intentional partial first import.
+fn is_partial_import(src: &Event, dst: &Event) -> bool {
+    // Python may floor the original cut and round its retained duration.
+    let cut = src.timestamp + src.duration - dst.duration;
+    dst.timestamp > src.timestamp
+        && (dst.timestamp == cut
+            || dst.timestamp == start_cohort(cut)
+            || dst.timestamp == start_cohort(cut - Duration::microseconds(1))
+            || dst.timestamp == start_cohort(cut + Duration::microseconds(1)))
+        && dst.data == src.data
+}
+
 /// Reconcile complete rows in the bounded edit window, including live timestamp
 /// ties. A clipped row is not an event identity: Python rounds query bounds to
 /// milliseconds and can return a different duration from the Rust source.
@@ -1074,6 +1086,12 @@ fn reconcile_updated_events(
         // Duration can also shrink (including Python's microsecond round-trip).
         unmatched.sort_by_key(|src| src.duration);
         for mut src in unmatched {
+            // A cut and the source start can be in the same millisecond.
+            // Reserve intentional partials before generic same-cohort edits.
+            if let Some(idx) = dsts.iter().position(|dst| is_partial_import(&src, dst)) {
+                dsts.remove(idx);
+                continue;
+            }
             let same_data = dsts
                 .iter()
                 .enumerate()
@@ -1146,18 +1164,7 @@ fn reconcile_updated_events(
     // consume matches once so genuine same-end/data siblings are preserved.
     let mut partials: Vec<Event> = dest_by_start.into_values().flatten().collect();
     for src in unmatched_starts {
-        if let Some(idx) = partials.iter().position(|dst| {
-            // Infer the original cut from the preserved duration. Python may
-            // have floored that cut on input, shortening the represented end;
-            // timedelta rounding can move the inferred cut across a ms edge.
-            let cut = src.timestamp + src.duration - dst.duration;
-            dst.timestamp > src.timestamp
-                && (dst.timestamp == cut
-                    || dst.timestamp == start_cohort(cut)
-                    || dst.timestamp == start_cohort(cut - Duration::microseconds(1))
-                    || dst.timestamp == start_cohort(cut + Duration::microseconds(1)))
-                && dst.data == src.data
-        }) {
+        if let Some(idx) = partials.iter().position(|dst| is_partial_import(&src, dst)) {
             partials.swap_remove(idx);
             reconciled.source_ids.insert(
                 src.id
@@ -1266,7 +1273,8 @@ fn sync_one(
                 ));
             };
             let boundary_ts = oldest.timestamp;
-            if newest.timestamp != boundary_ts {
+            let complete_boundary = newest.timestamp == boundary_ts;
+            if !complete_boundary {
                 // Safe to pop all boundary_ts events: the `if` guard ensures at least one
                 // earlier event (with a different timestamp) remains in the chunk.
                 while chunk.last().is_some_and(|e| e.timestamp == boundary_ts) {
@@ -1274,19 +1282,24 @@ fn sync_one(
                 }
                 fetch_end = Some(boundary_ts);
             } else {
-                // A genuine tied run can exceed a page (including point events).
-                // Read the complete boundary group instead of silently discarding
-                // its remaining occurrences. Recover full rows before clipping to
-                // the requested import range, not to the point-query bounds.
+                // Python ceils an end bound: boundary-1ns can select this same
+                // oversized group forever. Recover the intervening millisecond
+                // too, then advance to an exactly aligned bound. Leave rows at
+                // that bound to the next page, preserving native sub-ms starts.
+                let next_end = start_cohort(boundary_ts) - Duration::milliseconds(1);
+                let at_resume = resume_sync_at.is_some_and(|start| {
+                    boundary_ts <= start && boundary_ts >= start_cohort(start)
+                });
                 chunk = ds_from.get_events_unclipped(
                     bucket_from.id.as_str(),
-                    Some(boundary_ts),
+                    Some(next_end),
                     Some(boundary_ts),
                     None,
                 )?;
                 chunk.retain(|event| {
-                    (event.timestamp == boundary_ts
-                        || resume_sync_at == Some(boundary_ts) && event.timestamp < boundary_ts)
+                    let effective_start =
+                        resume_sync_at.map_or(event.timestamp, |start| event.timestamp.max(start));
+                    (effective_start > next_end && (effective_start <= boundary_ts || at_resume))
                         && resume_sync_at
                             .is_none_or(|start| event.timestamp + event.duration >= start)
                 });
@@ -1303,7 +1316,7 @@ fn sync_one(
                         }
                     }
                 }
-                fetch_end = Some(boundary_ts - Duration::nanoseconds(1));
+                fetch_end = Some(next_end);
             }
 
             chunk.retain(|e| {
@@ -1324,7 +1337,9 @@ fn sync_one(
             // Rounded HTTP bounds can keep returning the same pre-cursor
             // millisecond. Once its complete group is handled, there is no
             // earlier overlap left to fetch.
-            if fetch_end.is_some_and(|end| resume_sync_at.is_some_and(|start| end < start)) {
+            if complete_boundary
+                && fetch_end.is_some_and(|end| resume_sync_at.is_some_and(|start| end < start))
+            {
                 break;
             }
         } else {

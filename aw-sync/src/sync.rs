@@ -1078,12 +1078,35 @@ fn reconcile_updated_events(
         }
         *srcs = remaining;
     }
+    // A rounded full sibling is stronger evidence than a possible import cut.
+    // Protect it from cross-cohort partial matching; this is only reservation
+    // priority, never permission to suppress a native precise-start update.
+    let complete_candidates: HashSet<i64> = source_groups
+        .iter()
+        .flat_map(|(timestamp, srcs)| {
+            dest_by_start
+                .get(timestamp)
+                .into_iter()
+                .flatten()
+                .filter(|dst| {
+                    srcs.iter().any(|src| {
+                        dst.timestamp <= src.timestamp
+                            && dst.data == src.data
+                            && (dst.duration - src.duration).abs() <= Duration::microseconds(1)
+                    })
+                })
+                .filter_map(|dst| dst.id)
+        })
+        .collect();
     for (_, srcs) in &mut source_groups {
         let mut remaining = Vec::new();
         for src in srcs.drain(..) {
             let partial = dest_by_start.iter().find_map(|(timestamp, dsts)| {
                 dsts.iter()
-                    .position(|dst| is_partial_import(&src, dst))
+                    .position(|dst| {
+                        !dst.id.is_some_and(|id| complete_candidates.contains(&id))
+                            && is_partial_import(&src, dst)
+                    })
                     .map(|idx| (*timestamp, idx))
             });
             if let Some((timestamp, idx)) = partial {

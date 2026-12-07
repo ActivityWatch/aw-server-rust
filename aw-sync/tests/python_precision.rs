@@ -1043,3 +1043,25 @@ fn failed_tail_write_does_not_leave_cursor_beyond_its_edit_window() {
     pull(&source, &dest);
     assert_rows(&dest, &[growing, arrival]);
 }
+
+#[test]
+fn python_complete_same_payload_sibling_is_not_reserved_as_an_import_cut() {
+    let (source, dest, timestamp) = setup();
+    let expected = [
+        event(
+            timestamp + Duration::microseconds(345),
+            Duration::seconds(100),
+            "same",
+        ),
+        event(
+            timestamp + Duration::seconds(50) + Duration::microseconds(678),
+            Duration::seconds(50),
+            "same",
+        ),
+    ];
+    write(&source, &expected);
+    for _ in 0..3 {
+        pull(&source, &dest);
+        assert_rows(&dest, &rounded(&expected));
+    }
+}

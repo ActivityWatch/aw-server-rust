@@ -129,11 +129,13 @@ pub fn load_or_create_sync_config(dir: &Path) -> Result<(SyncConfig, PathBuf), B
 #[cfg(not(target_os = "android"))]
 pub fn read_sync_config(dir: &Path) -> Result<(Option<SyncConfig>, PathBuf), Box<dyn Error>> {
     let path = dir.join("config.toml");
-    if !path.is_file() {
-        return Ok((None, path));
-    }
-    let content = fs::read_to_string(&path)?;
-    let config: SyncConfig = toml::from_str(&content)?;
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((None, path)),
+        Err(err) => return Err(format!("Unable to read {}: {err}", path.display()).into()),
+    };
+    let config: SyncConfig = toml::from_str(&content)
+        .map_err(|err| format!("Unable to parse {}: {err}", path.display()))?;
     Ok((Some(config), path))
 }
 
@@ -190,8 +192,8 @@ pub fn get_server_config_path(testing: bool) -> Result<PathBuf, ()> {
 /// Resolve the sync folder: `AW_SYNC_DIR`, then an absolute `config.toml`
 /// `sync_dir`, then `~/ActivityWatchSync`. The CLI `--sync-dir` flag is
 /// applied by setting the env var before this runs. Relative config paths
-/// are rejected. A missing or unreadable config file is not an error here:
-/// callers that need daemon pull still go through `load_or_create_sync_config`.
+/// are rejected. A missing config file uses the default; an unreadable or
+/// malformed file is an error unless an explicit CLI/environment override wins.
 pub fn resolve_sync_dir(
     env_sync_dir: Option<&str>,
     config_sync_dir: Option<&Path>,
@@ -216,27 +218,27 @@ pub fn resolve_sync_dir(
     Ok(home.join("ActivityWatchSync"))
 }
 
-fn configured_sync_dir() -> Option<PathBuf> {
+fn configured_sync_dir() -> Result<Option<PathBuf>, Box<dyn Error>> {
     #[cfg(not(target_os = "android"))]
     {
-        let dir = config_dir_path().ok()?;
-        let (config, _) = read_sync_config(&dir).ok()?;
-        config.and_then(|cfg| cfg.sync_dir)
+        let dir = config_dir_path()?;
+        let (config, _) = read_sync_config(&dir)?;
+        Ok(config.and_then(|cfg| cfg.sync_dir))
     }
     #[cfg(target_os = "android")]
     {
-        None
+        Ok(None)
     }
 }
 
 pub fn get_sync_dir() -> Result<PathBuf, Box<dyn Error>> {
     // if AW_SYNC_DIR is set, use that (`--sync-dir` sets it first)
     let env_sync_dir = std::env::var("AW_SYNC_DIR").ok();
-    resolve_sync_dir(
-        env_sync_dir.as_deref(),
-        configured_sync_dir().as_deref(),
-        home_dir,
-    )
+    if let Some(dir) = env_sync_dir.as_deref().filter(|dir| !dir.is_empty()) {
+        return resolve_sync_dir(Some(dir), None, home_dir);
+    }
+    let configured = configured_sync_dir()?;
+    resolve_sync_dir(None, configured.as_deref(), home_dir)
 }
 
 /// SyncInterface.kt sets `XDG_DATA_HOME=$filesDir/data` before `loadLibrary`.
@@ -458,6 +460,19 @@ mod tests {
         assert!(config.is_none(), "should return None when file is absent");
         assert!(!path.exists(), "read_sync_config must not create the file");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn read_sync_config_rejects_non_file_and_invalid_utf8() {
+        let dir = temp_sync_config_dir("unreadable");
+        let path = dir.join("config.toml");
+        fs::create_dir_all(&path).unwrap();
+        assert!(read_sync_config(&dir).is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, [0xff]).unwrap();
+        assert!(read_sync_config(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(not(target_os = "android"))]

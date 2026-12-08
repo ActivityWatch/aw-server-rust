@@ -63,6 +63,8 @@ Share the sync directory with Syncthing, Dropbox, Drive, or rsync **before** run
 
 Default directory: `~/ActivityWatchSync`. Override with `--sync-dir`, `AW_SYNC_DIR`, or `sync_dir` in `aw-sync/config.toml` (absolute path). Precedence: CLI > env > config file > default. The default stays in `$HOME` so Syncthing/Dropbox can see it.
 
+A missing config file uses the default. An unreadable or malformed config file is an error, not a fallback to a different sync folder. An explicit `--sync-dir` or non-empty `AW_SYNC_DIR` bypasses config-based folder selection (the daemon still reads its settings when `--mode` is omitted). On Windows, use a TOML literal string such as `sync_dir = 'D:\Sync\AW'` or escape backslashes in a double-quoted string.
+
 Working paths (bare `aw-sync sync`, Android) write:
 
 ```txt

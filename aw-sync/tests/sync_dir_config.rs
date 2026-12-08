@@ -10,10 +10,27 @@ fn status_with_config(config: Option<&[u8]>, override_dir: Option<&str>) -> Outp
     if let Some(content) = config {
         std::fs::write(sync_config.join("config.toml"), content).unwrap();
     }
-    // Reserve a local port without serving requests: status must tolerate an
-    // offline server, and these tests must never contact an external host.
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = socket.local_addr().unwrap().port().to_string();
+    // Own the TCP endpoint for the whole child lifetime. Reject connections
+    // without reading requests so status sees an unavailable server, and no
+    // unrelated local service can receive these requests.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => panic!("test listener failed: {err}"),
+        }
+        if stopped.recv_timeout(std::time::Duration::from_millis(5))
+            != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            break;
+        }
+    });
     let mut command = Command::new(env!("CARGO_BIN_EXE_aw-sync"));
     command
         .args(["--port", &port, "status"])
@@ -26,7 +43,10 @@ fn status_with_config(config: Option<&[u8]>, override_dir: Option<&str>) -> Outp
     if let Some(dir) = override_dir {
         command.env("AW_SYNC_DIR", dir);
     }
-    command.output().unwrap()
+    let output = command.output().unwrap();
+    stop.send(()).unwrap();
+    server.join().unwrap();
+    output
 }
 
 #[test]

@@ -1083,3 +1083,46 @@ fn deleted_straddler_with_adjacent_predecessor_still_reaches_destination() {
         assert_eq!(titles(&dest, &bucket), titles(&src, &bucket));
     }
 }
+
+#[test]
+fn deleted_straddler_does_not_duplicate_an_edited_overlapping_predecessor() {
+    // Range clipping moves a predecessor that crosses the straddler's start to
+    // that start. Its edited payload must not be copied as a "replacement".
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-android-straddler-overlap", "phone");
+    let resume = Utc::now() - Duration::hours(2);
+    let start = resume - Duration::days(8);
+    let before = start - Duration::hours(1);
+    src.insert_events(
+        &bucket,
+        &[
+            event_at(before, Duration::hours(2), "before"),
+            event_at(start, Duration::days(9), "long"),
+            event_at(
+                resume - Duration::minutes(1),
+                Duration::minutes(1),
+                "cursor",
+            ),
+        ],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    sync_push(&src, &dest);
+    delete_event_at(&src, &bucket, start);
+    delete_event_at(&src, &bucket, before);
+    src.insert_events(&bucket, &[event_at(before, Duration::hours(2), "edited")])
+        .unwrap();
+    src.force_commit().unwrap();
+    for _ in 0..2 {
+        sync_push(&src, &dest);
+        // The predecessor edit is older than the lookback, so its old title
+        // stays (documented limitation); it must not be copied a second time.
+        assert_eq!(
+            titles(&dest, &bucket),
+            vec![
+                (before, "before".to_string()),
+                (resume - Duration::minutes(1), "cursor".to_string()),
+            ]
+        );
+    }
+}

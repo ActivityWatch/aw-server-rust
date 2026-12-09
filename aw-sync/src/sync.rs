@@ -1368,6 +1368,13 @@ fn replace_shortened_straddler(
                     })?;
                     datastore.get_event(bucket.id.as_str(), id)
                 })
+                // Clipping also moves an overlapping predecessor to `start`;
+                // only the hydrated start tells it apart.
+                .filter(|event| {
+                    event
+                        .as_ref()
+                        .map_or(true, |event| event.timestamp == start)
+                })
                 .collect()
         };
     let key = |event: &Event| {

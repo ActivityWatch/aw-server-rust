@@ -844,3 +844,38 @@ fn endpoint_zero_duration_clipped_copy_survives_source_title_edit() {
         assert_eq!(after, before);
     }
 }
+
+#[test]
+fn historical_repair_does_not_duplicate_heartbeat_merged_rows() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-android-merged-repair", "phone");
+    let t0 = Utc::now() - Duration::hours(2);
+    // The incremental copy goes through heartbeat(), which merges adjacent
+    // identical rows into one destination interval. The middle source row then
+    // has no matching identity, end fingerprint or destination start, but the
+    // merged interval still covers it.
+    for minute in 0..3 {
+        src.insert_events(
+            &bucket,
+            &[event_at(
+                t0 + Duration::minutes(minute),
+                Duration::minutes(1),
+                "same",
+            )],
+        )
+        .unwrap();
+        src.force_commit().unwrap();
+        sync_push(&src, &dest);
+    }
+    let total = |ds: &Datastore| -> Duration {
+        ds.get_events(&bucket, None, None, None)
+            .unwrap()
+            .iter()
+            .fold(Duration::zero(), |sum, e| sum + e.duration)
+    };
+    assert_eq!(total(&dest), Duration::minutes(3));
+    for _ in 0..2 {
+        sync_push(&src, &dest);
+        assert_eq!(total(&dest), Duration::minutes(3));
+    }
+}

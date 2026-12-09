@@ -1052,6 +1052,37 @@ fn reconcile_updated_events(
         .collect();
     let mut sorted_dest_starts: Vec<_> = dest_starts.iter().copied().collect();
     sorted_dest_starts.sort_unstable();
+    // heartbeat() merges adjacent identical rows into one destination
+    // interval, so a source row can sit inside a longer copy with no matching
+    // start, end or identity. Index destination intervals per payload, sorted
+    // by start with prefix-maximum ends, so repair can see that coverage.
+    let mut dest_coverage_by_data: HashMap<String, Vec<_>> = HashMap::new();
+    for event in &dest_events {
+        dest_coverage_by_data
+            .entry(serde_json::to_string(&event.data).unwrap_or_default())
+            .or_default()
+            .push((event.timestamp, event.timestamp + event.duration));
+    }
+    for intervals in dest_coverage_by_data.values_mut() {
+        intervals.sort_unstable_by_key(|(start, _)| *start);
+        let mut max_end: Option<DateTime<Utc>> = None;
+        for (_, end) in intervals.iter_mut() {
+            let covered_end = max_end.map_or(*end, |previous| previous.max(*end));
+            *end = covered_end;
+            max_end = Some(covered_end);
+        }
+    }
+    let dest_covers = |src: &Event| {
+        dest_coverage_by_data
+            .get(&serde_json::to_string(&src.data).unwrap_or_default())
+            .and_then(|intervals| {
+                intervals
+                    .partition_point(|(start, _)| *start <= src.timestamp)
+                    .checked_sub(1)
+                    .map(|index| intervals[index].1)
+            })
+            .is_some_and(|end| end >= src.timestamp + src.duration)
+    };
     let mut dest_by_identity: HashMap<(DateTime<Utc>, i64), Vec<Event>> = HashMap::new();
     for event in dest_events {
         // Deletions also own a zero-duration row exactly at the cursor. The
@@ -1126,6 +1157,7 @@ fn reconcile_updated_events(
                     let next_start = sorted_dest_starts
                         .get(sorted_dest_starts.partition_point(|start| *start <= src.timestamp));
                     if dest_fingerprints.contains(&boundary_fingerprint(&src))
+                        || dest_covers(&src)
                         || next_start.is_some_and(|start| {
                             *start < end || (*start == end && dest_zero_starts.contains(start))
                         })

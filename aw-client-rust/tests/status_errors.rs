@@ -214,7 +214,7 @@ fn bucket_ids_and_setting_keys_are_encoded_as_one_path_segment() {
             "GET /api/0/buckets/a%23b%3Fc%2Fd/events/count HTTP/1.1",
             "POST /api/0/buckets/a%23b%3Fc%2Fd/heartbeat?pulsetime=5 HTTP/1.1",
             "DELETE /api/0/buckets/a%23b%3Fc%2Fd/events/7 HTTP/1.1",
-            "DELETE /api/0/buckets/a%23b%3Fc%2Fd HTTP/1.1",
+            "DELETE /api/0/buckets/a%23b%3Fc%2Fd?force=1 HTTP/1.1",
             "GET /api/0/settings/ui%23theme HTTP/1.1",
             "GET /api/0/buckets/a%23b%3Fc%2Fd/events/7 HTTP/1.1",
         ]

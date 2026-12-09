@@ -20,7 +20,16 @@ pub trait AccessMethod: std::fmt::Debug {
         limit: Option<u64>,
     ) -> Result<Vec<Event>, String>;
     /// Fetch an event without the range clipping applied by `get_events`.
-    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String>;
+    ///
+    /// The default keeps implementors written before this method compiling. It
+    /// reports the missing capability, so reconciliation that needs an unclipped
+    /// read fails before writing instead of acting on a clipped event.
+    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String> {
+        Err(format!(
+            "get_event is not supported by this access method \
+             (event {event_id} in bucket {bucket_id})"
+        ))
+    }
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String>;
     fn get_event_count(&self, bucket_id: &str) -> Result<i64, String>;
     fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String>;

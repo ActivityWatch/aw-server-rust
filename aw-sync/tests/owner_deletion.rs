@@ -1011,3 +1011,75 @@ fn hydrated_long_interval_deletion_still_overlaps_lookback() {
         );
     }
 }
+
+#[test]
+fn shortening_a_straddling_interval_out_of_the_lookback_keeps_its_activity() {
+    // A duration edit can move a straddling row's end before `lookback_start`.
+    // The source window then omits it while the destination still overlaps,
+    // which must not read as an owner deletion of the still-live prefix.
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(
+        &src,
+        "aw-watcher-android-shortened-out-of-lookback",
+        "phone",
+    );
+    let resume = Utc::now() - Duration::hours(2);
+    let start = resume - Duration::days(8);
+    let cursor = resume - Duration::minutes(1);
+    src.insert_events(
+        &bucket,
+        &[
+            event_at(start, Duration::days(9), "long"),
+            event_at(cursor, Duration::minutes(1), "cursor"),
+        ],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    sync_push(&src, &dest);
+    delete_event_at(&src, &bucket, start);
+    src.insert_events(&bucket, &[event_at(start, Duration::hours(12), "long")])
+        .unwrap();
+    src.force_commit().unwrap();
+    let geometry = |ds: &Datastore| {
+        let mut events = ds.get_events(&bucket, None, None, None).unwrap();
+        events.sort_by_key(|e| e.timestamp);
+        events
+            .into_iter()
+            .map(|e| (e.timestamp, e.duration, e.data["title"].clone()))
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..3 {
+        sync_push(&src, &dest);
+        assert_eq!(geometry(&dest), geometry(&src));
+    }
+}
+
+#[test]
+fn deleted_straddler_with_adjacent_predecessor_still_reaches_destination() {
+    // The straddler probe sees an adjacent predecessor as a zero-duration row
+    // at the deleted row's start; that must not count as a shortened edit.
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-android-straddler-predecessor", "phone");
+    let resume = Utc::now() - Duration::hours(2);
+    let start = resume - Duration::days(8);
+    src.insert_events(
+        &bucket,
+        &[
+            event_at(start - Duration::hours(1), Duration::hours(1), "before"),
+            event_at(start, Duration::days(9), "long"),
+            event_at(
+                resume - Duration::minutes(1),
+                Duration::minutes(1),
+                "cursor",
+            ),
+        ],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    sync_push(&src, &dest);
+    delete_event_at(&src, &bucket, start);
+    for _ in 0..2 {
+        sync_push(&src, &dest);
+        assert_eq!(titles(&dest, &bucket), titles(&src, &bucket));
+    }
+}

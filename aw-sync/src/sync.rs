@@ -1282,7 +1282,7 @@ fn reconcile_updated_events(
         // Range clipping can collapse distinct durations into one identity.
         // A live row backs only its own fingerprint, not every sibling in
         // that identity group.
-        let stale: Vec<i64> = dsts
+        let stale: Vec<Event> = dsts
             .into_iter()
             .filter(|dst| {
                 !src_boundary_fingerprints.contains(&boundary_fingerprint(dst))
@@ -1299,17 +1299,103 @@ fn reconcile_updated_events(
                                     && dst.duration == chrono::Duration::zero())
                         })
             })
-            .filter_map(|dst| dst.id)
             .collect();
-        if stale.is_empty() {
+        let mut stale_ids = Vec::new();
+        let mut inserted_count = 0;
+        for dst in stale {
+            let Some(id) = dst.id else { continue };
+            // A row clipped at the window start may be a straddler whose
+            // owner shortened it to end before `lookback_start`. The source
+            // window then omits it, so absence is not a deletion signal.
+            // Look for a source row with the same true start and replace the
+            // destination copy with it instead of dropping the live prefix.
+            if dst.timestamp == lookback_start {
+                inserted_count += replace_shortened_straddler(
+                    ds_from,
+                    ds_to,
+                    bucket_from,
+                    bucket_to,
+                    id,
+                    lookback_start,
+                )?;
+            }
+            stale_ids.push(id);
+        }
+        if stale_ids.is_empty() {
             continue;
         }
-        counts.net_removed += stale.len();
-        counts.rows_removed += stale.len();
-        ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
+        counts.net_removed += stale_ids.len().saturating_sub(inserted_count);
+        counts.rows_removed += stale_ids.len();
+        ds_to.delete_events_by_id(bucket_to.id.as_str(), stale_ids)?;
         info!("   - Reconciled deleted event at {:?}", ts);
     }
     Ok(counts)
+}
+
+/// Copy the source rows that share a destination straddler's true start and
+/// now end before `lookback_start`, i.e. the owner shortened the straddler out
+/// of the window. Returns how many rows were inserted.
+///
+/// The caller deletes the destination copy afterwards (insert before delete,
+/// as for edits). A crash in between leaves an inserted row that a later pass
+/// recognises and does not insert again.
+fn replace_shortened_straddler(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    bucket_from: &Bucket,
+    bucket_to: &Bucket,
+    dest_id: i64,
+    lookback_start: DateTime<Utc>,
+) -> Result<usize, String> {
+    let start = ds_to.get_event(bucket_to.id.as_str(), dest_id)?.timestamp;
+    if start >= lookback_start {
+        return Ok(0);
+    }
+    // A one-second probe keeps the fetch bounded. Range queries are inclusive
+    // and clip, so an adjacent predecessor shows up as a zero-duration row at
+    // `start`; only positive-duration rows starting there qualify. Hydrate by
+    // ID because the probe also clips their ends.
+    let probe_end = start + Duration::seconds(1);
+    let starting_here =
+        |datastore: &dyn AccessMethod, bucket: &Bucket| -> Result<Vec<Event>, String> {
+            datastore
+                .get_events(bucket.id.as_str(), Some(start), Some(probe_end), None)?
+                .into_iter()
+                .filter(|event| event.timestamp == start && event.duration > Duration::zero())
+                .map(|event| {
+                    let id = event.id.ok_or_else(|| {
+                        format!("Missing event ID during straddler repair in {}", bucket.id)
+                    })?;
+                    datastore.get_event(bucket.id.as_str(), id)
+                })
+                .collect()
+        };
+    let key = |event: &Event| {
+        (
+            event.duration.num_nanoseconds().unwrap_or(0),
+            serde_json::to_string(&event.data).unwrap_or_default(),
+        )
+    };
+    let existing: HashSet<_> = starting_here(ds_to, bucket_to)?
+        .iter()
+        .filter(|event| event.id != Some(dest_id))
+        .map(key)
+        .collect();
+    let replacements: Vec<Event> = starting_here(ds_from, bucket_from)?
+        .into_iter()
+        .filter(|event| event.timestamp + event.duration < lookback_start)
+        .filter(|event| !existing.contains(&key(event)))
+        .map(|mut event| {
+            event.id = None;
+            event
+        })
+        .collect();
+    let inserted = replacements.len();
+    if inserted > 0 {
+        ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
+        info!("   ~ Replaced straddler shortened out of the lookback at {start:?}");
+    }
+    Ok(inserted)
 }
 
 /// Syncs a single bucket from one datastore to another

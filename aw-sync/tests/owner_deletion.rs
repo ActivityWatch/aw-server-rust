@@ -879,3 +879,90 @@ fn historical_repair_does_not_duplicate_heartbeat_merged_rows() {
         assert_eq!(total(&dest), Duration::minutes(3));
     }
 }
+
+#[test]
+fn historical_edit_inside_heartbeat_merged_row_does_not_duplicate_activity() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-android-merged-edit", "phone");
+    let t0 = Utc::now() - Duration::hours(2);
+    for minute in 0..3 {
+        src.insert_events(
+            &bucket,
+            &[event_at(
+                t0 + Duration::minutes(minute),
+                Duration::minutes(1),
+                "same",
+            )],
+        )
+        .unwrap();
+        src.force_commit().unwrap();
+        sync_push(&src, &dest);
+    }
+    let before = dest.get_events(&bucket, None, None, None).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].duration, Duration::minutes(3));
+    delete_event_at(&src, &bucket, t0 + Duration::minutes(1));
+    src.insert_events(
+        &bucket,
+        &[event_at(
+            t0 + Duration::minutes(1),
+            Duration::minutes(1),
+            "edited",
+        )],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    for _ in 0..3 {
+        sync_push(&src, &dest);
+        // Without split provenance, keep the coalesced interval rather than
+        // double-counting a replacement with a different payload inside it.
+        assert_eq!(dest.get_events(&bucket, None, None, None).unwrap(), before);
+    }
+}
+
+#[test]
+fn deletion_of_end_clipped_duration_sibling_preserves_the_live_original() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-android-end-clipped-siblings", "phone");
+    let t0 = Utc::now() - Duration::hours(2);
+    src.insert_events(
+        &bucket,
+        &[
+            event_at(t0, Duration::seconds(100), "same"),
+            event_at(t0, Duration::seconds(200), "same"),
+            event_at(
+                t0 + Duration::seconds(50),
+                Duration::seconds(10),
+                "later-start",
+            ),
+        ],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    sync_push(&src, &dest);
+    let deleted = src
+        .get_events(&bucket, None, None, None)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.duration == Duration::seconds(100))
+        .unwrap()
+        .id
+        .unwrap();
+    src.delete_events_by_id(&bucket, vec![deleted]).unwrap();
+    src.force_commit().unwrap();
+    for _ in 0..3 {
+        sync_push(&src, &dest);
+        let events = dest.get_events(&bucket, None, None, None).unwrap();
+        let same: Vec<_> = events
+            .iter()
+            .filter(|event| event.data["title"] == "same")
+            .collect();
+        assert_eq!(
+            same.len(),
+            1,
+            "deleted sibling or clipped duplicate survived: {events:?}"
+        );
+        assert_eq!(same[0].timestamp, t0);
+        assert_eq!(same[0].duration, Duration::seconds(200));
+    }
+}

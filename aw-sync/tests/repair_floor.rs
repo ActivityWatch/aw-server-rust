@@ -84,7 +84,9 @@ fn historical_repair_does_not_fetch_rows_before_import_floor() {
     for _ in 0..2 {
         source.individual_reads.store(0, Ordering::Relaxed);
         aw_sync::sync_datastores(&source, &destination, true, Some("phone"), &spec).unwrap();
-        assert_eq!(source.individual_reads.load(Ordering::Relaxed), 0);
+        // One end-boundary hydration is required to disambiguate clipping;
+        // neither unmatched row before the import floor should be fetched.
+        assert_eq!(source.individual_reads.load(Ordering::Relaxed), 1);
         assert_eq!(
             destination.get_event_count("window", None, None).unwrap(),
             1

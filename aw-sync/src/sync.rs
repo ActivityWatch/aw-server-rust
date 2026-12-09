@@ -1023,15 +1023,18 @@ fn reconcile_updated_events(
     // A timestamp tie can put the cursor at a zero-duration row while another
     // row at that timestamp extends past it. The range query returns both with
     // duration zero, erasing the identity/fingerprint needed for deletion.
-    // Hydrate only cursor-start rows by ID on both sides. This uses the existing
-    // single-event endpoint, keeps the bounded window, and fails before writes
-    // if any lookup fails. Rows starting before the cursor retain the edit
-    // pass's existing clipped representation.
+    // Any row ending at the cursor may be end-clipped, including rows that
+    // start earlier. Hydrate these by ID on both sides before matching so a
+    // deleted duration sibling cannot be substituted for a live longer row.
+    // The single-event lookups keep the window bounded and fail before writes.
     for (events, datastore, bucket) in [
         (&mut source_events, ds_from, bucket_from),
         (&mut dest_events, ds_to, bucket_to),
     ] {
-        for event in events.iter_mut().filter(|event| event.timestamp == resume) {
+        for event in events
+            .iter_mut()
+            .filter(|event| event.timestamp + event.duration == resume)
+        {
             let id = event.id.ok_or_else(|| {
                 format!("Missing event ID at reconciliation cursor in {}", bucket.id)
             })?;
@@ -1052,36 +1055,26 @@ fn reconcile_updated_events(
         .collect();
     let mut sorted_dest_starts: Vec<_> = dest_starts.iter().copied().collect();
     sorted_dest_starts.sort_unstable();
-    // heartbeat() merges adjacent identical rows into one destination
-    // interval, so a source row can sit inside a longer copy with no matching
-    // start, end or identity. Index destination intervals per payload, sorted
-    // by start with prefix-maximum ends, so repair can see that coverage.
-    let mut dest_coverage_by_data: HashMap<String, Vec<_>> = HashMap::new();
-    for event in &dest_events {
-        dest_coverage_by_data
-            .entry(serde_json::to_string(&event.data).unwrap_or_default())
-            .or_default()
-            .push((event.timestamp, event.timestamp + event.duration));
-    }
-    for intervals in dest_coverage_by_data.values_mut() {
-        intervals.sort_unstable_by_key(|(start, _)| *start);
-        let mut max_end: Option<DateTime<Utc>> = None;
-        for (_, end) in intervals.iter_mut() {
-            let covered_end = max_end.map_or(*end, |previous| previous.max(*end));
-            *end = covered_end;
-            max_end = Some(covered_end);
-        }
+    // heartbeat() coalesces adjacent rows. A later payload edit inside that
+    // interval must not be inserted alongside it, even when the data differs:
+    // without split provenance, preserving stale data is safer than counting
+    // the same activity twice. Index geometry independently of payload.
+    let mut dest_coverage: Vec<_> = dest_events
+        .iter()
+        .map(|event| (event.timestamp, event.timestamp + event.duration))
+        .collect();
+    dest_coverage.sort_unstable_by_key(|(start, _)| *start);
+    let mut max_end: Option<DateTime<Utc>> = None;
+    for (_, end) in &mut dest_coverage {
+        let covered_end = max_end.map_or(*end, |previous| previous.max(*end));
+        *end = covered_end;
+        max_end = Some(covered_end);
     }
     let dest_covers = |src: &Event| {
-        dest_coverage_by_data
-            .get(&serde_json::to_string(&src.data).unwrap_or_default())
-            .and_then(|intervals| {
-                intervals
-                    .partition_point(|(start, _)| *start <= src.timestamp)
-                    .checked_sub(1)
-                    .map(|index| intervals[index].1)
-            })
-            .is_some_and(|end| end >= src.timestamp + src.duration)
+        dest_coverage
+            .partition_point(|(start, _)| *start <= src.timestamp)
+            .checked_sub(1)
+            .is_some_and(|index| dest_coverage[index].1 >= src.timestamp + src.duration)
     };
     let mut dest_by_identity: HashMap<(DateTime<Utc>, i64), Vec<Event>> = HashMap::new();
     for event in dest_events {

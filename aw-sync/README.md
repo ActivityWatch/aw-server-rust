@@ -115,7 +115,7 @@ We also avoid having to implement complex features such as conflict resolution, 
   - **Deletions entirely before the window are not propagated.** The copy on the other devices stays; remove the destination bucket and re-sync to recover. Events overlapping the window participate even when their original start is older: datastore queries clip them to the window, but deletion removes the original row by ID.
   - A destination bucket whose source slice is empty is never pruned, so an emptied or reset source datastore is not mistaken for "the owner deleted everything".
   - **A nonempty backup restore is not detected.** A source rolled back to an older snapshot retains its creation timestamp and can prune newer destination-only activity inside the window. Absence alone cannot distinguish rollback from deliberate deletion. Keep independent backups; this is an unresolved safety limitation, not protection provided by the empty-window or creation-provenance guards.
-- A destination row is matched to its source by timestamp and duration. Rows starting exactly at the resume cursor are fetched by ID before matching, so range-end clipping cannot disguise distinct timestamp-tied durations as identical zero-duration rows. An unmatched source identity at the same timestamp preserves the destination row for incremental duration reconciliation; an already-matched sibling does not preserve a deleted identity. The clip-invariant end time and payload also preserve start-clipped copies of live events (the same fingerprint the resume-boundary dedup uses). This conservative fingerprint exemption can retain a deleted interval if another live interval shares its end time and payload. A destination start covered by an earlier source interval is also retained even when its payload or end changed: without clip provenance it is unsafe to delete that possible start-clipped live copy. Historical title and duration edits of such clipped copies may therefore remain stale until re-syncing a fresh destination. This overlap exemption can also retain a deleted interval covered by another live source interval; preservation is preferred to deleting potentially live activity.
+- A destination row is matched to its source by timestamp and duration. Rows whose queried end equals the resume cursor are fetched by ID before matching, including rows starting earlier, so range-end clipping cannot disguise distinct durations as the same identity. An unmatched source identity at the same timestamp preserves the destination row for incremental duration reconciliation; an already-matched sibling does not preserve a deleted identity. The clip-invariant end time and payload also preserve start-clipped copies of live events (the same fingerprint the resume-boundary dedup uses). This conservative fingerprint exemption can retain a deleted interval if another live interval shares its end time and payload. A destination start covered by an earlier source interval is also retained even when its payload or end changed: without clip provenance it is unsafe to delete that possible start-clipped live copy. Historical title and duration edits of such clipped copies may therefore remain stale until re-syncing a fresh destination. This overlap exemption can also retain a deleted interval covered by another live source interval; preservation is preferred to deleting potentially live activity.
 
 ---
 
@@ -131,7 +131,11 @@ Repair stays inside the seven-day window and the configured `--start-date` floor
 It conservatively skips source rows that could already exist as start-clipped
 copies (matching end/payload, a destination start strictly inside the source
 interval, or a zero-duration destination row at its end),
-as well as unmatched durations at an existing destination start. Endpoint contact
+as well as unmatched durations at an existing destination start. A destination
+interval fully covering a source row also blocks repair regardless of payload:
+heartbeat may have merged several rows before one was edited. Without split
+provenance, that edit can remain stale rather than duplicating activity inside
+the merged interval. Endpoint contact
 with an adjacent positive-duration event does not block repair or deletion;
 zero-duration endpoint copies remain protected. Those ambiguous
 cases retain the clipped-copy/duration-update limitations above; this is not a

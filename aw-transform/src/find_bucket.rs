@@ -25,7 +25,7 @@ pub fn find_bucket<'a>(
                     return Some(bucket.id.to_string());
                 }
                 let candidate = (bucket.hostname.as_str(), bucket.id.as_str());
-                if prefix_match.map_or(true, |best| candidate < best) {
+                if prefix_match.is_none_or(|best| candidate < best) {
                     prefix_match = Some(candidate);
                 }
             }

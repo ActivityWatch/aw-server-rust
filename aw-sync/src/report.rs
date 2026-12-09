@@ -74,7 +74,20 @@ pub struct BucketReport {
     /// Net event-count change (additions minus reconciled deletions), not a
     /// gross insertion count. Keep the serialized name for existing clients.
     pub events_new: i64,
+    /// Rows removed by owner-deletion reconciliation. Gross insertions are
+    /// `events_new + events_removed`. Absent in reports written before this
+    /// field existed, which read as zero removals.
+    #[serde(default)]
+    pub events_removed: i64,
     pub resumed_at: Option<DateTime<Utc>>,
+}
+
+impl BucketReport {
+    /// Gross insertions: the net change with reconciled removals added back.
+    #[cfg(any(target_os = "android", test))]
+    pub fn events_added(&self) -> i64 {
+        self.events_new + self.events_removed
+    }
 }
 
 impl SyncReport {
@@ -142,6 +155,26 @@ impl SyncReport {
             .map(|b| b.events_new)
             .sum::<i64>()
             + self.pushed.iter().map(|b| b.events_new).sum::<i64>()
+    }
+
+    /// Gross insertions across pulled and pushed buckets.
+    #[cfg(any(target_os = "android", test))]
+    pub fn events_added(&self) -> i64 {
+        self.all_buckets().map(BucketReport::events_added).sum()
+    }
+
+    /// Reconciled removals across pulled and pushed buckets.
+    #[cfg(any(target_os = "android", test))]
+    pub fn events_removed(&self) -> i64 {
+        self.all_buckets().map(|b| b.events_removed).sum()
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn all_buckets(&self) -> impl Iterator<Item = &BucketReport> {
+        self.peers
+            .iter()
+            .flat_map(|p| p.buckets.iter())
+            .chain(self.pushed.iter())
     }
 
     pub fn events_pulled(&self) -> i64 {
@@ -219,6 +252,8 @@ impl SyncReport {
             "finished": self.finished.to_rfc3339(),
             "mode": self.mode,
             "events_new": self.events_new(),
+            "events_added": self.events_added(),
+            "events_removed": self.events_removed(),
             "events_pulled": self.events_pulled(),
             "events_pushed": self.events_pushed(),
             "peers_imported": self.peers_imported(),
@@ -441,6 +476,7 @@ mod tests {
             let bucket = BucketReport {
                 bucket_id: "test".into(),
                 events_new: -1,
+                events_removed: 0,
                 resumed_at: None,
             };
             report.peers.push(PeerReport::imported(
@@ -461,6 +497,43 @@ mod tests {
     }
 
     #[test]
+    fn jni_json_reports_gross_added_and_removed_beside_net() {
+        let mut report = SyncReport::new(SyncMode::Pull);
+        report.peers.push(PeerReport::imported(
+            "device".into(),
+            "phone".into(),
+            PathBuf::from("/sync/test.db"),
+            vec![
+                // 2 inserted, 5 removed: net -3, which Android clamps to zero.
+                BucketReport {
+                    bucket_id: "a".into(),
+                    events_new: -3,
+                    events_removed: 5,
+                    resumed_at: None,
+                },
+                BucketReport {
+                    bucket_id: "b".into(),
+                    events_new: 4,
+                    events_removed: 0,
+                    resumed_at: None,
+                },
+            ],
+        ));
+        let json: serde_json::Value = serde_json::from_str(&report.to_jni_json()).unwrap();
+        assert_eq!(json["events_new"], 1, "net contract is unchanged");
+        assert_eq!(json["events_added"], 6);
+        assert_eq!(json["events_removed"], 5);
+    }
+
+    #[test]
+    fn reports_written_before_removals_were_counted_still_load() {
+        let bucket: BucketReport =
+            serde_json::from_str(r#"{"bucket_id":"x","events_new":7,"resumed_at":null}"#).unwrap();
+        assert_eq!(bucket.events_removed, 0);
+        assert_eq!(bucket.events_added(), 7);
+    }
+
+    #[test]
     fn roundtrip_json_and_counts() {
         let mut report = SyncReport::new(SyncMode::Both);
         report.peers.push(PeerReport::imported(
@@ -470,6 +543,7 @@ mod tests {
             vec![BucketReport {
                 bucket_id: "aw-watcher-window".into(),
                 events_new: 10,
+                events_removed: 0,
                 resumed_at: None,
             }],
         ));
@@ -485,6 +559,7 @@ mod tests {
         report.pushed.push(BucketReport {
             bucket_id: "aw-watcher-afk".into(),
             events_new: 3,
+            events_removed: 0,
             resumed_at: None,
         });
         report.finish();
@@ -667,6 +742,7 @@ mod tests {
             vec![BucketReport {
                 bucket_id: "aw-watcher-window".into(),
                 events_new: 7,
+                events_removed: 0,
                 resumed_at: None,
             }],
         ));

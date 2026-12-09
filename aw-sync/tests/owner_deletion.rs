@@ -72,6 +72,12 @@ fn sync_pull(src: &Datastore, dest: &Datastore) {
         .expect("sync_pull failed");
 }
 
+/// Like `sync_push`, returning the per-bucket reports.
+fn sync_push_reports(src: &Datastore, dest: &Datastore) -> Vec<aw_sync::BucketReport> {
+    aw_sync::sync_datastores(src, dest, true, Some("device-phone"), &SyncSpec::default())
+        .expect("sync_push failed")
+}
+
 /// Delete one event on the source, leaving the rest of the bucket intact.
 fn delete_event_at(ds: &Datastore, bucket_id: &str, ts: DateTime<Utc>) {
     let events = ds.get_events(bucket_id, None, None, None).unwrap();
@@ -194,7 +200,16 @@ fn owner_deletion_inside_lookback_reaches_destination() {
     );
 
     delete_event_at(&src, &bucket, t1);
-    sync_push(&src, &dest);
+    let reports = sync_push_reports(&src, &dest);
+    // The report keeps the net contract and also exposes the gross removal, so
+    // a client that clamps negative nets (aw-android) can still show it.
+    assert_eq!(reports[0].events_new, -1);
+    assert_eq!(reports[0].events_removed, 1);
+    assert_eq!(
+        reports[0].events_new + reports[0].events_removed,
+        0,
+        "gross insertions"
+    );
 
     // Source of truth: the owner deleted this event. The single-writer model
     // makes the source authoritative for its own bucket, so the destination

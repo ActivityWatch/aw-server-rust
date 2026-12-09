@@ -1605,6 +1605,7 @@ fn sync_one(
     Ok(BucketReport {
         bucket_id: bucket_to.id,
         events_new: new_events_count,
+        events_removed: reconciled_deletions as i64,
         resumed_at: resume_sync_at,
     })
 }

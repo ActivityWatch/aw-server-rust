@@ -1059,6 +1059,32 @@ fn reconcile_updated_events(
         }
     }
 
+    // Python destinations keep microseconds; Rust keeps nanoseconds. Match at
+    // the shared precision, or every unchanged sub-microsecond row reads as
+    // missing (repair re-inserts it) and its rounded copy as deleted.
+    // Replacements are written with the source's own precision.
+    let source_geometry: HashMap<i64, (DateTime<Utc>, Duration)> = source_events
+        .iter()
+        .filter_map(|event| event.id.map(|id| (id, (event.timestamp, event.duration))))
+        .collect();
+    for event in source_events.iter_mut().chain(dest_events.iter_mut()) {
+        if let (Some(timestamp), Some(duration)) = (
+            DateTime::from_timestamp_micros(event.timestamp.timestamp_micros()),
+            event.duration.num_microseconds(),
+        ) {
+            event.timestamp = timestamp;
+            event.duration = Duration::microseconds(duration);
+        }
+    }
+
+    // Compare window bounds at the same precision. Truncation is monotone, so
+    // the window's ordering is preserved.
+    let micros_floor = |instant: DateTime<Utc>| {
+        DateTime::from_timestamp_micros(instant.timestamp_micros()).unwrap_or(instant)
+    };
+    let lookback_start = micros_floor(lookback_start);
+    let resume = micros_floor(resume);
+
     // Missing historical rows can be replacements inserted after an earlier
     // pass observed the delete half of an edit. Retain destination geometry
     // before consuming the identity map so repair does not duplicate a
@@ -1234,6 +1260,12 @@ fn reconcile_updated_events(
             let replacements: Vec<Event> = to_insert
                 .into_iter()
                 .map(|mut src| {
+                    if let Some((timestamp, duration)) =
+                        src.id.and_then(|id| source_geometry.get(&id))
+                    {
+                        src.timestamp = *timestamp;
+                        src.duration = *duration;
+                    }
                     src.id = None;
                     src
                 })

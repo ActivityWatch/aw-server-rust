@@ -982,6 +982,15 @@ fn boundary_fingerprint(event: &Event) -> (i64, String) {
 /// Returns the number of destination rows removed as owner-originated
 /// deletions, so the caller can distinguish that expected shrink from the
 /// incremental copy losing events.
+/// What one reconcile pass removed from the destination.
+#[derive(Debug, Default, Clone, Copy)]
+struct ReconcileCounts {
+    /// Removals net of replacement inserts: the shrink the copy invariant allows.
+    net_removed: usize,
+    /// Every destination row deleted, including rows replaced by an edit.
+    rows_removed: usize,
+}
+
 fn reconcile_updated_events(
     ds_from: &dyn AccessMethod,
     ds_to: &dyn AccessMethod,
@@ -989,9 +998,9 @@ fn reconcile_updated_events(
     bucket_to: &Bucket,
     resume_sync_at: Option<DateTime<Utc>>,
     repair_start: Option<DateTime<Utc>>,
-) -> Result<usize, String> {
+) -> Result<ReconcileCounts, String> {
     let Some(resume) = resume_sync_at else {
-        return Ok(0);
+        return Ok(ReconcileCounts::default());
     };
     let lookback_start = resume - EDIT_RECONCILE_LOOKBACK;
 
@@ -1142,7 +1151,7 @@ fn reconcile_updated_events(
             .push(src);
     }
 
-    let mut deleted = 0usize;
+    let mut counts = ReconcileCounts::default();
     for (identity, srcs) in src_by_identity {
         let mut dsts = match dest_by_identity.remove(&identity) {
             Some(dsts) if !dsts.is_empty() => dsts,
@@ -1235,7 +1244,8 @@ fn reconcile_updated_events(
         if !stale.is_empty() {
             let removed_count = stale.len();
             ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
-            deleted += removed_count.saturating_sub(inserted_count);
+            counts.net_removed += removed_count.saturating_sub(inserted_count);
+            counts.rows_removed += removed_count;
         }
         info!("   ~ Reconciled edited event at {:?}", ts);
     }
@@ -1262,7 +1272,7 @@ fn reconcile_updated_events(
     // from a reset datastore, so it must not be read as "the owner deleted
     // everything".
     if src_timestamps.is_empty() {
-        return Ok(deleted);
+        return Ok(counts);
     }
     for (identity, dsts) in dest_by_identity {
         let ts = identity.0;
@@ -1294,11 +1304,12 @@ fn reconcile_updated_events(
         if stale.is_empty() {
             continue;
         }
-        deleted += stale.len();
+        counts.net_removed += stale.len();
+        counts.rows_removed += stale.len();
         ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
         info!("   - Reconciled deleted event at {:?}", ts);
     }
-    Ok(deleted)
+    Ok(counts)
 }
 
 /// Syncs a single bucket from one datastore to another
@@ -1353,7 +1364,10 @@ fn sync_one(
         info!("   + Starting from beginning");
     }
 
-    let reconciled_deletions = if can_reconcile {
+    let ReconcileCounts {
+        net_removed: reconciled_deletions,
+        rows_removed,
+    } = if can_reconcile {
         reconcile_updated_events(
             ds_from,
             ds_to,
@@ -1364,7 +1378,7 @@ fn sync_one(
         )?
     } else {
         warn!("   ! Skipping edit/deletion reconciliation for '{}': creation provenance is missing or differs", bucket_to.id);
-        0
+        ReconcileCounts::default()
     };
 
     // Build a fingerprint set of events already at the tail of the destination, to dedup
@@ -1605,7 +1619,7 @@ fn sync_one(
     Ok(BucketReport {
         bucket_id: bucket_to.id,
         events_new: new_events_count,
-        events_removed: reconciled_deletions as i64,
+        events_removed: rows_removed as i64,
         resumed_at: resume_sync_at,
     })
 }

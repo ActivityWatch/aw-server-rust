@@ -966,3 +966,33 @@ fn deletion_of_end_clipped_duration_sibling_preserves_the_live_original() {
         assert_eq!(same[0].duration, Duration::seconds(200));
     }
 }
+
+#[test]
+fn hydrated_long_interval_deletion_still_overlaps_lookback() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-android-hydrated-lookback", "phone");
+    let resume = Utc::now() - Duration::hours(2);
+    let start = resume - Duration::days(8);
+    src.insert_events(
+        &bucket,
+        &[
+            event_at(start, Duration::days(9), "long"),
+            event_at(
+                resume - Duration::minutes(1),
+                Duration::minutes(1),
+                "cursor",
+            ),
+        ],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    sync_push(&src, &dest);
+    delete_event_at(&src, &bucket, start);
+    for _ in 0..3 {
+        sync_push(&src, &dest);
+        assert_eq!(
+            titles(&dest, &bucket),
+            vec![(resume - Duration::minutes(1), "cursor".to_string())]
+        );
+    }
+}

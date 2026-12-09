@@ -1039,6 +1039,14 @@ fn reconcile_updated_events(
                 format!("Missing event ID at reconciliation cursor in {}", bucket.id)
             })?;
             *event = datastore.get_event(bucket.id.as_str(), id)?;
+            // Undo only the end clip. Retain the window-start representation
+            // on both sides so overlapping rows still participate and match
+            // their non-hydrated counterparts without expanding the window.
+            if event.timestamp < lookback_start {
+                let end = event.timestamp + event.duration;
+                event.timestamp = lookback_start;
+                event.duration = end - lookback_start;
+            }
         }
     }
 

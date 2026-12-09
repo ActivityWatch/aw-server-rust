@@ -4,8 +4,10 @@ use aw_models::Bucket;
 ///
 /// An exact id match wins. Otherwise, when several buckets match the prefix, the choice is
 /// deterministic and independent of the iteration order of `buckets`: the one with the smallest
-/// (hostname, id). That way two lookups without a hostname (e.g. window and AFK) pick the same
-/// host whenever that host has both buckets, instead of mixing hosts depending on map order.
+/// (hostname, id). Separate prefix lookups (e.g. window and AFK) agree on a host only when their
+/// smallest matching hostname is the same. For example, if hostA has only a window bucket and
+/// hostB has both, window selects hostA and AFK selects hostB. Use a hostname filter to require
+/// lookups to select the same host.
 pub fn find_bucket<'a>(
     bucket_filter: &str,
     hostname_filter: &Option<String>,
@@ -126,18 +128,43 @@ mod tests {
     }
 
     #[test]
+    fn test_find_bucket_partial_pairs_can_select_different_hosts() {
+        let mut buckets = vec![
+            bucket("aw-watcher-window_hostA", "hostA"),
+            bucket("aw-watcher-window_hostB", "hostB"),
+            bucket("aw-watcher-afk_hostB", "hostB"),
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                find_bucket("aw-watcher-window_", &None, &buckets).as_deref(),
+                Some("aw-watcher-window_hostA")
+            );
+            assert_eq!(
+                find_bucket("aw-watcher-afk_", &None, &buckets).as_deref(),
+                Some("aw-watcher-afk_hostB")
+            );
+            buckets.reverse();
+        }
+    }
+
+    #[test]
     fn test_find_bucket_exact_match_and_hostname_filter_still_win() {
-        let buckets = vec![
+        let mut buckets = vec![
             bucket("aw-watcher-window_hostB", "hostB"),
             bucket("aw-watcher-window_hostA", "hostA"),
+            // Competes with the exact id above and sorts before it by hostname.
+            bucket("aw-watcher-window_hostB_extra", "hostA"),
         ];
-        assert_eq!(
-            find_bucket("aw-watcher-window_hostB", &None, &buckets).as_deref(),
-            Some("aw-watcher-window_hostB")
-        );
-        assert_eq!(
-            find_bucket("aw-watcher-window_", &Some("hostB".to_string()), &buckets).as_deref(),
-            Some("aw-watcher-window_hostB")
-        );
+        for _ in 0..2 {
+            assert_eq!(
+                find_bucket("aw-watcher-window_hostB", &None, &buckets).as_deref(),
+                Some("aw-watcher-window_hostB")
+            );
+            assert_eq!(
+                find_bucket("aw-watcher-window_", &Some("hostB".to_string()), &buckets).as_deref(),
+                Some("aw-watcher-window_hostB")
+            );
+            buckets.reverse();
+        }
     }
 }

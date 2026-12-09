@@ -218,7 +218,8 @@ impl AwClient {
 
     pub async fn delete_bucket(&self, bucketname: &str) -> Result<(), reqwest::Error> {
         let url = self.api_url(&["buckets", bucketname]);
-        Self::send_success(self.client.delete(url)).await?;
+        // aw-server refuses an unforced delete outside testing mode (see ActivityWatch/aw-server-rust#883)
+        Self::send_success(self.client.delete(url).query(&[("force", "1")])).await?;
         Ok(())
     }
 

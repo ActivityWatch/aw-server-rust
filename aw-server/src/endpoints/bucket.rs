@@ -15,6 +15,7 @@ use aw_models::Event;
 use rocket::http::Status;
 use rocket::State;
 
+use crate::config::AWConfig;
 use crate::endpoints::query_cache::event_range;
 use crate::endpoints::util::{ApiJson, BucketEventsCsvRocket, BucketsExportRocket};
 use crate::endpoints::{lock_ignoring_poison, HttpErrorJson, ServerState};
@@ -432,8 +433,25 @@ pub fn bucket_events_get_csv(
     BucketEventsCsvRocket::new(&state.datastore, bucket_id, starttime, endtime, limit)
 }
 
-#[delete("/<bucket_id>")]
-pub fn bucket_delete(bucket_id: &str, state: &State<ServerState>) -> Result<(), HttpErrorJson> {
+/// Deletes a bucket and all its events.
+///
+/// Like aw-server (Python), outside of testing mode this requires `?force=1`, so that a client
+/// that did not explicitly ask for an irreversible delete (e.g. aw-client's default
+/// `delete_bucket(id, force=False)`) cannot lose data.
+#[delete("/<bucket_id>?<force>")]
+pub fn bucket_delete(
+    bucket_id: &str,
+    force: Option<&str>,
+    state: &State<ServerState>,
+    config: &State<AWConfig>,
+) -> Result<(), HttpErrorJson> {
+    if !config.testing && force != Some("1") {
+        return Err(HttpErrorJson::new(
+            Status::Unauthorized,
+            "Deleting buckets is only permitted if aw-server is running in testing mode or if ?force=1"
+                .to_string(),
+        ));
+    }
     let datastore = &state.datastore;
     match datastore.delete_bucket(bucket_id) {
         Ok(_) => {

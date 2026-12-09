@@ -446,7 +446,7 @@ mod api_tests {
 
         // Delete bucket
         res = client
-            .delete("/api/0/buckets/id")
+            .delete("/api/0/buckets/id?force=1")
             .header(ContentType::JSON)
             .header(Header::new("Host", "127.0.0.1:5600"))
             .dispatch();
@@ -765,11 +765,75 @@ mod api_tests {
 
         // Delete bucket
         let res = client
-            .delete("/api/0/buckets/id")
+            .delete("/api/0/buckets/id?force=1")
             .header(ContentType::JSON)
             .header(Header::new("Host", "127.0.0.1:5600"))
             .dispatch();
         assert_eq!(res.status(), rocket::http::Status::Ok);
+    }
+
+    fn bucket_exists(client: &Client, id: &str) -> bool {
+        client
+            .get(format!("/api/0/buckets/{id}"))
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .dispatch()
+            .status()
+            == Status::Ok
+    }
+
+    fn client_with_testing(testing: bool) -> Client {
+        let state = endpoints::ServerState::new(
+            aw_datastore::Datastore::new_in_memory(false),
+            endpoints::AssetResolver::new(None),
+            "test_id".to_string(),
+        );
+        let mut aw_config = config::AWConfig::default();
+        aw_config.testing = testing;
+        let client = Client::untracked(endpoints::build_rocket(state, aw_config)).unwrap();
+        let status = client
+            .post("/api/0/buckets/vb")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .body(r#"{"client":"t","type":"t","hostname":"h"}"#)
+            .dispatch()
+            .status();
+        assert_eq!(status, Status::Ok);
+        client
+    }
+
+    /// ActivityWatch/aw-server-rust#883: DELETE without ?force=1 used to delete the bucket and
+    /// all its events outside testing mode; aw-server (Python) refuses with 401.
+    #[test]
+    fn test_bucket_delete_requires_force_outside_testing() {
+        let client = client_with_testing(false);
+        for url in ["/api/0/buckets/vb", "/api/0/buckets/vb?force=0"] {
+            let res = client
+                .delete(url)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .dispatch();
+            assert_eq!(res.status(), Status::Unauthorized, "{url}");
+            assert!(
+                bucket_exists(&client, "vb"),
+                "{url} must not delete the bucket"
+            );
+        }
+        let res = client
+            .delete("/api/0/buckets/vb?force=1")
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .dispatch();
+        assert_eq!(res.status(), Status::Ok);
+        assert!(!bucket_exists(&client, "vb"));
+    }
+
+    #[test]
+    fn test_bucket_delete_without_force_allowed_in_testing_mode() {
+        let client = client_with_testing(true);
+        let res = client
+            .delete("/api/0/buckets/vb")
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .dispatch();
+        assert_eq!(res.status(), Status::Ok);
+        assert!(!bucket_exists(&client, "vb"));
     }
 
     #[test]
@@ -1549,7 +1613,7 @@ mod api_tests {
 
         // Delete bucket so we can import it again
         let res = client
-            .delete("/api/0/buckets/id1")
+            .delete("/api/0/buckets/id1?force=1")
             .header(ContentType::JSON)
             .header(Header::new("Host", "127.0.0.1:5600"))
             .dispatch();
@@ -1711,7 +1775,7 @@ mod api_tests {
 
         // Deleted bucket: the reader must not keep resolving it.
         let res = client
-            .delete("/api/0/buckets/readerbucket")
+            .delete("/api/0/buckets/readerbucket?force=1")
             .header(host.clone())
             .dispatch();
         assert_eq!(res.status(), Status::Ok);

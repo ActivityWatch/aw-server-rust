@@ -143,11 +143,15 @@ full historical backfill or a transaction across the owner's edit operations.
 
 If reconciliation deletes the cursor row, incremental copying resumes from the
 surviving destination tail so a replacement crossing the old cursor retains its
-full prefix. A merged destination interval containing a later, fully contained
-same-payload source segment is retained even if its first source segment was
-deleted. Repair already skipped that surviving segment because the merged row
-covers it; deleting the merged row would lose live activity. This conservative
-case can retain the deleted prefix and stale titles until a fresh re-sync.
+full prefix. When repair skips a source row because a destination interval
+covers it, that exact backing interval is retained through the deletion pass,
+even if its first source segment was deleted and every surviving segment has a
+new payload. Deleting the backing interval would lose the live activity repair
+relied on it to preserve. This conservative case can retain the deleted prefix
+and stale titles until a fresh re-sync. A straddling interval shortened to end
+before the lookback is replaced from a bounded source probe at its stored start;
+when that start is the configured import floor, replacement keeps only the
+live suffix at or after the floor.
 
 ## Advanced usage
 

@@ -1104,21 +1104,30 @@ fn reconcile_updated_events(
     // the same activity twice. Index geometry independently of payload.
     let mut dest_coverage: Vec<_> = dest_events
         .iter()
-        .map(|event| (event.timestamp, event.timestamp + event.duration))
+        .map(|event| {
+            (
+                event.timestamp,
+                (event.timestamp + event.duration, event.id),
+            )
+        })
         .collect();
     dest_coverage.sort_unstable_by_key(|(start, _)| *start);
-    let mut max_end: Option<DateTime<Utc>> = None;
-    for (_, end) in &mut dest_coverage {
-        let covered_end = max_end.map_or(*end, |previous| previous.max(*end));
-        *end = covered_end;
-        max_end = Some(covered_end);
+    let mut max_end: Option<(DateTime<Utc>, Option<i64>)> = None;
+    for (_, covering) in &mut dest_coverage {
+        let best = max_end.map_or(*covering, |previous| previous.max(*covering));
+        *covering = best;
+        max_end = Some(best);
     }
-    let dest_covers = |src: &Event| {
-        dest_coverage
+    let dest_covering_id = |src: &Event| {
+        let index = dest_coverage
             .partition_point(|(start, _)| *start <= src.timestamp)
-            .checked_sub(1)
-            .is_some_and(|index| dest_coverage[index].1 >= src.timestamp + src.duration)
+            .checked_sub(1)?;
+        let (end, id) = dest_coverage[index].1;
+        (end >= src.timestamp + src.duration)
+            .then_some(id)
+            .flatten()
     };
+    let mut repair_backing_ids = HashSet::new();
     let mut dest_by_identity: HashMap<(DateTime<Utc>, i64), Vec<Event>> = HashMap::new();
     for event in dest_events {
         // Deletions also own a zero-duration row exactly at the cursor. The
@@ -1141,28 +1150,7 @@ fn reconcile_updated_events(
         .map(|event| (event.timestamp, event.timestamp + event.duration))
         .collect();
     source_coverage.sort_unstable_by_key(|(start, _)| *start);
-    // Index surviving segments by payload and end, with prefix-maximum starts.
-    // A fully contained same-payload segment can be part of a coalesced row;
-    // merely crossing it (or an unrelated row inside it) is not evidence.
-    type Segment = (DateTime<Utc>, DateTime<Utc>);
-    let mut source_segments: HashMap<String, Vec<Segment>> = HashMap::new();
-    for event in source_events
-        .iter()
-        .filter(|event| event.duration > Duration::zero())
-    {
-        source_segments
-            .entry(serde_json::to_string(&event.data).unwrap())
-            .or_default()
-            .push((event.timestamp + event.duration, event.timestamp));
-    }
-    for segments in source_segments.values_mut() {
-        segments.sort_unstable();
-        let mut max_start = None;
-        for (_, start) in segments {
-            *start = max_start.map_or(*start, |previous: DateTime<Utc>| previous.max(*start));
-            max_start = Some(*start);
-        }
-    }
+
     let mut max_end = None;
     for (_, end) in &mut source_coverage {
         let covered_end = max_end.map_or(*end, |previous: DateTime<Utc>| previous.max(*end));
@@ -1214,8 +1202,14 @@ fn reconcile_updated_events(
                     let end = src.timestamp + src.duration;
                     let next_start = sorted_dest_starts
                         .get(sorted_dest_starts.partition_point(|start| *start <= src.timestamp));
+                    if let Some(id) = dest_covering_id(&src) {
+                        // Repair relies on this row to preserve live activity.
+                        // Keep that exact backing row through the deletion pass,
+                        // including when every surviving segment changed payload.
+                        repair_backing_ids.insert(id);
+                        continue;
+                    }
                     if dest_fingerprints.contains(&boundary_fingerprint(&src))
-                        || dest_covers(&src)
                         || next_start.is_some_and(|start| {
                             *start < end || (*start == end && dest_zero_starts.contains(start))
                         })
@@ -1340,19 +1334,7 @@ fn reconcile_updated_events(
             .into_iter()
             .filter(|dst| {
                 !src_boundary_fingerprints.contains(&boundary_fingerprint(dst))
-                    // A heartbeat-merged row may have lost its first source
-                    // segment while retaining later ones. Repair skipped those
-                    // segments because this row covers them; do not delete the
-                    // only destination copy of their activity. Without split
-                    // provenance, preserve the stale merged row conservatively.
-                    && !source_segments
-                        .get(&serde_json::to_string(&dst.data).unwrap())
-                        .is_some_and(|segments| {
-                            segments
-                                .partition_point(|(end, _)| *end <= dst.timestamp + dst.duration)
-                                .checked_sub(1)
-                                .is_some_and(|index| segments[index].1 > dst.timestamp)
-                        })
+                    && !dst.id.is_some_and(|id| repair_backing_ids.contains(&id))
                     && !source_coverage
                         .partition_point(|(start, _)| *start < dst.timestamp)
                         .checked_sub(1)
@@ -1383,7 +1365,7 @@ fn reconcile_updated_events(
                     bucket_from,
                     bucket_to,
                     id,
-                    lookback_start,
+                    (lookback_start, repair_start),
                 )?;
             }
             stale_ids.push(id);
@@ -1412,8 +1394,9 @@ fn replace_shortened_straddler(
     bucket_from: &Bucket,
     bucket_to: &Bucket,
     dest_id: i64,
-    lookback_start: DateTime<Utc>,
+    bounds: (DateTime<Utc>, Option<DateTime<Utc>>),
 ) -> Result<usize, String> {
+    let (lookback_start, repair_start) = bounds;
     let start = ds_to.get_event(bucket_to.id.as_str(), dest_id)?.timestamp;
     if start >= lookback_start {
         return Ok(0);
@@ -1422,7 +1405,10 @@ fn replace_shortened_straddler(
     // probe clips ends, and range clipping moves any predecessor that touches
     // or crosses `start` to `start` (an adjacent one as a zero-duration row).
     // Only the hydrated start tells those apart from a row that truly starts
-    // here, which may itself have been shortened to zero duration.
+    // here, which may itself have been shortened to zero duration. At the
+    // configured import floor, however, the destination itself can be clipped:
+    // compare source rows after the same floor clip instead of losing their
+    // still-live suffix. An adjacent predecessor ending there is not a suffix.
     let probe_end = start + Duration::seconds(1);
     let starting_here =
         |datastore: &dyn AccessMethod, bucket: &Bucket| -> Result<Vec<Event>, String> {
@@ -1436,10 +1422,22 @@ fn replace_shortened_straddler(
                     })?;
                     datastore.get_event(bucket.id.as_str(), id)
                 })
-                .filter(|event| {
-                    event
-                        .as_ref()
-                        .map_or(true, |event| event.timestamp == start)
+                .filter_map(|event| match event {
+                    Ok(mut event) => {
+                        if event.timestamp == start {
+                            Some(Ok(event))
+                        } else if repair_start == Some(start)
+                            && event.timestamp < start
+                            && event.timestamp + event.duration > start
+                        {
+                            event.duration = event.timestamp + event.duration - start;
+                            event.timestamp = start;
+                            Some(Ok(event))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(error) => Some(Err(error)),
                 })
                 .collect()
         };

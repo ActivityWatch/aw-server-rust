@@ -1246,3 +1246,96 @@ fn deleting_merged_prefix_preserves_surviving_source_activity() {
         assert_eq!(dest.get_events(&bucket, None, None, None).unwrap(), before);
     }
 }
+
+#[test]
+fn fully_edited_merged_survivors_are_not_lost_before_backlog_advances_window() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-merged-all-edited", "phone");
+    let t0 = Utc::now() - Duration::days(12);
+    for minute in 0..3 {
+        src.insert_events(
+            &bucket,
+            &[event_at(
+                t0 + Duration::minutes(minute),
+                Duration::minutes(1),
+                "same",
+            )],
+        )
+        .unwrap();
+        src.force_commit().unwrap();
+        sync_push(&src, &dest);
+    }
+    src.insert_events(
+        &bucket,
+        &[event_at(
+            t0 + Duration::minutes(5),
+            Duration::minutes(1),
+            "cursor",
+        )],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    sync_push(&src, &dest);
+    for minute in 0..3 {
+        delete_event_at(&src, &bucket, t0 + Duration::minutes(minute));
+    }
+    src.insert_events(
+        &bucket,
+        &[
+            event_at(t0 + Duration::minutes(1), Duration::minutes(1), "B"),
+            event_at(t0 + Duration::minutes(2), Duration::minutes(1), "C"),
+            event_at(t0 + Duration::days(10), Duration::minutes(1), "backlog"),
+        ],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    for _ in 0..3 {
+        sync_push(&src, &dest);
+        let rows = dest.get_events(&bucket, None, None, None).unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row.timestamp == t0 && row.duration == Duration::minutes(3)),
+            "merged copy must retain surviving activity: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn import_floor_clipped_straddler_shortening_preserves_live_suffix() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-floor-straddler", "phone");
+    let t0 = Utc::now() - Duration::days(12);
+    src.insert_events(
+        &bucket,
+        &[
+            event_at(t0, Duration::days(8), "long"),
+            event_at(
+                t0 + Duration::days(10) - Duration::minutes(1),
+                Duration::minutes(1),
+                "cursor",
+            ),
+        ],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    let spec = SyncSpec {
+        start: Some(t0 + Duration::days(1)),
+        ..SyncSpec::default()
+    };
+    aw_sync::sync_datastores(&src, &dest, true, Some("device-phone"), &spec).unwrap();
+    delete_event_at(&src, &bucket, t0);
+    src.insert_events(&bucket, &[event_at(t0, Duration::days(2), "long")])
+        .unwrap();
+    src.force_commit().unwrap();
+    for _ in 0..3 {
+        aw_sync::sync_datastores(&src, &dest, true, Some("device-phone"), &spec).unwrap();
+        let rows = dest.get_events(&bucket, None, None, None).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.data["title"] == "long")
+            .expect("live suffix missing");
+        assert_eq!(row.timestamp, t0 + Duration::days(1));
+        assert_eq!(row.duration, Duration::days(1));
+        assert_eq!(rows.len(), 2);
+    }
+}

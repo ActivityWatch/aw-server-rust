@@ -1351,25 +1351,24 @@ fn replace_shortened_straddler(
     if start >= lookback_start {
         return Ok(0);
     }
-    // A one-second probe keeps the fetch bounded. Range queries are inclusive
-    // and clip, so an adjacent predecessor shows up as a zero-duration row at
-    // `start`; only positive-duration rows starting there qualify. Hydrate by
-    // ID because the probe also clips their ends.
+    // A one-second probe keeps the fetch bounded. Hydrate by ID because the
+    // probe clips ends, and range clipping moves any predecessor that touches
+    // or crosses `start` to `start` (an adjacent one as a zero-duration row).
+    // Only the hydrated start tells those apart from a row that truly starts
+    // here, which may itself have been shortened to zero duration.
     let probe_end = start + Duration::seconds(1);
     let starting_here =
         |datastore: &dyn AccessMethod, bucket: &Bucket| -> Result<Vec<Event>, String> {
             datastore
                 .get_events(bucket.id.as_str(), Some(start), Some(probe_end), None)?
                 .into_iter()
-                .filter(|event| event.timestamp == start && event.duration > Duration::zero())
+                .filter(|event| event.timestamp == start)
                 .map(|event| {
                     let id = event.id.ok_or_else(|| {
                         format!("Missing event ID during straddler repair in {}", bucket.id)
                     })?;
                     datastore.get_event(bucket.id.as_str(), id)
                 })
-                // Clipping also moves an overlapping predecessor to `start`;
-                // only the hydrated start tells it apart.
                 .filter(|event| {
                     event
                         .as_ref()

@@ -1126,3 +1126,33 @@ fn deleted_straddler_does_not_duplicate_an_edited_overlapping_predecessor() {
         );
     }
 }
+
+#[test]
+fn straddler_shortened_to_zero_duration_keeps_the_instant() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-android-straddler-zero", "phone");
+    let resume = Utc::now() - Duration::hours(2);
+    let start = resume - Duration::days(8);
+    src.insert_events(
+        &bucket,
+        &[
+            event_at(start, Duration::days(9), "long"),
+            event_at(
+                resume - Duration::minutes(1),
+                Duration::minutes(1),
+                "cursor",
+            ),
+        ],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    sync_push(&src, &dest);
+    delete_event_at(&src, &bucket, start);
+    src.insert_events(&bucket, &[event_at(start, Duration::zero(), "long")])
+        .unwrap();
+    src.force_commit().unwrap();
+    for _ in 0..2 {
+        sync_push(&src, &dest);
+        assert_eq!(titles(&dest, &bucket), titles(&src, &bucket));
+    }
+}

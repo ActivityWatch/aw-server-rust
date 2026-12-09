@@ -59,6 +59,7 @@ impl AccessMethod for MicrosDestination {
         AccessMethod::get_event_count(&self.datastore, id)
     }
     fn heartbeat(&self, id: &str, event: Event, duration: f64) -> Result<(), String> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
         AccessMethod::heartbeat(&self.datastore, id, round(event), duration)
     }
     fn delete_events_by_id(&self, id: &str, ids: Vec<i64>) -> Result<(), String> {
@@ -120,5 +121,72 @@ fn unchanged_history_does_not_churn_on_a_microsecond_destination() {
             "pass {pass}: unchanged rows were rewritten"
         );
         assert_eq!(destination.get_event_count("window").unwrap(), 2);
+    }
+}
+
+#[test]
+fn shortened_straddler_survives_microsecond_destination_rounding() {
+    let source = Datastore::new_in_memory(false);
+    let destination = MicrosDestination {
+        datastore: Datastore::new_in_memory(false),
+        writes: AtomicUsize::new(0),
+    };
+    let bucket: Bucket = serde_json::from_value(json!({
+        "id": "window", "hostname": "phone", "client": "test", "type": "currentwindow"
+    }))
+    .unwrap();
+    source.create_bucket(&bucket).unwrap();
+    let t0 = Utc::now() - Duration::days(12);
+    let t0 = t0 - Duration::nanoseconds(t0.timestamp_subsec_nanos() as i64)
+        + Duration::nanoseconds(123_456_789);
+    let event = |timestamp, duration, title: &str| Event {
+        id: None,
+        timestamp,
+        duration,
+        data: serde_json::from_value(json!({"title": title})).unwrap(),
+    };
+    source
+        .insert_events(
+            "window",
+            &[
+                event(t0, Duration::days(8), "long"),
+                event(t0 + Duration::days(10), Duration::minutes(1), "cursor"),
+            ],
+        )
+        .unwrap();
+    source.force_commit().unwrap();
+    let sync = || {
+        aw_sync::sync_datastores(
+            &source,
+            &destination,
+            true,
+            Some("phone"),
+            &SyncSpec::default(),
+        )
+    };
+    sync().unwrap();
+    let id = source
+        .get_events("window", None, None, None)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.timestamp == t0)
+        .unwrap()
+        .id
+        .unwrap();
+    source.delete_events_by_id("window", vec![id]).unwrap();
+    source
+        .insert_events("window", &[event(t0, Duration::days(2), "long")])
+        .unwrap();
+    source.force_commit().unwrap();
+    for _ in 0..3 {
+        sync().unwrap();
+        let rows = destination.get_events("window", None, None, None).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.data["title"] == "long")
+            .expect("live prefix missing");
+        assert_eq!(row.timestamp, micros(t0));
+        assert_eq!(row.duration, Duration::days(2));
+        assert_eq!(rows.len(), 2);
     }
 }

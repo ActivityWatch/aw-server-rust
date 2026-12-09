@@ -956,9 +956,7 @@ fn event_identity(event: &Event) -> (DateTime<Utc>, i64) {
 /// unclipped counterpart.
 fn boundary_fingerprint(event: &Event) -> (i64, String) {
     (
-        (event.timestamp + event.duration)
-            .timestamp_nanos_opt()
-            .unwrap_or(0),
+        (event.timestamp + event.duration).timestamp_micros(),
         serde_json::to_string(&event.data).unwrap_or_default(),
     )
 }
@@ -1415,7 +1413,7 @@ fn replace_shortened_straddler(
             datastore
                 .get_events(bucket.id.as_str(), Some(start), Some(probe_end), None)?
                 .into_iter()
-                .filter(|event| event.timestamp == start)
+                .filter(|event| event.timestamp.timestamp_micros() == start.timestamp_micros())
                 .map(|event| {
                     let id = event.id.ok_or_else(|| {
                         format!("Missing event ID during straddler repair in {}", bucket.id)
@@ -1424,7 +1422,7 @@ fn replace_shortened_straddler(
                 })
                 .filter_map(|event| match event {
                     Ok(mut event) => {
-                        if event.timestamp == start {
+                        if event.timestamp.timestamp_micros() == start.timestamp_micros() {
                             Some(Ok(event))
                         } else if repair_start == Some(start)
                             && event.timestamp < start
@@ -1443,7 +1441,7 @@ fn replace_shortened_straddler(
         };
     let key = |event: &Event| {
         (
-            event.duration.num_nanoseconds().unwrap_or(0),
+            event.duration.num_microseconds().unwrap_or(0),
             serde_json::to_string(&event.data).unwrap_or_default(),
         )
     };
@@ -1572,8 +1570,9 @@ fn sync_one(
     // time is invariant under the source-side start-clipping described above (clipping only
     // moves the returned start forward and shrinks duration to compensate; the end is
     // unchanged), so it's the only representation that reliably matches a clipped chunk event
-    // to its unclipped destination counterpart. Nanosecond precision avoids millisecond-window
-    // collisions between distinct events, consistent with the datastore's own event identity.
+    // to its unclipped destination counterpart. Microsecond precision matches the
+    // Python destination's storage, as in historical reconciliation, and avoids
+    // repeatedly writing a sub-microsecond source suffix to that destination.
     //
     // Counted (not a HashSet): the fetched page can legitimately contain more than one event
     // sharing a fingerprint (e.g. a bucket already corrupted by this bug pre-fix, or two

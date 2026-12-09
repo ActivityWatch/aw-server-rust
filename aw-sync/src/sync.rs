@@ -1136,6 +1136,12 @@ fn reconcile_updated_events(
                         // does not cover this source row.
                         continue;
                     }
+                    // The range query can only move a timestamp forward. A
+                    // row still before the import floor cannot be repaired;
+                    // avoid an individual HTTP fetch on every daemon pass.
+                    if repair_start.is_some_and(|start| src.timestamp < start) {
+                        continue;
+                    }
                     // Range queries clip both ends. Repair only complete
                     // historical rows within the configured import floor;
                     // live/cross-boundary intervals stay on the existing path.
@@ -1277,7 +1283,15 @@ fn sync_one(
     // nonempty history: a later pull from the original owner could prune those
     // additions. An empty legacy bucket is safe to populate, but further sync
     // requires repairing its provenance or importing into a fresh bucket.
-    let can_reconcile = bucket_from.created.is_some() && bucket_from.created == bucket_to.created;
+    // Python datetime (aw-server) preserves microseconds, while Rust preserves
+    // nanoseconds. Compare at the shared precision, not with a time tolerance:
+    // genuinely different creation instants must still refuse mixed history.
+    let can_reconcile = match (bucket_from.created, bucket_to.created) {
+        (Some(source), Some(destination)) => {
+            source.timestamp_micros() == destination.timestamp_micros()
+        }
+        _ => false,
+    };
     let eventcount_to_old = ds_to.get_event_count(bucket_to.id.as_str())?;
     if !can_reconcile && eventcount_to_old > 0 {
         return Err(format!(
@@ -1534,8 +1548,10 @@ fn sync_one(
             bucket_to.id
         ));
     }
-    if new_events_count > 0 {
-        info!("  = Synced {} new events", new_events_count);
+    if new_events_count != 0 || reconciled_deletions > 0 {
+        info!(
+            "  = Synced {new_events_count:+} events (net change; {reconciled_deletions} reconciled deletion(s))"
+        );
     } else {
         info!("  ✓ Already up to date!");
         // Resume-from-newest is one-way: events older than dest's newest are never

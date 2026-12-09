@@ -1141,6 +1141,28 @@ fn reconcile_updated_events(
         .map(|event| (event.timestamp, event.timestamp + event.duration))
         .collect();
     source_coverage.sort_unstable_by_key(|(start, _)| *start);
+    // Index surviving segments by payload and end, with prefix-maximum starts.
+    // A fully contained same-payload segment can be part of a coalesced row;
+    // merely crossing it (or an unrelated row inside it) is not evidence.
+    type Segment = (DateTime<Utc>, DateTime<Utc>);
+    let mut source_segments: HashMap<String, Vec<Segment>> = HashMap::new();
+    for event in source_events
+        .iter()
+        .filter(|event| event.duration > Duration::zero())
+    {
+        source_segments
+            .entry(serde_json::to_string(&event.data).unwrap())
+            .or_default()
+            .push((event.timestamp + event.duration, event.timestamp));
+    }
+    for segments in source_segments.values_mut() {
+        segments.sort_unstable();
+        let mut max_start = None;
+        for (_, start) in segments {
+            *start = max_start.map_or(*start, |previous: DateTime<Utc>| previous.max(*start));
+            max_start = Some(*start);
+        }
+    }
     let mut max_end = None;
     for (_, end) in &mut source_coverage {
         let covered_end = max_end.map_or(*end, |previous: DateTime<Utc>| previous.max(*end));
@@ -1318,6 +1340,19 @@ fn reconcile_updated_events(
             .into_iter()
             .filter(|dst| {
                 !src_boundary_fingerprints.contains(&boundary_fingerprint(dst))
+                    // A heartbeat-merged row may have lost its first source
+                    // segment while retaining later ones. Repair skipped those
+                    // segments because this row covers them; do not delete the
+                    // only destination copy of their activity. Without split
+                    // provenance, preserve the stale merged row conservatively.
+                    && !source_segments
+                        .get(&serde_json::to_string(&dst.data).unwrap())
+                        .is_some_and(|segments| {
+                            segments
+                                .partition_point(|(end, _)| *end <= dst.timestamp + dst.duration)
+                                .checked_sub(1)
+                                .is_some_and(|index| segments[index].1 > dst.timestamp)
+                        })
                     && !source_coverage
                         .partition_point(|(start, _)| *start < dst.timestamp)
                         .checked_sub(1)
@@ -1476,7 +1511,6 @@ fn sync_one(
     let most_recent_events = ds_to.get_events(bucket_to.id.as_str(), None, None, Some(1))?;
     // If the destination bucket already has events, resume from where it left off.
     // Otherwise (first sync of this bucket), fall back to sync_spec.start, if specified.
-    let newest_timestamp = most_recent_events.first().map(|e| e.timestamp);
     let resume_sync_at = most_recent_events
         .first()
         .map(|e| e.timestamp + e.duration)
@@ -1504,6 +1538,20 @@ fn sync_one(
         warn!("   ! Skipping edit/deletion reconciliation for '{}': creation provenance is missing or differs", bucket_to.id);
         ReconcileCounts::default()
     };
+
+    // Reconciliation can delete the cursor row. Resume from the surviving
+    // destination tail, not its old end, or a replacement crossing that end
+    // is imported with its still-live prefix clipped away permanently.
+    let most_recent_events = if rows_removed > 0 {
+        ds_to.get_events(bucket_to.id.as_str(), None, None, Some(1))?
+    } else {
+        most_recent_events
+    };
+    let newest_timestamp = most_recent_events.first().map(|event| event.timestamp);
+    let resume_sync_at = most_recent_events
+        .first()
+        .map(|event| event.timestamp + event.duration)
+        .or(sync_spec.start);
 
     // Build a fingerprint set of events already at the tail of the destination, to dedup
     // the source fetch against events that overlap the resume boundary. The source fetch

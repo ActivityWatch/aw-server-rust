@@ -1156,3 +1156,93 @@ fn straddler_shortened_to_zero_duration_keeps_the_instant() {
         assert_eq!(titles(&dest, &bucket), titles(&src, &bucket));
     }
 }
+
+#[test]
+fn deleting_cursor_imports_crossing_replacement_without_losing_its_prefix() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-cursor-replacement", "phone");
+    let t0 = Utc::now() - Duration::hours(2);
+    src.insert_events(
+        &bucket,
+        &[
+            event_at(t0, Duration::seconds(5), "keep"),
+            event_at(t0 + Duration::seconds(10), Duration::seconds(10), "old"),
+        ],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    sync_push(&src, &dest);
+    delete_event_at(&src, &bucket, t0 + Duration::seconds(10));
+    src.insert_events(
+        &bucket,
+        &[event_at(
+            t0 + Duration::seconds(15),
+            Duration::seconds(10),
+            "replacement",
+        )],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    for _ in 0..3 {
+        sync_push(&src, &dest);
+        let rows = dest.get_events(&bucket, None, None, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        let replacement = rows
+            .iter()
+            .find(|row| row.data["title"] == "replacement")
+            .unwrap();
+        assert_eq!(replacement.timestamp, t0 + Duration::seconds(15));
+        assert_eq!(replacement.duration, Duration::seconds(10));
+    }
+}
+
+#[test]
+fn deleting_merged_prefix_preserves_surviving_source_activity() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-merged-prefix-deletion", "phone");
+    let t0 = Utc::now() - Duration::hours(2);
+    for minute in 0..3 {
+        src.insert_events(
+            &bucket,
+            &[event_at(
+                t0 + Duration::minutes(minute),
+                Duration::minutes(1),
+                "same",
+            )],
+        )
+        .unwrap();
+        src.force_commit().unwrap();
+        sync_push(&src, &dest);
+    }
+    src.insert_events(
+        &bucket,
+        &[event_at(
+            t0 + Duration::minutes(5),
+            Duration::minutes(1),
+            "cursor",
+        )],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    sync_push(&src, &dest);
+    let before = dest.get_events(&bucket, None, None, None).unwrap();
+    assert_eq!(before.len(), 2);
+    delete_event_at(&src, &bucket, t0);
+    delete_event_at(&src, &bucket, t0 + Duration::minutes(2));
+    src.insert_events(
+        &bucket,
+        &[event_at(
+            t0 + Duration::minutes(2),
+            Duration::minutes(1),
+            "edited",
+        )],
+    )
+    .unwrap();
+    src.force_commit().unwrap();
+    for _ in 0..3 {
+        sync_push(&src, &dest);
+        // Split provenance is unavailable: retaining stale merged activity is
+        // preferable to deleting the two surviving minutes along with its prefix.
+        assert_eq!(dest.get_events(&bucket, None, None, None).unwrap(), before);
+    }
+}

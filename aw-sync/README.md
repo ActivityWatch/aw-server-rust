@@ -141,6 +141,14 @@ zero-duration endpoint copies remain protected. Those ambiguous
 cases retain the clipped-copy/duration-update limitations above; this is not a
 full historical backfill or a transaction across the owner's edit operations.
 
+If reconciliation deletes the cursor row, incremental copying resumes from the
+surviving destination tail so a replacement crossing the old cursor retains its
+full prefix. A merged destination interval containing a later, fully contained
+same-payload source segment is retained even if its first source segment was
+deleted. Repair already skipped that surviving segment because the merged row
+covers it; deleting the merged row would lose live activity. This conservative
+case can retain the deleted prefix and stale titles until a fresh re-sync.
+
 ## Advanced usage
 
 ### Syncing real data to a testing instance

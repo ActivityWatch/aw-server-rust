@@ -17,6 +17,7 @@ jobs:
   build:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -25,19 +26,9 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - name: Set up Rust
-      id: toolchain
       uses: dtolnay/rust-toolchain@stable
     - name: Cache cargo build
-      uses: actions/cache@v6
-      if: runner.os != 'macOS'  # cache doesn't seem to behave nicely on macOS, see: https://github.com/ActivityWatch/aw-server-rust/issues/180
-      env:
-        cache-name: cargo-build-target
-      with:
-        path: target
-        # key needs to contain cachekey due to https://github.com/ActivityWatch/aw-server-rust/issues/180
-        key: ${{ runner.os }}-${{ env.cache-name }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-${{ env.cache-name }}-${{ steps.toolchain.outputs.cachekey }}-
+      uses: Swatinem/rust-cache@v2
     - name: Build
       run: cargo build --workspace --verbose
     # Code-signing services require product name/version metadata on each exe.
@@ -118,6 +109,7 @@ jobs:
   build-android:
     name: Android
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
     - uses: actions/checkout@v7
     - name: Verify Android build script cwd handling
@@ -127,14 +119,9 @@ jobs:
     - name: Test concurrent JNI initialization
       run: python3 ./scripts/test-android-init.py
     - name: Cache cargo build
-      uses: actions/cache@v6
-      env:
-        cache-name: cargo-build-target-android
+      uses: Swatinem/rust-cache@v2
       with:
-        path: target
-        key: ${{ runner.os }}-${{ env.cache-name }}-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-${{ env.cache-name }}-
+        shared-key: "android"
     - name: Build
       run: |
         export ANDROID_NDK_HOME=   # needed because GitHub Actions sets it by default...
@@ -151,17 +138,23 @@ jobs:
   # See: https://shift.click/blog/github-actions-rust/#code-coverage
   build-coverage-tarpaulin:
     name: Code coverage
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
     - uses: actions/checkout@v7
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable
+    - name: Cache cargo build
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: "tarpaulin"
 
     # Note: If you need to combine the coverage info of multiple
     # feature sets, you need a `.tarpaulin.toml` config file, see
     # the link above for those docs.
     - name: Install cargo-tarpaulin
-      run: cargo install cargo-tarpaulin
+      uses: taiki-e/install-action@cargo-tarpaulin
 
     - name: Run tests with coverage
       run: cargo tarpaulin --out Xml

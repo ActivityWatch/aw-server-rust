@@ -12,8 +12,13 @@ use crate::dirs;
 use android_logger::Config;
 use rocket::serde::json::json;
 
+/// Return a greeting allocated by Rust. Reclaim it with `CString::from_raw`.
+///
+/// # Safety
+/// `to` must point to a valid, NUL-terminated C string that remains readable
+/// for the duration of this call.
 #[no_mangle]
-pub extern "C" fn rust_greeting(to: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn rust_greeting(to: *const c_char) -> *mut c_char {
     let c_str = unsafe { CStr::from_ptr(to) };
     let recipient = match c_str.to_str() {
         Err(_) => "there",
@@ -38,6 +43,7 @@ pub mod android {
     use crate::panic_guard::catch_panic;
 
     use crate::endpoints;
+    use crate::endpoints::query_cache::{event_range, QueryCache};
     use crate::endpoints::ServerState;
     use aw_client_rust::classes::{classes_from_settings_str, default_classes};
     use aw_client_rust::queries::{
@@ -45,7 +51,7 @@ pub mod android {
     };
     use aw_datastore::Datastore;
     use aw_models::{Bucket, Event, TimeInterval};
-    use std::sync::OnceLock;
+    use std::sync::{Arc, Once, OnceLock};
 
     // Several app threads make their first JNI call at about the same time (the
     // watchers' init threads, the server thread, migrations). With a plain
@@ -66,6 +72,16 @@ pub mod android {
             .clone()
     }
 
+    // The in-process server's query cache. Only the HTTP write handlers
+    // invalidate it, so the JNI writes below, which go straight to the
+    // datastore, must do the same or the server keeps serving stale results
+    // for past periods (e.g. after the usage watcher backfills a day).
+    static QUERY_CACHE: OnceLock<Arc<QueryCache>> = OnceLock::new();
+
+    fn query_cache() -> &'static Arc<QueryCache> {
+        QUERY_CACHE.get_or_init(|| Arc::new(QueryCache::new()))
+    }
+
     #[no_mangle]
     pub unsafe extern "C" fn Java_net_activitywatch_android_RustInterface_greeting(
         env: JNIEnv,
@@ -74,11 +90,11 @@ pub mod android {
     ) -> jstring {
         jni_guard(env, "greeting", || {
             // Our Java companion code might pass-in "world" as a string, hence the name.
-            let world = rust_greeting(
-                env.get_string(java_pattern)
-                    .expect("invalid pattern string")
-                    .as_ptr(),
-            );
+            let pattern = env
+                .get_string(java_pattern)
+                .expect("invalid pattern string");
+            // Keep the JNI string guard alive while rust_greeting reads its C string.
+            let world = unsafe { rust_greeting(pattern.as_ptr()) };
             // Retake pointer so that we can use it below and allow memory to be freed when it goes out of scope.
             let world_ptr = CString::from_raw(world);
             let output = env
@@ -195,6 +211,7 @@ pub mod android {
             device_id::get_device_id(),
         );
         info!("Using server_state:: device_id: {}", server_state.device_id);
+        server_state.query_cache = Arc::clone(query_cache());
 
         let mut server_config = crate::config::create_config("default", None);
         server_config.port = port;
@@ -207,7 +224,7 @@ pub mod android {
             .await;
     }
 
-    static mut INITIALIZED: bool = false;
+    static INIT: Once = Once::new();
 
     #[no_mangle]
     pub unsafe extern "C" fn Java_net_activitywatch_android_RustInterface_initialize(
@@ -215,7 +232,10 @@ pub mod android {
         _: JClass,
     ) {
         jni_guard_void("initialize", || {
-            if !INITIALIZED {
+            let mut initialized_here = false;
+            // JNI guards catch setup panics; allow a later caller to retry rather
+            // than permanently poisoning initialization after a caught failure.
+            INIT.call_once_force(|_| {
                 android_logger::init_once(
                     Config::default()
                         .with_max_level(log::LevelFilter::Info) // limit log level
@@ -231,10 +251,11 @@ pub mod android {
                 log_panics::init();
                 info!("Initializing aw-server-rust...");
                 debug!("Redirected aw-server-rust stdout/stderr to logcat");
-            } else {
+                initialized_here = true;
+            });
+            if !initialized_here {
                 info!("Already initialized");
             }
-            INITIALIZED = true;
 
             // Without this it might not work due to weird error probably arising from Rust optimizing away the JNIEnv:
             //  JNI DETECTED ERROR IN APPLICATION: use of deleted weak global reference
@@ -317,7 +338,10 @@ pub mod android {
                 Err(err) => return create_error_object(&env, err.to_string()),
             };
             match openDatastore().create_bucket(&bucket_json) {
-                Ok(()) => string_to_jstring(&env, "Bucket successfully created".to_string()),
+                Ok(()) => {
+                    query_cache().clear();
+                    string_to_jstring(&env, "Bucket successfully created".to_string())
+                }
                 Err(e) => create_error_object(
                     &env,
                     format!("Something went wrong when trying to create bucket: {:?}", e),
@@ -342,8 +366,14 @@ pub mod android {
                 Ok(json) => json,
                 Err(err) => return create_error_object(&env, err.to_string()),
             };
+            // As in the HTTP handler: the returned event spans every merged
+            // event, and the heartbeat's own range covers a dropped one.
+            let heartbeat_range = event_range(&event_json);
             match openDatastore().heartbeat(&bucket_id, event_json, pulsetime) {
-                Ok(_) => string_to_jstring(&env, "Heartbeat successfully received".to_string()),
+                Ok(e) => {
+                    query_cache().invalidate(vec![event_range(&e), heartbeat_range]);
+                    string_to_jstring(&env, "Heartbeat successfully received".to_string())
+                }
                 Err(e) => create_error_object(
                     &env,
                     format!(
@@ -388,6 +418,8 @@ pub mod android {
             }
             match openDatastore().migrate_hostname(&hostname) {
                 Ok(count) => {
+                    // find_bucket can filter by hostname.
+                    query_cache().clear();
                     string_to_jstring(&env, format!("Migrated hostname for {} bucket(s)", count))
                 }
                 Err(e) => create_error_object(&env, format!("Failed to migrate hostname: {:?}", e)),
@@ -402,10 +434,13 @@ pub mod android {
     ) -> jstring {
         jni_guard(env, "migrateAndroidBucketName", || {
             match openDatastore().rename_bucket("aw-android-test", "aw-android") {
-                Ok(()) => string_to_jstring(
-                    &env,
-                    "Renamed bucket 'aw-android-test' to 'aw-android'".to_string(),
-                ),
+                Ok(()) => {
+                    query_cache().clear();
+                    string_to_jstring(
+                        &env,
+                        "Renamed bucket 'aw-android-test' to 'aw-android'".to_string(),
+                    )
+                }
                 Err(e) => create_error_object(&env, format!("Failed to rename bucket: {:?}", e)),
             }
         })
@@ -416,10 +451,12 @@ pub mod android {
         env: JNIEnv,
         _: JClass,
     ) -> jstring {
-        jni_guard(
-            env,
-            "migrateWatcherAndroidBucketNames",
-            || match openDatastore().migrate_test_bucket_names() {
+        jni_guard(env, "migrateWatcherAndroidBucketNames", || {
+            // Cleared even on error: buckets moved before the failure stay
+            // moved.
+            let result = openDatastore().migrate_test_bucket_names();
+            query_cache().clear();
+            match result {
                 Ok(count) => string_to_jstring(
                     &env,
                     format!("Migrated {} 'aw-watcher-android-test' bucket(s)", count),
@@ -428,8 +465,8 @@ pub mod android {
                     &env,
                     format!("Failed to migrate watcher bucket names: {:?}", e),
                 ),
-            },
-        )
+            }
+        })
     }
 
     /// Map a JNI settings key to its datastore key, or `None` if invalid.

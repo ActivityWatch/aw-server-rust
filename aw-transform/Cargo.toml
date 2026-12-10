@@ -10,14 +10,14 @@ edition = "2021"
 serde = "1.0"
 url = ">=2.2"
 serde_json = "1.0"
-fancy-regex = "0.17.0"
+fancy-regex = "0.20.2"
 lru = "0.18.1"
 log = "0.4"
 chrono = { version = "0.4", features = ["serde"] }
 aw-models = { path = "../aw-models" }
 
 [dev-dependencies]
-criterion = "0.5.1"
+criterion = "0.8.2"
 
 [[bench]]
 name = "bench"

@@ -7,7 +7,6 @@ use std::{
 };
 
 use chrono::DateTime;
-use chrono::Duration;
 use chrono::Utc;
 
 use rusqlite::Connection;
@@ -21,12 +20,41 @@ use aw_models::Event;
 use aw_models::TryVec;
 
 use crate::privacy_filter::PrivacyFilterEngine;
+use crate::request_channel;
 use crate::DatastoreError;
 use crate::DatastoreInstance;
 use crate::DatastoreMethod;
 
-type RequestSender = mpsc_requests::RequestSender<Command, Result<Response, DatastoreError>>;
-type RequestReceiver = mpsc_requests::RequestReceiver<Command, Result<Response, DatastoreError>>;
+type RequestSender = request_channel::RequestSender<Command, Result<Response, DatastoreError>>;
+type RequestReceiver = request_channel::RequestReceiver<Command, Result<Response, DatastoreError>>;
+
+/// Longest a write stays in the open batch before it is committed, including
+/// when the worker is idle.
+const COMMIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+// CLOCK_BOOTTIME is monotonic and includes device suspend on Linux/Android.
+// std::time::Instant uses CLOCK_MONOTONIC there, which stops during suspend.
+// A request on wake therefore commits an overdue batch immediately; the
+// channel timeout itself still waits in awake time when no request arrives.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct CommitInstant(rustix::time::Timespec);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl CommitInstant {
+    fn now() -> Self {
+        Self(rustix::time::clock_gettime(rustix::time::ClockId::Boottime))
+    }
+
+    fn elapsed(&self) -> std::time::Duration {
+        let now = Self::now();
+        (now.0 - self.0)
+            .try_into()
+            .expect("monotonic boot clock went backwards")
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+use std::time::Instant as CommitInstant;
 
 /// SQLite URI for a side-effect-free open: no `-wal`/`-shm`, no locks that
 /// fight a file syncer. `?`/`#`/`%` in the path are encoded so they cannot
@@ -252,6 +280,7 @@ pub enum Command {
     GetKeyValue(String),
     SetKeyValue(String, String),
     SetKeyValueAndCommit(String, String),
+    SetJsonFieldAndCommit(String, String, serde_json::Value),
     DeleteKeyValue(String),
     RefreshPrivacyFilter(),
     ReloadBuckets(),
@@ -317,10 +346,7 @@ struct DatastoreWorker {
 }
 
 impl DatastoreWorker {
-    pub fn new(
-        responder: mpsc_requests::RequestReceiver<Command, Result<Response, DatastoreError>>,
-        legacy_import_opts: LegacyImportOptions,
-    ) -> Self {
+    pub fn new(responder: RequestReceiver, legacy_import_opts: LegacyImportOptions) -> Self {
         DatastoreWorker {
             responder,
             legacy_import_opts,
@@ -387,6 +413,11 @@ impl DatastoreWorker {
                 conn
             }
         };
+
+        // System SQLite may default to foreign keys off; match the bundled build
+        // explicitly before opening any transaction.
+        conn.pragma_update(None, "foreign_keys", true)
+            .expect("Failed to enable foreign key enforcement");
 
         // Set busy timeout to handle concurrent access on systems with strict file locking (e.g., Windows)
         conn.busy_timeout(std::time::Duration::from_secs(5))
@@ -491,7 +522,8 @@ impl DatastoreWorker {
 
         // Start handling and respond to requests
         loop {
-            let last_commit_time: DateTime<Utc> = Utc::now();
+            // Monotonic: a wall-clock correction must not stretch the window.
+            let last_commit_time = CommitInstant::now();
             let mut tx: Transaction = match conn.transaction_with_behavior(tx_behavior) {
                 Ok(tx) => tx,
                 Err(err) => {
@@ -515,9 +547,20 @@ impl DatastoreWorker {
             // Commands that force a commit are acknowledged only after it
             // succeeds. Other commands can return before the batch commits.
             let mut deferred_ack = None;
+            let mut batch_open = false;
             loop {
-                let (request, response_sender) = match self.responder.poll() {
-                    Ok((req, res_sender)) => (req, res_sender),
+                // Once the batch holds a request, wait no longer than the
+                // commit interval: with no further request the worker would
+                // otherwise sit on acknowledged writes indefinitely.
+                let polled = if batch_open {
+                    self.responder
+                        .poll_timeout(COMMIT_INTERVAL.saturating_sub(last_commit_time.elapsed()))
+                } else {
+                    self.responder.poll().map(Some)
+                };
+                let (request, response_sender) = match polled {
+                    Ok(Some((req, res_sender))) => (req, res_sender),
+                    Ok(None) => break,
                     Err(err) => {
                         // All references to responder is gone, quit
                         error!("DB worker quitting, error: {err:?}");
@@ -525,6 +568,7 @@ impl DatastoreWorker {
                         break;
                     }
                 };
+                batch_open = true;
                 let response = self.handle_request(request, &mut ds, &tx);
                 if self.commit || self.quit {
                     deferred_ack = Some((response_sender, response));
@@ -540,8 +584,7 @@ impl DatastoreWorker {
                     break;
                 }
 
-                let now: DateTime<Utc> = Utc::now();
-                let commit_interval_passed: bool = (now - last_commit_time) > Duration::seconds(15);
+                let commit_interval_passed: bool = last_commit_time.elapsed() > COMMIT_INTERVAL;
                 if self.commit
                     || commit_interval_passed
                     || self.uncommitted_events > 100
@@ -670,13 +713,18 @@ impl DatastoreWorker {
                     Err(e) => Err(e),
                 }
             }
-            Command::DeleteBucket(bucketname) => match ds.delete_bucket(tx, &bucketname) {
-                Ok(_) => {
-                    self.commit = true;
-                    Ok(Response::Empty())
+            Command::DeleteBucket(bucketname) => {
+                // A bucket re-created under this id must not merge into the
+                // deleted bucket's cached last event.
+                self.last_heartbeat.remove(&bucketname);
+                match ds.delete_bucket(tx, &bucketname) {
+                    Ok(_) => {
+                        self.commit = true;
+                        Ok(Response::Empty())
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             Command::GetBucket(bucketname) => match ds.get_bucket(&bucketname) {
                 Ok(b) => Ok(Response::Bucket(b)),
                 Err(e) => Err(e),
@@ -761,6 +809,10 @@ impl DatastoreWorker {
                 }
             }
             Command::DeleteEventsById(bucketname, event_ids) => {
+                // The cached last event may be one of the deleted events; a
+                // heartbeat merging into it would update a missing row. Drop
+                // it even if the delete fails partway.
+                self.last_heartbeat.remove(&bucketname);
                 match ds.delete_events_by_id(tx, &bucketname, event_ids) {
                     Ok(()) => {
                         self.commit |= ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
@@ -777,9 +829,30 @@ impl DatastoreWorker {
                 Ok(result) => Ok(Response::KeyValues(result)),
                 Err(e) => Err(e),
             },
-            Command::SetKeyValue(key, data) => self.set_key_value(ds, tx, &key, &data),
+            Command::SetKeyValue(key, data) => {
+                self.set_key_value(ds, tx, &key, &data)?;
+                self.commit = true;
+                Ok(Response::Empty())
+            }
             Command::SetKeyValueAndCommit(key, data) => {
                 self.set_key_value(ds, tx, &key, &data)?;
+                self.commit = true;
+                Ok(Response::Empty())
+            }
+            Command::SetJsonFieldAndCommit(key, field, value) => {
+                // Read inside the worker's transaction: a caller-side snapshot
+                // could overwrite settings changed by an intervening request.
+                let existing = match ds.get_key_value(tx, &key) {
+                    Ok(data) => serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                    Err(DatastoreError::NoSuchKey(_)) => serde_json::Value::Null,
+                    Err(err) => return Err(err),
+                };
+                let mut object = match existing {
+                    serde_json::Value::Object(object) => object,
+                    _ => Default::default(),
+                };
+                object.insert(field, value);
+                self.set_key_value(ds, tx, &key, &serde_json::Value::Object(object).to_string())?;
                 self.commit = true;
                 Ok(Response::Empty())
             }
@@ -792,6 +865,7 @@ impl DatastoreWorker {
                     if key == PRIVACY_FILTERS_KEY {
                         self.reload_privacy_engine(ds, tx);
                     }
+                    self.commit = true;
                     Ok(Response::Empty())
                 }
                 Err(e) => Err(e),
@@ -800,13 +874,17 @@ impl DatastoreWorker {
                 self.reload_privacy_engine(ds, tx);
                 Ok(Response::Empty())
             }
-            Command::RenameBucket(old_id, new_id) => match ds.rename_bucket(tx, &old_id, &new_id) {
-                Ok(()) => {
-                    self.commit = true;
-                    Ok(Response::Empty())
+            Command::RenameBucket(old_id, new_id) => {
+                self.last_heartbeat.remove(&old_id);
+                self.last_heartbeat.remove(&new_id);
+                match ds.rename_bucket(tx, &old_id, &new_id) {
+                    Ok(()) => {
+                        self.commit = true;
+                        Ok(Response::Empty())
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             Command::MigrateHostname(new_hostname) => {
                 match ds.migrate_hostname(tx, &new_hostname) {
                     Ok(count) => {
@@ -818,15 +896,20 @@ impl DatastoreWorker {
                     Err(e) => Err(e),
                 }
             }
-            Command::MigrateTestBucketNames() => match ds.migrate_test_bucket_names(tx) {
-                Ok(count) => {
-                    if count > 0 {
-                        self.commit = true;
+            Command::MigrateTestBucketNames() => {
+                // Renames buckets and moves events between them, possibly
+                // partway before an error.
+                self.last_heartbeat.clear();
+                match ds.migrate_test_bucket_names(tx) {
+                    Ok(count) => {
+                        if count > 0 {
+                            self.commit = true;
+                        }
+                        Ok(Response::Count(count as i64))
                     }
-                    Ok(Response::Count(count as i64))
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             Command::Close() => {
                 self.quit = true;
                 Ok(Response::Empty())
@@ -977,7 +1060,7 @@ impl Datastore {
 
     fn _new_internal(method: DatastoreMethod, legacy_import_opts: LegacyImportOptions) -> Self {
         let (requester, responder) =
-            mpsc_requests::channel::<Command, Result<Response, DatastoreError>>();
+            request_channel::channel::<Command, Result<Response, DatastoreError>>();
         let _thread = thread::spawn(move || {
             let mut di = DatastoreWorker::new(responder, legacy_import_opts);
             di.work_loop(method);
@@ -1217,6 +1300,27 @@ impl Datastore {
     pub fn set_key_value_and_commit(&self, key: &str, data: &str) -> Result<(), DatastoreError> {
         let cmd = Command::SetKeyValueAndCommit(key.to_string(), data.to_string());
         _unwrap_empty_response(self.request(cmd)?)
+    }
+
+    /// Replaces one top-level JSON object field and commits before success.
+    ///
+    /// The read and write run as one worker request, preserving other fields
+    /// from earlier requests (including uncommitted writes in this batch).
+    /// Missing keys, malformed JSON and non-object JSON start as an empty
+    /// object. Database read/write/commit errors are returned to the caller.
+    /// `field` is a literal key, not a dotted path or JSON Pointer.
+    /// A later whole-value replacement can still overwrite this update.
+    pub fn set_json_field_and_commit(
+        &self,
+        key: &str,
+        field: &str,
+        value: serde_json::Value,
+    ) -> Result<(), DatastoreError> {
+        _unwrap_empty_response(self.request(Command::SetJsonFieldAndCommit(
+            key.to_owned(),
+            field.to_owned(),
+            value,
+        ))?)
     }
 
     pub fn delete_key_value(&self, key: &str) -> Result<(), DatastoreError> {

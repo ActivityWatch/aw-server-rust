@@ -59,6 +59,185 @@ mod datastore_tests {
     }
 
     #[test]
+    fn test_insert_event_with_other_buckets_id_is_rejected() {
+        // `INSERT OR REPLACE` on the global events.id key used to move another bucket's
+        // event into this one: the source bucket silently lost it.
+        let ds = Datastore::new_in_memory(false);
+        let a = create_named_test_bucket(&ds, "a");
+        let b = create_named_test_bucket(&ds, "b");
+        let t = "2018-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let stored = ds
+            .insert_events(&a.id, &[test_event(t, Duration::seconds(1))])
+            .unwrap();
+        let foreign_id = stored[0].id.unwrap();
+
+        let mut hijack = test_event(t, Duration::seconds(5));
+        hijack.id = Some(foreign_id);
+        let valid = test_event(t, Duration::seconds(2));
+        assert!(matches!(
+            ds.insert_events(&b.id, &[valid, hijack]),
+            Err(DatastoreError::InvalidEvent(_))
+        ));
+
+        assert_eq!(ds.get_event_count(&a.id, None, None).unwrap(), 1);
+        assert_eq!(ds.get_event_count(&b.id, None, None).unwrap(), 0);
+        // Replacing within the owning bucket still works.
+        let mut update = test_event(t, Duration::seconds(7));
+        update.id = Some(foreign_id);
+        ds.insert_events(&a.id, &[update]).unwrap();
+        let events = ds.get_events(&a.id, None, None, None).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].duration, Duration::seconds(7));
+    }
+
+    #[test]
+    fn test_create_bucket_retry_with_explicit_event_id_returns_already_exists() {
+        let ds = Datastore::new_in_memory(false);
+        let t = "2018-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut event = test_event(t, Duration::seconds(1));
+        event.id = Some(42);
+        let mut bucket = test_bucket();
+        bucket.events = Some(TryVec::new(vec![event.clone()]));
+        ds.create_bucket(&bucket).unwrap();
+
+        assert!(matches!(
+            ds.create_bucket(&bucket),
+            Err(DatastoreError::BucketAlreadyExists(id)) if id == bucket.id
+        ));
+        let events = ds.get_events(&bucket.id, None, None, None).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, event.id);
+        assert_eq!(events[0].duration, event.duration);
+    }
+
+    #[test]
+    fn test_create_existing_bucket_validates_attached_event_times() {
+        let ds = Datastore::new_in_memory(false);
+        let t = "2018-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut bucket = test_bucket();
+        bucket.events = Some(TryVec::new(vec![test_event(t, Duration::seconds(1))]));
+        ds.create_bucket(&bucket).unwrap();
+        let original = ds.get_events(&bucket.id, None, None, None).unwrap();
+
+        for bad in [
+            test_event(DateTime::<Utc>::MAX_UTC, Duration::seconds(1)),
+            test_event(t, Duration::seconds(9_223_372_036)),
+        ] {
+            bucket.events = Some(TryVec::new(vec![bad]));
+            assert!(matches!(
+                ds.create_bucket(&bucket),
+                Err(DatastoreError::InvalidEvent(_))
+            ));
+            let remaining = ds.get_events(&bucket.id, None, None, None).unwrap();
+            assert_eq!(remaining.len(), original.len());
+            assert_eq!(remaining[0].id, original[0].id);
+            assert_eq!(remaining[0].timestamp, original[0].timestamp);
+            assert_eq!(remaining[0].duration, original[0].duration);
+            assert_eq!(remaining[0].data, original[0].data);
+        }
+    }
+
+    #[test]
+    fn test_create_bucket_with_other_buckets_event_id_leaves_no_bucket() {
+        let ds = Datastore::new_in_memory(false);
+        let source = create_named_test_bucket(&ds, "source");
+        let t = "2018-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let stored = ds
+            .insert_events(&source.id, &[test_event(t, Duration::seconds(1))])
+            .unwrap();
+        let mut hijack = test_event(t, Duration::seconds(5));
+        hijack.id = stored[0].id;
+        let mut bucket = test_bucket();
+        bucket.events = Some(TryVec::new(vec![
+            test_event(t, Duration::seconds(2)),
+            hijack,
+        ]));
+
+        assert!(matches!(
+            ds.create_bucket(&bucket),
+            Err(DatastoreError::InvalidEvent(_))
+        ));
+        assert!(matches!(
+            ds.get_bucket(&bucket.id),
+            Err(DatastoreError::NoSuchBucket(_))
+        ));
+        assert!(!ds.get_buckets().unwrap().contains_key(&bucket.id));
+        let remaining = ds.get_events(&source.id, None, None, None).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, stored[0].id);
+        assert_eq!(remaining[0].duration, Duration::seconds(1));
+
+        // A corrected retry succeeds: neither a database row nor a cache entry remains.
+        bucket.events = Some(TryVec::new(vec![test_event(t, Duration::seconds(2))]));
+        ds.create_bucket(&bucket).unwrap();
+        assert_eq!(ds.get_event_count(&bucket.id, None, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_out_of_range_event_is_rejected_and_worker_survives() {
+        let ds = Datastore::new_in_memory(false);
+        create_test_bucket(&ds);
+        let valid = test_event(
+            "2018-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+            Duration::seconds(1),
+        );
+        let far_future = test_event(
+            "3000-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+            Duration::seconds(1),
+        );
+        // Starts in range, but its end overflows the nanosecond range.
+        let ends_too_late = test_event(
+            "2262-04-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+            Duration::days(30),
+        );
+
+        for bad in [&far_future, &ends_too_late] {
+            // A batch with one bad event stores none of them.
+            match ds.insert_events("testid", &[valid.clone(), bad.clone()]) {
+                Err(DatastoreError::InvalidEvent(_)) => {}
+                other => panic!("expected InvalidEvent, got {other:?}"),
+            }
+            match ds.heartbeat("testid", bad.clone(), 10.0) {
+                Err(DatastoreError::InvalidEvent(_)) => {}
+                other => panic!("expected InvalidEvent, got {other:?}"),
+            }
+        }
+        assert_eq!(ds.get_event_count("testid", None, None).unwrap(), 0);
+
+        // A heartbeat with a duration that fits on its own but whose merge
+        // into the last event would not.
+        ds.heartbeat("testid", valid.clone(), 10.0).unwrap();
+        let mut too_long = valid.clone();
+        too_long.timestamp = valid.timestamp + Duration::seconds(1);
+        too_long.duration = Duration::seconds(9_223_372_036);
+        match ds.heartbeat("testid", too_long, 10.0) {
+            Err(DatastoreError::InvalidEvent(_)) => {}
+            other => panic!("expected InvalidEvent, got {other:?}"),
+        }
+        assert_eq!(ds.get_event_count("testid", None, None).unwrap(), 1);
+        let only = ds.get_events("testid", None, None, None).unwrap();
+        ds.delete_events_by_id("testid", vec![only[0].id.unwrap()])
+            .unwrap();
+
+        // A new bucket with a bad attached event is not created at all.
+        let mut bucket = test_bucket();
+        bucket.id = "imported".to_string();
+        bucket.events = Some(TryVec::new(vec![far_future.clone()]));
+        match ds.create_bucket(&bucket) {
+            Err(DatastoreError::InvalidEvent(_)) => {}
+            other => panic!("expected InvalidEvent, got {other:?}"),
+        }
+        assert!(matches!(
+            ds.get_bucket("imported"),
+            Err(DatastoreError::NoSuchBucket(_))
+        ));
+
+        // The worker is still alive.
+        ds.insert_events("testid", &[valid]).unwrap();
+        assert_eq!(ds.get_event_count("testid", None, None).unwrap(), 1);
+    }
+
+    #[test]
     fn interval_access_paths_preserve_overlaps_ties_and_clipping() {
         let ds = Datastore::new_in_memory(false);
         let bucket = create_test_bucket(&ds);
@@ -104,6 +283,38 @@ mod datastore_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn idle_writer_commits_its_open_batch_within_the_commit_interval() {
+        // The batch window (15 s) must bound how long an acknowledged write
+        // stays uncommitted even when no further request arrives: a process
+        // killed while idle (Android reclaiming the app, a power loss during
+        // sleep) otherwise loses it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idle.sqlite").to_str().unwrap().to_string();
+        let writer = Datastore::new(path.clone(), false);
+        let bucket = create_test_bucket(&writer);
+        let reader = Datastore::open_reader(path).unwrap();
+
+        let e = test_event(Utc::now(), Duration::seconds(1));
+        writer.heartbeat(&bucket.id, e, 5.0).unwrap();
+
+        // No request to the writer from here on: only an idle commit can make
+        // the heartbeat visible to the reader's independent connection.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        loop {
+            let events = reader.get_events(&bucket.id, None, None, None).unwrap();
+            if events.len() == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "acknowledged heartbeat still uncommitted after the writer idled for 25 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        drop(writer);
     }
 
     #[test]
@@ -880,6 +1091,88 @@ mod datastore_tests {
         assert!(events[0].id.is_some(), "event should have a DB id");
     }
 
+    /// Two merged heartbeats, so the worker's last-heartbeat cache holds the
+    /// stored event. Returns that event.
+    fn cached_heartbeat(ds: &Datastore, bucket_id: &str, now: DateTime<Utc>) -> Event {
+        ds.heartbeat(bucket_id, test_event(now, Duration::seconds(0)), 10.0)
+            .unwrap();
+        ds.heartbeat(
+            bucket_id,
+            test_event(now + Duration::seconds(1), Duration::seconds(0)),
+            10.0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_heartbeat_after_deleting_cached_event() {
+        let ds = Datastore::new_in_memory(false);
+        let bucket = create_test_bucket(&ds);
+        let now = Utc::now();
+        let cached = cached_heartbeat(&ds, &bucket.id, now);
+
+        ds.delete_events_by_id(&bucket.id, vec![cached.id.unwrap()])
+            .unwrap();
+        // Same data within pulsetime: must not merge into the deleted row.
+        let e = ds
+            .heartbeat(
+                &bucket.id,
+                test_event(now + Duration::seconds(2), Duration::seconds(0)),
+                10.0,
+            )
+            .unwrap();
+
+        let events = ds.get_events(&bucket.id, None, None, None).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, e.id);
+        assert_eq!(events[0].timestamp, now + Duration::seconds(2));
+    }
+
+    #[test]
+    fn test_heartbeat_after_recreating_bucket() {
+        let ds = Datastore::new_in_memory(false);
+        let bucket = create_test_bucket(&ds);
+        let now = Utc::now();
+        cached_heartbeat(&ds, &bucket.id, now);
+
+        ds.delete_bucket(&bucket.id).unwrap();
+        create_test_bucket(&ds);
+        ds.heartbeat(
+            &bucket.id,
+            test_event(now + Duration::seconds(2), Duration::seconds(0)),
+            10.0,
+        )
+        .unwrap();
+
+        let events = ds.get_events(&bucket.id, None, None, None).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].timestamp, now + Duration::seconds(2));
+    }
+
+    #[test]
+    fn test_heartbeat_after_renaming_bucket_onto_cached_id() {
+        let ds = Datastore::new_in_memory(false);
+        let bucket = create_test_bucket(&ds);
+        let now = Utc::now();
+        cached_heartbeat(&ds, &bucket.id, now);
+
+        // Move the cached bucket away and rename another one onto its id.
+        ds.rename_bucket(&bucket.id, "moved").unwrap();
+        create_named_test_bucket(&ds, "other");
+        ds.rename_bucket("other", &bucket.id).unwrap();
+        ds.heartbeat(
+            &bucket.id,
+            test_event(now + Duration::seconds(2), Duration::seconds(0)),
+            10.0,
+        )
+        .unwrap();
+
+        let events = ds.get_events(&bucket.id, None, None, None).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].timestamp, now + Duration::seconds(2));
+        assert_eq!(ds.get_events("moved", None, None, None).unwrap().len(), 1);
+    }
+
     #[test]
     fn test_event_replace() {
         // Setup datastore
@@ -938,6 +1231,47 @@ mod datastore_tests {
             assert_eq!(fetched_events[1].id, Some(2));
             assert_eq!(fetched_events[2].id, Some(3));
         }
+    }
+
+    #[test]
+    fn setting_set_is_committed_before_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings-set.db");
+        let ds = Datastore::new(path.to_str().unwrap().to_string(), false);
+        ds.force_commit().unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+
+        for value in ["1", "0"] {
+            ds.set_key_value("settings.startOfWeek", value).unwrap();
+            let stored: String = conn
+                .query_row(
+                    "SELECT value FROM key_value WHERE key = 'settings.startOfWeek'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, value);
+        }
+    }
+
+    #[test]
+    fn setting_delete_is_committed_before_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings-delete.db");
+        let ds = Datastore::new(path.to_str().unwrap().to_string(), false);
+        ds.set_key_value_and_commit("settings.startOfWeek", "1")
+            .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+
+        ds.delete_key_value("settings.startOfWeek").unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM key_value WHERE key = 'settings.startOfWeek'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

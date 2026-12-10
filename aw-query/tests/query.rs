@@ -96,6 +96,39 @@ mod query_tests {
     }
 
     #[test]
+    fn test_android_schemeless_domain_aggregation() {
+        let ds = setup_datastore_with_bucket();
+        for (index, url) in [
+            "example.com/path",
+            "https://example.com/path",
+            "http://example.com/other",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let event: Event = serde_json::from_value(json!({
+                "timestamp": format!("2026-11-02T00:00:{}Z", index * 10),
+                "duration": 10,
+                "data": {"url": url}
+            }))
+            .unwrap();
+            ds.insert_events(BUCKET_ID, &[event]).unwrap();
+        }
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+        let code = format!(
+            r#"
+            events = split_url_events(query_bucket("{BUCKET_ID}"));
+            events = merge_events_by_keys(events, ["$domain"]);
+            return sum_durations(filter_keyvals(events, "$domain", ["example.com"]));
+        "#
+        );
+        match aw_query::query(&code, &interval, &ds).unwrap() {
+            DataType::Number(n) => assert_eq!(n, 30.0),
+            ref data => panic!("Wrong datatype, {data:?}"),
+        }
+    }
+
+    #[test]
     fn test_sum_durations_precision() {
         // Repro from ActivityWatch/aw-server-rust#745: sum_durations came out 1 ms low
         let ds = setup_datastore_with_bucket();
@@ -132,6 +165,74 @@ mod query_tests {
         let code = String::from("1;1.;return 1.1;");
         match aw_query::query(&code, &interval, &ds).unwrap() {
             aw_query::DataType::Number(n) => assert_eq!(n, 1.1),
+            ref data => panic!("Wrong datatype, {data:?}"),
+        };
+    }
+
+    #[test]
+    fn test_non_finite_numbers_are_errors_not_panics() {
+        let ds = setup_datastore_empty();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        // Modulo by zero is a MathError, like division by zero (it used to yield NaN).
+        let res = aw_query::query("return 5 % 0;", &interval, &ds);
+        match res {
+            Err(QueryError::MathError(message)) => assert!(message.contains("zero divisor")),
+            other => panic!("Expected a zero-divisor error, got {other:?}"),
+        }
+        let res = aw_query::query("return filter_keyvals([], \"k\", [0 % 0]);", &interval, &ds);
+        assert_err_type!(res, QueryError::MathError(_));
+
+        let res = aw_query::query("return 0 % 5;", &interval, &ds).unwrap();
+        assert_eq!(res, DataType::Number(0.0));
+
+        // A literal too large for f64 is infinite; converting it to a JSON value
+        // used to unwrap None and panic the request.
+        let code = format!("return filter_keyvals([], \"k\", [1{}]);", "0".repeat(400));
+        let res = aw_query::query(&code, &interval, &ds);
+        assert_err_type!(res, QueryError::InvalidType(_));
+    }
+
+    #[test]
+    fn test_returning_a_function_is_an_error() {
+        // A function value can't be serialized; the endpoint used to panic on it.
+        let ds = setup_datastore_empty();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+        for code in [
+            "return print;",
+            "return [query_bucket];",
+            "return {\"f\": sum_durations};",
+        ] {
+            let res = aw_query::query(code, &interval, &ds);
+            assert_err_type!(res, QueryError::InvalidType(_));
+        }
+    }
+
+    #[test]
+    fn test_negative_number_literal() {
+        let ds = setup_datastore_empty();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        // A negative number literal is a value, not a subtraction.
+        let code = String::from("return -100;");
+        match aw_query::query(&code, &interval, &ds).unwrap() {
+            aw_query::DataType::Number(n) => assert_eq!(n, -100.0),
+            ref data => panic!("Wrong datatype, {data:?}"),
+        };
+
+        // Subtraction still subtracts.
+        let code = String::from("return 1 - 3;");
+        match aw_query::query(&code, &interval, &ds).unwrap() {
+            aw_query::DataType::Number(n) => assert_eq!(n, -2.0),
+            ref data => panic!("Wrong datatype, {data:?}"),
+        };
+
+        // A negative number can be assigned and used in a dict.
+        let code = String::from("a = -5; return { \"priority\": a };");
+        match aw_query::query(&code, &interval, &ds).unwrap() {
+            aw_query::DataType::Dict(d) => {
+                assert_eq!(d.get("priority"), Some(&aw_query::DataType::Number(-5.0)))
+            }
             ref data => panic!("Wrong datatype, {data:?}"),
         };
     }
@@ -569,6 +670,29 @@ mod query_tests {
     }
 
     #[test]
+    fn test_categorize_negative_priority() {
+        let ds = setup_datastore_populated();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        // A negative priority is a valid rule priority (it deprioritizes the
+        // rule), and the webui sends the rules as a literal in the query
+        // string, so the query language has to parse negative numbers.
+        let code = format!(
+            r#"
+            events = query_bucket("{}");
+            events = categorize(events, [[["A"], {{ "type": "regex", "regex": "^value$", "priority": -100 }}], [["B", "B1"], {{ "type": "regex", "regex": "^value$" }}]]);
+            return  events;"#,
+            "testid"
+        );
+        let result: DataType = aw_query::query(&code, &interval, &ds).unwrap();
+        let events: Vec<Event> = Vec::try_from(&result).unwrap();
+        assert_eq!(
+            events.first().unwrap().data.get("$category").unwrap(),
+            &serde_json::json!(vec!["B", "B1"])
+        );
+    }
+
+    #[test]
     fn test_tag() {
         let ds = setup_datastore_populated();
         let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
@@ -752,6 +876,24 @@ mod query_tests {
         match aw_query::query(&code, &interval, &ds).unwrap() {
             aw_query::DataType::String(s) => assert_eq!(s, "test \" with escaped quote"),
             _ => panic!("Wrong datatype"),
+        }
+    }
+
+    #[test]
+    fn test_unlexable_character_is_a_parse_error() {
+        // A character no token matches used to end the token stream silently,
+        // so everything after it was dropped and the query still succeeded.
+        let ds = setup_datastore_empty();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        for code in [
+            "return 1;\n@ return 2;",
+            "return 1;\u{a0}return 2;",
+            "return 1;\u{201c}x\u{201d}",
+            "return 1; \"unterminated;",
+        ] {
+            let res = aw_query::query(code, &interval, &ds);
+            assert_err_type!(res, QueryError::ParsingError(_));
         }
     }
 
@@ -982,5 +1124,46 @@ mod query_tests {
             BUCKET_ID
         );
         assert!(aw_query::query(&code, &interval, &ds).is_err());
+    }
+
+    #[test]
+    fn test_assigns_timeinterval_deep_tree_cleanup() {
+        // Run in a child process: a stack overflow aborts rather than unwinds.
+        const CHILD: &str = "AW_TEST_ASSIGNMENT_DEEP_TREE";
+        if std::env::var_os(CHILD).is_some() {
+            for assignment in [false, true] {
+                // The last statement is visited first, so the assignment case
+                // also covers cleanup after what used to be an early return.
+                let suffix = if assignment { "TIMEINTERVAL = 1;" } else { "" };
+                let code = format!("RETURN = {}1; {suffix}", "1 + ".repeat(100_000));
+                assert_eq!(aw_query::assigns_timeinterval(&code), assignment);
+            }
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "query_tests::test_assigns_timeinterval_deep_tree_cleanup",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "deep AST inspection aborted: {status}");
+    }
+
+    #[test]
+    fn test_assigns_timeinterval() {
+        assert!(!aw_query::assigns_timeinterval(
+            "events = query_bucket(\"x\"); RETURN = events;"
+        ));
+        // Reading it is fine; only assignment counts.
+        assert!(!aw_query::assigns_timeinterval("RETURN = TIMEINTERVAL;"));
+        assert!(aw_query::assigns_timeinterval(
+            "TIMEINTERVAL = \"2000-01-01T00:00:00Z/2001-01-01T00:00:00Z\"; RETURN = 1;"
+        ));
+        assert!(aw_query::assigns_timeinterval(
+            "if True { if True { TIMEINTERVAL = \"x\"; } } RETURN = 1;"
+        ));
+        assert!(!aw_query::assigns_timeinterval("this does not parse ("));
     }
 }

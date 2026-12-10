@@ -37,8 +37,20 @@ use aw_models::Event;
 pub type TimeRange = (DateTime<Utc>, DateTime<Utc>);
 
 /// Full extent of an event, as the datastore's overlap check sees it.
+///
+/// `Event::calculate_endtime()` panics when `timestamp + duration` overflows
+/// chrono's representable range. That is reachable from an untrusted request
+/// (a far-future timestamp with a large duration) and, because this runs while
+/// the endpoint holds `write_lock`, the panic used to poison that lock and turn
+/// every later write into a 500 (#873). Such events are rejected by the
+/// datastore as out of range and never stored, so only the invalidation bounds
+/// of a request that is about to fail are affected: saturate instead of panicking.
 pub fn event_range(event: &Event) -> TimeRange {
-    (event.timestamp, event.calculate_endtime())
+    let end = event
+        .timestamp
+        .checked_add_signed(event.duration)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    (event.timestamp, end)
 }
 
 /// Inclusive on both ends: conservative (may invalidate a touching period).
@@ -339,6 +351,13 @@ impl QueryCache {
         hit.then_some(inner.generation)
     }
 
+    /// Any pending write may affect a query whose read range is not known.
+    pub fn pending_generation(&self) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        (inner.pending_flush_overflow || !inner.pending_flush.is_empty())
+            .then_some(inner.generation)
+    }
+
     /// Forget pending writes recorded at or before `generation`: a flush that
     /// started after them has succeeded. Later writes stay pending.
     pub fn clear_pending_through(&self, generation: u64) {
@@ -618,9 +637,14 @@ mod tests {
         let gen2 = cache.pending_overlapping(&[period]).unwrap();
         cache.clear_pending_through(gen2);
         assert_eq!(cache.pending_overlapping(&[period]), None);
-        // Non-overlapping periods never trigger a flush.
+        assert_eq!(cache.pending_generation(), None);
+        // Non-overlapping periods never trigger a flush for ordinary queries,
+        // but queries with unknown read ranges still need those writes.
         cache.invalidate(vec![(t(5), t(6))]);
         assert_eq!(cache.pending_overlapping(&[period]), None);
+        let generation = cache.pending_generation().unwrap();
+        cache.clear_pending_through(generation);
+        assert_eq!(cache.pending_generation(), None);
     }
 
     #[test]

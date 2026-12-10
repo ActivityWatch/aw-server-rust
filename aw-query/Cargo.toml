@@ -12,13 +12,13 @@ serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 plex = "0.3.0"
 log = "0.4"
-fancy-regex = "0.17.0"
+fancy-regex = "0.20.2"
 aw-datastore = { path = "../aw-datastore" }
 aw-models = { path = "../aw-models" }
 aw-transform = { path = "../aw-transform" }
 
 [dev-dependencies]
-criterion = "0.5.1"
+criterion = "0.8.2"
 proptest = "1.4"
 
 [[bench]]

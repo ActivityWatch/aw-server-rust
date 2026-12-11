@@ -10,6 +10,7 @@ pub use report::{
     BucketReport, PeerOutcome, PeerReport, SyncMode, SyncReport,
 };
 
+mod checkpoint;
 mod sync;
 pub use sync::create_datastore;
 pub use sync::sanitize_hostname;

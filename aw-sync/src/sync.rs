@@ -9,7 +9,7 @@ extern crate chrono;
 extern crate reqwest;
 extern crate serde_json;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ use aw_datastore::{Datastore, DatastoreError};
 use aw_models::{Bucket, Event};
 
 use crate::accessmethod::AccessMethod;
+use crate::checkpoint::{self, Checkpoint};
 use crate::report::{BucketReport, PeerReport};
 use crate::util::{
     find_remotes_nonlocal_selection, list_remote_dbs, select_remote_dbs_detailed, RemoteDb,
@@ -747,6 +748,12 @@ fn get_or_create_sync_bucket(
     let mut bucket_new = bucket_from.clone();
     bucket_new.id = final_id.clone();
     bucket_new.hostname = final_hostname;
+    // Imported buckets retain the source's created timestamp. A distinct local
+    // generation invalidates an old retry cursor after delete-and-repull.
+    bucket_new.data.insert(
+        checkpoint::INSTANCE_KEY.into(),
+        serde_json::json!(uuid::Uuid::new_v4().to_string()),
+    );
     // Only stamp $aw.sync.origin on pull/import.  The derived origin already handles
     // the legacy case: hostname is used when the source bucket has no metadata field.
     if let Some(origin) = sync_origin {
@@ -923,7 +930,7 @@ pub fn sync_datastores(
             Err(e) => {
                 warn!(
                     " ! Skipping sync for bucket '{bucket_id}': {e}. \
-                     Destination may already contain a partial write; next pass resumes from dest newest"
+                     Destination may already contain a partial write; next pass uses the saved resume checkpoint"
                 );
                 last_err = Some(e);
             }
@@ -939,128 +946,454 @@ pub fn sync_datastores(
     Ok(buckets)
 }
 
-fn event_identity(event: &Event) -> (DateTime<Utc>, i64) {
-    (
-        event.timestamp,
-        event.duration.num_nanoseconds().unwrap_or(0),
-    )
+#[derive(Default)]
+struct Reconciliation {
+    source_ids: HashSet<i64>,
+    tail_reconciled: bool,
+    tail_replacements: Vec<Event>,
+    tail_stale: Vec<i64>,
+    deleted_rows: usize,
 }
 
-/// Replace dest events whose timestamp+duration still exist on the source but
-/// whose data changed.
+/// A comparison cohort, not a write-time timestamp conversion. Python floors
+/// input starts to milliseconds; native destinations retain the original starts.
+fn start_cohort(timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(timestamp.timestamp_millis()).unwrap()
+}
+
+/// Recognize a retained tail from an intentional partial first import.
+fn is_partial_import(src: &Event, dst: &Event) -> bool {
+    // Python may floor the original cut and round its retained duration.
+    let cut = src.timestamp + src.duration - dst.duration;
+    dst.timestamp > src.timestamp
+        && (dst.timestamp == cut
+            || dst.timestamp == start_cohort(cut)
+            || dst.timestamp == start_cohort(cut - Duration::microseconds(1))
+            || dst.timestamp == start_cohort(cut + Duration::microseconds(1)))
+        && dst.data == src.data
+}
+
+enum ReconcileMode {
+    EditWindow(Option<DateTime<Utc>>),
+    RetryPage,
+}
+
+/// Reconcile complete rows in the bounded edit window, including live timestamp
+/// ties. A clipped row is not an event identity: Python rounds query bounds to
+/// milliseconds and can return a different duration from the Rust source.
 ///
-/// WebUI/Android title edits are delete+insert at the same timestamp and
-/// duration. The resume cursor starts at the destination's latest event end,
-/// so those replacements are outside the incremental fetch window. Under the
-/// single-writer model the source is authoritative for its own buckets, so a
-/// same-identity row with different data is an owner-originated edit, not a
-/// conflict. Identity includes duration so two events that share a timestamp
-/// are not collapsed into one HashMap slot.
-///
-/// Duration-only updates of the live last event stay on the incremental
-/// heartbeat path. Must run *before* that copy: a latest-event title edit is
-/// also re-fetched as a start-clipped fragment, and heartbeat() refuses to
-/// merge different data, which would insert a duplicate unless dest already
-/// holds the new payload.
+/// Match exact rows first, one for one, then changed rows at the same start.
+/// Compare millisecond cohorts without rounding write timestamps. Match exact
+/// original rows first, then prefer equal payloads and durations for other edits.
+/// Updates use the destination's own ID; source IDs are only returned to
+/// suppress their fragments in the incremental fetch.
+/// Surplus rows with different durations are left for explicit historical
+/// cleanup, rather than guessing that every same-start row is a duplicate.
 fn reconcile_updated_events(
     ds_from: &dyn AccessMethod,
     ds_to: &dyn AccessMethod,
     bucket_from: &Bucket,
     bucket_to: &Bucket,
-    resume_sync_at: Option<DateTime<Utc>>,
-) -> Result<(), String> {
-    let Some(resume) = resume_sync_at else {
-        return Ok(());
+    window_start: Option<DateTime<Utc>>,
+    reconcile_through: Option<DateTime<Utc>>,
+    mode: ReconcileMode,
+) -> Result<Reconciliation, String> {
+    let (newest_timestamp, insert_missing) = match mode {
+        ReconcileMode::EditWindow(newest) => (newest, true),
+        ReconcileMode::RetryPage => (None, false),
     };
-    let lookback_start = resume - EDIT_RECONCILE_LOOKBACK;
+    let mut reconciled = Reconciliation::default();
+    let Some(resume) = reconcile_through else {
+        return Ok(reconciled);
+    };
+    let lookback_start = window_start.map(start_cohort);
+    // Include the entire resume millisecond, even when the destination's latest
+    // row is a point floored to its beginning. Source siblings can start later.
+    let cohort_end = start_cohort(resume) + Duration::milliseconds(1);
 
-    // Bound both fetches to the lookback window ending at `resume`.
-    // end=None would load every newer source event when dest is far behind,
-    // exhausting Android RAM and bypassing the paginated incremental copy.
-    // get_events clips to the query range; dest-latest ends at `resume`, so
-    // that clip is a no-op on its (timestamp, duration) identity. Title edits
-    // keep duration; duration-only updates stay on the heartbeat path. Do not
-    // also cap by count — a newest-first cap silently skips older in-window
-    // edits.
-    //
-    // Datastore errors return rather than unwrap: a panic here aborts the
-    // whole pass (and on Android, the JNI frame). The per-bucket skip in
-    // ActivityWatch/aw-server-rust#697 then drops this bucket, not the daemon.
-    let source_events = ds_from.get_events(
+    // Keep the bounded selection (no post-cursor backlog), but recover full
+    // boundary rows. This also preserves events straddling the lookback start.
+    let mut source_events = ds_from.get_events_unclipped(
         bucket_from.id.as_str(),
-        Some(lookback_start),
-        Some(resume),
+        lookback_start,
+        Some(cohort_end),
         None,
     )?;
-    let dest_events = ds_to.get_events(
+    let mut dest_events = ds_to.get_events_unclipped(
         bucket_to.id.as_str(),
-        Some(lookback_start),
-        Some(resume),
+        lookback_start,
+        Some(cohort_end),
         None,
     )?;
 
-    let mut dest_by_identity: HashMap<(DateTime<Utc>, i64), Vec<Event>> = HashMap::new();
+    // A duration edit can move a row across the lookback boundary while its
+    // original (or a legitimate short sibling) remains outside the query.
+    // Complete both sides of those timestamp groups before matching any row.
+    let boundary_starts: HashSet<_> = source_events
+        .iter()
+        .chain(&dest_events)
+        .filter(|event| lookback_start.is_some_and(|start| event.timestamp < start))
+        .map(|event| start_cohort(event.timestamp))
+        .collect();
+    for timestamp in boundary_starts {
+        for (access, bucket, events) in [
+            (ds_from, bucket_from, &mut source_events),
+            (ds_to, bucket_to, &mut dest_events),
+        ] {
+            let group = access.get_events_unclipped(
+                bucket.id.as_str(),
+                Some(timestamp),
+                Some(timestamp + Duration::milliseconds(1)),
+                None,
+            )?;
+            events.retain(|event| start_cohort(event.timestamp) != timestamp);
+            events.extend(
+                group
+                    .into_iter()
+                    .filter(|event| start_cohort(event.timestamp) == timestamp),
+            );
+        }
+    }
+
+    let mut dest_by_start: HashMap<DateTime<Utc>, Vec<Event>> = HashMap::new();
     for event in dest_events {
-        if event.timestamp >= lookback_start && event.timestamp < resume {
-            dest_by_identity
-                .entry(event_identity(&event))
-                .or_default()
-                .push(event);
-        }
-    }
-
-    let mut src_by_identity: HashMap<(DateTime<Utc>, i64), Vec<Event>> = HashMap::new();
-    for src in source_events {
-        // Skip events that start at/after the dest cursor; the incremental
-        // copy owns those. Do not use end>resume: the dest-latest event starts
-        // before resume and must still be title-reconciled.
-        if src.timestamp < lookback_start || src.timestamp >= resume {
-            continue;
-        }
-        src_by_identity
-            .entry(event_identity(&src))
+        dest_by_start
+            .entry(start_cohort(event.timestamp))
             .or_default()
-            .push(src);
+            .push(event);
+    }
+    let mut src_by_start: HashMap<DateTime<Utc>, Vec<Event>> = HashMap::new();
+    for src in source_events {
+        // A rounded HTTP end bound can also select rows beyond the cursor.
+        if start_cohort(src.timestamp) <= start_cohort(resume) {
+            src_by_start
+                .entry(start_cohort(src.timestamp))
+                .or_default()
+                .push(src);
+        }
     }
 
-    for (identity, srcs) in src_by_identity {
-        let mut dsts = match dest_by_identity.remove(&identity) {
-            Some(dsts) if !dsts.is_empty() => dsts,
-            _ => continue,
-        };
-        let mut to_insert = Vec::new();
-        for src in srcs {
-            if let Some(idx) = dsts.iter().position(|dst| dst.data == src.data) {
-                // Still present on dest — keep it, including same-identity
-                // siblings a later source row must not treat as stale.
-                dsts.remove(idx);
-            } else {
-                to_insert.push(src);
+    // Restore rows swallowed by older heartbeat coalescing before shrinking
+    // their containing row. The persisted cursor protects a failed restoration;
+    // retry-page matching must leave missing initial-import rows to clipping.
+    if insert_missing {
+        // Per-payload prefix maxima answer containment without a full-window
+        // scan for every missing start, including large delayed backlogs.
+        let mut coverage: HashMap<_, Vec<_>> = HashMap::new();
+        for dst in dest_by_start.values().flatten() {
+            if src_by_start
+                .get(&start_cohort(dst.timestamp))
+                .is_some_and(|anchors| anchors.iter().any(|anchor| anchor.duration < dst.duration))
+            {
+                coverage
+                    .entry(dst.data.clone())
+                    .or_default()
+                    .push((dst.timestamp, dst.timestamp + dst.duration));
             }
         }
-        if to_insert.is_empty() && dsts.is_empty() {
-            continue;
+        for spans in coverage.values_mut() {
+            spans.sort_unstable_by_key(|(start, _)| *start);
+            let mut end = None;
+            for (_, until) in spans {
+                *until = end.map_or(*until, |previous: DateTime<Utc>| previous.max(*until));
+                end = Some(*until);
+            }
         }
-        let ts = identity.0;
-        // Insert before delete so a crash cannot drop the row. A later pass
-        // sees matching data, skips insert, and still removes remaining stale ids.
-        if !to_insert.is_empty() {
-            let replacements: Vec<Event> = to_insert
-                .into_iter()
-                .map(|mut src| {
-                    src.id = None;
-                    src
+        let coalesced: Vec<Event> = src_by_start
+            .iter()
+            .filter(|(timestamp, _)| !dest_by_start.contains_key(timestamp))
+            .flat_map(|(_, rows)| rows)
+            .filter(|src| {
+                coverage.get(&src.data).is_some_and(|spans| {
+                    let index = spans.partition_point(|(start, _)| *start < src.timestamp);
+                    index > 0 && spans[index - 1].1 >= src.timestamp + src.duration
                 })
-                .collect();
-            ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
+            })
+            .cloned()
+            .collect();
+        for mut src in coalesced {
+            reconciled.source_ids.insert(
+                src.id
+                    .ok_or("Cannot reconcile a source event without an ID")?,
+            );
+            src_by_start
+                .get_mut(&start_cohort(src.timestamp))
+                .unwrap()
+                .retain(|event| event.id != src.id);
+            src.id = None;
+            ds_to.insert_events(bucket_to.id.as_str(), vec![src])?;
         }
-        let stale: Vec<i64> = dsts.into_iter().filter_map(|dst| dst.id).collect();
-        if !stale.is_empty() {
-            ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
-        }
-        info!("   ~ Reconciled edited event at {:?}", ts);
     }
-    Ok(())
+
+    // Reserve exact rows globally, then partial imports, before any cohort can
+    // reuse a destination ID for a newly arrived row at an old import cut.
+    let mut source_groups: Vec<_> = src_by_start.into_iter().collect();
+    // Retain full source evidence before exact/partial reservations consume it.
+    // Interrupted insert-before-delete edits can leave a stale same-duration
+    // title beside an exact current row.
+    let mut durations_by_start: HashMap<_, HashSet<Duration>> = source_groups
+        .iter()
+        .map(|(start, rows)| (*start, rows.iter().map(|row| row.duration).collect()))
+        .collect();
+    for (timestamp, srcs) in &mut source_groups {
+        let Some(dsts) = dest_by_start.get_mut(timestamp) else {
+            continue;
+        };
+        let mut remaining = Vec::new();
+        for src in srcs.drain(..) {
+            if let Some(idx) = dsts.iter().position(|dst| dst == &src) {
+                dsts.remove(idx);
+                reconciled.source_ids.insert(
+                    src.id
+                        .ok_or("Cannot reconcile a source event without an ID")?,
+                );
+                reconciled.tail_reconciled |=
+                    Some(*timestamp) == newest_timestamp.map(start_cohort);
+            } else {
+                remaining.push(src);
+            }
+        }
+        *srcs = remaining;
+    }
+    // A rounded full sibling is stronger evidence than a possible import cut.
+    // Protect it from cross-cohort partial matching; this is only reservation
+    // priority, never permission to suppress a native precise-start update.
+    let complete_candidates: HashSet<i64> = source_groups
+        .iter()
+        .flat_map(|(timestamp, srcs)| {
+            dest_by_start
+                .get(timestamp)
+                .into_iter()
+                .flatten()
+                .filter(|dst| {
+                    srcs.iter().any(|src| {
+                        dst.timestamp <= src.timestamp
+                            && dst.data == src.data
+                            && (dst.duration - src.duration).abs() <= Duration::microseconds(1)
+                    })
+                })
+                .filter_map(|dst| dst.id)
+        })
+        .collect();
+    // A partial retains the source payload and end (within input flooring and
+    // microsecond duration rounding). Index that evidence instead of scanning
+    // the whole seven-day destination window for every rounded source row.
+    let mut partial_by_data: HashMap<_, HashMap<_, Vec<_>>> = HashMap::new();
+    for (timestamp, dsts) in &dest_by_start {
+        for dst in dsts {
+            if let Some(id) = dst.id.filter(|id| !complete_candidates.contains(id)) {
+                partial_by_data
+                    .entry(dst.data.clone())
+                    .or_default()
+                    .entry((dst.timestamp + dst.duration).timestamp_millis())
+                    .or_default()
+                    .push((*timestamp, id));
+            }
+        }
+    }
+    for (_, srcs) in &mut source_groups {
+        let mut remaining = Vec::new();
+        for src in srcs.drain(..) {
+            let source_end = (src.timestamp + src.duration).timestamp_millis();
+            let partial = partial_by_data.get_mut(&src.data).and_then(|by_end| {
+                // is_partial_import accepts floor(cut +/- 1us): a retained end
+                // can lie two milliseconds below or one above its source cohort.
+                (-2..=1).find_map(|offset| {
+                    let candidates = by_end.get_mut(&(source_end + offset))?;
+                    let (candidate, timestamp, idx) = candidates.iter().enumerate().find_map(
+                        |(candidate, (timestamp, id))| {
+                            let idx = dest_by_start.get(timestamp)?.iter().position(|dst| {
+                                dst.id == Some(*id) && is_partial_import(&src, dst)
+                            })?;
+                            Some((candidate, *timestamp, idx))
+                        },
+                    )?;
+                    candidates.swap_remove(candidate);
+                    Some((timestamp, idx))
+                })
+            });
+            if let Some((timestamp, idx)) = partial {
+                dest_by_start.get_mut(&timestamp).unwrap().swap_remove(idx);
+                reconciled.source_ids.insert(
+                    src.id
+                        .ok_or("Cannot reconcile a source event without an ID")?,
+                );
+                reconciled.tail_reconciled |= Some(timestamp) == newest_timestamp.map(start_cohort);
+            } else {
+                remaining.push(src);
+            }
+        }
+        *srcs = remaining;
+    }
+
+    let mut unmatched_starts = Vec::new();
+    for (timestamp, srcs) in source_groups {
+        let Some(mut dsts) = dest_by_start.remove(&timestamp) else {
+            unmatched_starts.extend(srcs);
+            continue;
+        };
+        let is_tail = Some(timestamp) == newest_timestamp.map(start_cohort);
+        reconciled.tail_reconciled |= is_tail;
+        let source_durations = durations_by_start.remove(&timestamp).unwrap_or_default();
+        let mut unmatched = Vec::new();
+        for src in srcs {
+            let id = src
+                .id
+                .ok_or("Cannot reconcile a source event without an ID")?;
+            reconciled.source_ids.insert(id);
+            if let Some(idx) = dsts.iter().position(|dst| dst == &src) {
+                dsts.remove(idx);
+            } else {
+                unmatched.push(src);
+            }
+        }
+        // Non-exact matches are always rewritten with the original source
+        // timestamp. A floored destination may be Python, but it may also be a
+        // native row whose start was edited: never infer a storage capability.
+        let mut replacements = Vec::new();
+        let mut title_edits = Vec::new();
+        // Match payloads across the whole group before title edits: A/10, B/20
+        // growing to A/20, B/30 must not mistake A/20 for an edit of B/20.
+        // Duration can also shrink (including Python's microsecond round-trip).
+        unmatched.sort_by_key(|src| src.duration);
+        for mut src in unmatched {
+            let same_data = dsts
+                .iter()
+                .enumerate()
+                .filter(|(_, dst)| dst.data == src.data)
+                .min_by_key(|(_, dst)| (dst.duration - src.duration).abs())
+                .map(|(idx, _)| idx);
+            if let Some(idx) = same_data {
+                src.id = Some(
+                    dsts.remove(idx)
+                        .id
+                        .ok_or("Cannot update a destination event without an ID")?,
+                );
+                replacements.push(src);
+            } else {
+                title_edits.push(src);
+            }
+        }
+        let mut other_edits = Vec::new();
+        for mut src in title_edits {
+            if let Some(idx) = dsts.iter().position(|dst| dst.duration == src.duration) {
+                src.id = Some(
+                    dsts.remove(idx)
+                        .id
+                        .ok_or("Cannot update a destination event without an ID")?,
+                );
+                replacements.push(src);
+            } else {
+                other_edits.push(src);
+            }
+        }
+        for mut src in other_edits {
+            if dsts.is_empty() && !insert_missing {
+                // Recovery only matches rows already written. Let incremental
+                // copying insert missing occurrences with its original clipping
+                // (especially an intentional first-import start within a ms).
+                reconciled.source_ids.remove(&src.id.unwrap());
+                continue;
+            }
+            // Both title and duration may change together. Replace one existing
+            // row per source row; additional source siblings get fresh IDs.
+            src.id = match dsts.pop() {
+                Some(dst) => Some(
+                    dst.id
+                        .ok_or("Cannot update a destination event without an ID")?,
+                ),
+                None => None,
+            };
+            replacements.push(src);
+        }
+        // Preserve the existing interrupted-title-edit cleanup, but do not
+        // delete different-duration rows that may be historical corruption.
+        let stale: Vec<i64> = dsts
+            .into_iter()
+            .filter(|dst| source_durations.contains(&dst.duration))
+            .filter_map(|dst| dst.id)
+            .collect();
+        if is_tail {
+            // Advancing the tail now would move the next pass's resume cursor
+            // past arrivals we have not read yet if the incremental copy fails.
+            // Their fragments are still skipped; apply full tail rows only
+            // after the incremental copy succeeds.
+            reconciled.tail_replacements = replacements;
+            reconciled.tail_stale = stale;
+        } else {
+            if !replacements.is_empty() {
+                ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
+                info!("   ~ Reconciled edited event at {:?}", timestamp);
+            }
+            if !stale.is_empty() {
+                let deleted = stale.len();
+                ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
+                reconciled.deleted_rows += deleted;
+            }
+        }
+    }
+    // A first pull with SyncSpec.start can intentionally store only the tail
+    // of a source row. Its start differs, but its inferred cut and payload match.
+    // Use only destination rows left after same-start reconciliation, and
+    // consume matches once so genuine same-end/data siblings are preserved.
+    let mut partials: Vec<Event> = dest_by_start.into_values().flatten().collect();
+    for src in unmatched_starts {
+        if let Some(idx) = partials.iter().position(|dst| is_partial_import(&src, dst)) {
+            partials.swap_remove(idx);
+            reconciled.source_ids.insert(
+                src.id
+                    .ok_or("Cannot reconcile a source event without an ID")?,
+            );
+        } else if insert_missing
+            && newest_timestamp.is_some()
+            && src.timestamp < resume
+            && src.timestamp + src.duration > resume
+        {
+            // A new overlapping boundary row has no intentional stored cut.
+            // Copy its full source form after incremental fetch, rather than a
+            // clipped fragment that future pulls would mistake for an import.
+            reconciled.source_ids.insert(
+                src.id
+                    .ok_or("Cannot reconcile a source event without an ID")?,
+            );
+            let mut complete = src;
+            complete.id = None;
+            reconciled.tail_replacements.push(complete);
+        }
+    }
+    Ok(reconciled)
+}
+
+/// Re-reading a failed pass can revisit pages already committed on the
+/// destination. Match only this page's interval (plus complete boundary cohorts),
+/// not the entire checkpoint-to-newest history, so first-import retries remain
+/// paged too. The persisted cursor protects unread arrivals while these edits run.
+fn reconcile_retry_page(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    bucket_from: &Bucket,
+    bucket_to: &Bucket,
+    chunk: &mut Vec<Event>,
+) -> Result<usize, String> {
+    // Python/Peewee computes event ends in SQL floating point. A point at
+    // exactly the lower bound can compare just below it; select from the
+    // preceding millisecond so it is included in this complete cohort read.
+    let start = chunk
+        .iter()
+        .map(|event| start_cohort(event.timestamp) - Duration::milliseconds(1))
+        .min();
+    let end = chunk.iter().map(|event| event.timestamp).max();
+    let page = reconcile_updated_events(
+        ds_from,
+        ds_to,
+        bucket_from,
+        bucket_to,
+        start,
+        end,
+        ReconcileMode::RetryPage,
+    )?;
+    chunk.retain(|event| !event.id.is_some_and(|id| page.source_ids.contains(&id)));
+    Ok(page.deleted_rows)
 }
 
 /// Syncs a single bucket from one datastore to another
@@ -1082,10 +1415,25 @@ fn sync_one(
     // If the destination bucket already has events, resume from where it left off.
     // Otherwise (first sync of this bucket), fall back to sync_spec.start, if specified.
     let newest_timestamp = most_recent_events.first().map(|e| e.timestamp);
-    let resume_sync_at = most_recent_events
-        .first()
-        .map(|e| e.timestamp + e.duration)
-        .or(sync_spec.start);
+    let implicit_resume = most_recent_events.first().map(|e| e.timestamp + e.duration);
+    let checkpoint_key = checkpoint::key(&bucket_to);
+    let pending = Checkpoint::load(ds_to, &checkpoint_key, &bucket_from, &bucket_to)?;
+    let recovering = pending.is_some();
+    let state = pending.unwrap_or_else(|| {
+        Checkpoint::new(
+            &bucket_from,
+            &bucket_to,
+            implicit_resume.or(sync_spec.start),
+            implicit_resume.is_none(),
+        )
+    });
+    let resume_sync_at = state.resume;
+    // Save before reconciliation too: an older duration edit may advance the
+    // implicit cursor just as an incremental insert does. A failed pass keeps
+    // this cursor until all pages and deferred replacements are durable.
+    if !recovering {
+        state.save(ds_to, &checkpoint_key)?;
+    }
 
     if let Some(resume_time) = resume_sync_at {
         info!("   + Resuming at {:?}", resume_time);
@@ -1093,78 +1441,28 @@ fn sync_one(
         info!("   + Starting from beginning");
     }
 
-    reconcile_updated_events(ds_from, ds_to, &bucket_from, &bucket_to, resume_sync_at)?;
-
-    // Build a fingerprint set of events already at the tail of the destination, to dedup
-    // the source fetch against events that overlap the resume boundary. The source fetch
-    // uses get_events(start=resume_sync_at) with overlap semantics: it returns any event
-    // whose (timestamp + duration >= resume_sync_at). This includes:
-    //   - duration=0 events at resume_sync_at (Symptom 1: re-imported every pass)
-    //   - events at newest.timestamp with duration > 0 whose end == resume_sync_at
-    //     (Symptom 2: timestamp-tie — a different event at the same timestamp)
-    //   - events that started before resume_sync_at and straddle it (Symptom 3: the source
-    //     query clips such an event's returned start forward to resume_sync_at, zeroing its
-    //     returned duration)
-    //
-    // Fetch by LIMIT rather than a start-time filter: an unfiltered get_events() cannot clip
-    // anything (clipping only triggers when a start/end bound cuts into an event), so these
-    // destination fingerprints are always the true, unclipped values. This also removes the
-    // dependency on peewee-vs-Rust-datastore asymmetry in start-boundary inclusivity that
-    // motivated the old `-1ms` workaround.
-    //
-    // Fingerprint on (end_time, data) instead of (start_time, duration, data): an event's end
-    // time is invariant under the source-side start-clipping described above (clipping only
-    // moves the returned start forward and shrinks duration to compensate; the end is
-    // unchanged), so it's the only representation that reliably matches a clipped chunk event
-    // to its unclipped destination counterpart. Nanosecond precision avoids millisecond-window
-    // collisions between distinct events, consistent with the datastore's own event identity.
-    //
-    // Counted (not a HashSet): the fetched page can legitimately contain more than one event
-    // sharing a fingerprint (e.g. a bucket already corrupted by this bug pre-fix, or two
-    // genuinely distinct events that happen to share end-time and data). A HashSet would drop
-    // *every* source event with a matching fingerprint; counting only skips as many as are
-    // actually confirmed present in the destination, so any additional occurrences in the
-    // source are still treated as new and synced.
-    //
-    // Bounded by LIMIT rather than a start/end filter: any bound on this fetch would let
-    // clip_to_query_range clip events straddling it (the same failure mode this fingerprint
-    // scheme exists to route around — see the source-fetch comment above), and the AccessMethod
-    // trait has no HTTP-safe unclipped variant to page backward with instead. A page this large
-    // covers every observed real-world tie run (see #711 — up to ~550 duplicate rows at one
-    // timestamp) with over an order of magnitude of margin; a bucket with a longer unresolved
-    // tie than this is already corrupted well beyond what a resume-boundary dedup can repair —
-    // that's the one-off cleanup tracked as a separate follow-up issue.
-    const BOUNDARY_DEDUP_LOOKBACK: u64 = 2000;
-    let boundary_dedup: std::collections::HashMap<(i64, String), usize> = if newest_timestamp
-        .is_some()
-    {
-        let mut counts = std::collections::HashMap::new();
-        for e in ds_to
-            .get_events(
-                bucket_to.id.as_str(),
-                None,
-                None,
-                Some(BOUNDARY_DEDUP_LOOKBACK),
-            )
-            .map_err(|e| format!("Failed to fetch destination boundary events for dedup: {e}"))?
-        {
-            let fp = (
-                (e.timestamp + e.duration)
-                    .timestamp_nanos_opt()
-                    .unwrap_or(0),
-                serde_json::to_string(&e.data).unwrap_or_default(),
-            );
-            *counts.entry(fp).or_insert(0) += 1;
-        }
-        counts
+    let reconciliation = if recovering && state.initial_import {
+        // Every row in an interrupted first import is handled by its recovery
+        // page. Reconciliation at the import cut must not insert missing source
+        // siblings as full rows before that intentional cut.
+        Reconciliation::default()
     } else {
-        std::collections::HashMap::new()
+        reconcile_updated_events(
+            ds_from,
+            ds_to,
+            &bucket_from,
+            &bucket_to,
+            resume_sync_at.map(|start| start - EDIT_RECONCILE_LOOKBACK),
+            resume_sync_at,
+            ReconcileMode::EditWindow(newest_timestamp),
+        )?
     };
 
     // Fetch events in bounded chunks to avoid OOM on devices with limited RAM (e.g. Android).
     // get_events returns events in descending order (newest first), so we paginate backwards
     // using the `end` parameter. Each chunk is written to `ds_to` as soon as it is fetched,
-    // so peak memory is O(BATCH_SIZE), not O(total events in the bucket).
+    // so ordinary pages use O(BATCH_SIZE) memory. A timestamp tie larger than
+    // one page requires the complete tied group (no offset cursor is available).
     //
     // Each chunk is reversed before writing so events are inserted oldest-first (matching the
     // insertion order in the source DB). This preserves consistent ID assignment across source
@@ -1181,6 +1479,7 @@ fn sync_one(
     let mut fetch_end: Option<DateTime<Utc>> = None;
     let mut events_sent = 0usize;
     let mut pages_written = 0u32;
+    let mut deleted_rows = reconciliation.deleted_rows;
 
     loop {
         let raw = ds_from.get_events(
@@ -1197,14 +1496,7 @@ fn sync_one(
         // Fewer events than requested means there's nothing older left to fetch.
         let is_last_fetch = raw.len() < BATCH_SIZE;
 
-        let mut chunk: Vec<Event> = raw
-            .into_iter()
-            .map(|mut e| {
-                // Unset ID on events, as they are not globally unique
-                e.id = None;
-                e
-            })
-            .collect();
+        let mut chunk = raw;
 
         if !is_last_fetch {
             // chunk is in DESC order (newest first); chunk.last() = oldest in this (full) page.
@@ -1226,7 +1518,8 @@ fn sync_one(
                 ));
             };
             let boundary_ts = oldest.timestamp;
-            if newest.timestamp != boundary_ts {
+            let complete_boundary = newest.timestamp == boundary_ts;
+            if !complete_boundary {
                 // Safe to pop all boundary_ts events: the `if` guard ensures at least one
                 // earlier event (with a different timestamp) remains in the chunk.
                 while chunk.last().is_some_and(|e| e.timestamp == boundary_ts) {
@@ -1234,13 +1527,54 @@ fn sync_one(
                 }
                 fetch_end = Some(boundary_ts);
             } else {
-                // Pathological case: every event in this full page shares the exact same
-                // timestamp, so we can't tell where the tied run ends without an unbounded
-                // query. This can't occur with AW's event model in practice (activity records
-                // span seconds+) — accept the page as-is rather than looping forever.
-                fetch_end = Some(boundary_ts - Duration::nanoseconds(1));
+                // Python ceils an end bound: boundary-1ns can select this same
+                // oversized group forever. Recover the intervening millisecond
+                // too, then advance to an exactly aligned bound. Leave rows at
+                // that bound to the next page, preserving native sub-ms starts.
+                let next_end = start_cohort(boundary_ts) - Duration::milliseconds(1);
+                let at_resume = resume_sync_at.is_some_and(|start| {
+                    boundary_ts <= start && boundary_ts >= start_cohort(start)
+                });
+                chunk = ds_from.get_events_unclipped(
+                    bucket_from.id.as_str(),
+                    Some(next_end),
+                    Some(boundary_ts),
+                    None,
+                )?;
+                chunk.retain(|event| {
+                    let effective_start =
+                        resume_sync_at.map_or(event.timestamp, |start| event.timestamp.max(start));
+                    (effective_start > next_end && (effective_start <= boundary_ts || at_resume))
+                        && resume_sync_at
+                            .is_none_or(|start| event.timestamp + event.duration >= start)
+                });
+                for event in &mut chunk {
+                    if let Some(start) = resume_sync_at {
+                        if event.timestamp < start {
+                            event.duration -= start - event.timestamp;
+                            event.timestamp = start;
+                        }
+                    }
+                    if let Some(end) = fetch_end {
+                        if event.timestamp + event.duration > end {
+                            event.duration = end - event.timestamp;
+                        }
+                    }
+                }
+                fetch_end = Some(next_end);
             }
 
+            chunk.retain(|e| {
+                !e.id
+                    .is_some_and(|id| reconciliation.source_ids.contains(&id))
+            });
+            if recovering && !chunk.is_empty() {
+                deleted_rows +=
+                    reconcile_retry_page(ds_from, ds_to, &bucket_from, &bucket_to, &mut chunk)?;
+            }
+            for event in &mut chunk {
+                event.id = None;
+            }
             // Reverse to ASC order (oldest first) before inserting.
             chunk.reverse();
             events_sent += chunk.len();
@@ -1249,48 +1583,48 @@ fn sync_one(
                 print!("({}/…)\r", events_sent);
                 ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
             }
+            // Rounded HTTP bounds can keep returning the same pre-cursor
+            // millisecond. Once its complete group is handled, there is no
+            // earlier overlap left to fetch.
+            if complete_boundary
+                && fetch_end.is_some_and(|end| resume_sync_at.is_some_and(|start| end < start))
+            {
+                break;
+            }
         } else {
+            // These source IDs were already matched or copied as complete rows.
+            // Filtering by ID avoids rounding fingerprints or consuming a genuine
+            // point event that happens to share another event's end and payload.
+            chunk.retain(|e| {
+                !e.id
+                    .is_some_and(|id| reconciliation.source_ids.contains(&id))
+            });
+            if recovering && !chunk.is_empty() {
+                deleted_rows +=
+                    reconcile_retry_page(ds_from, ds_to, &bucket_from, &bucket_to, &mut chunk)?;
+            }
+            for event in &mut chunk {
+                event.id = None;
+            }
             // Last (oldest) page: process oldest-first to preserve ID ordering.
             chunk.reverse(); // chunk is now ASC (oldest first)
-
-            // Dedup: skip boundary events already in the destination, up to the count
-            // confirmed present there. Consuming from the count (rather than a blanket
-            // `contains` check) means a source page with MORE occurrences of a fingerprint
-            // than exist in the destination still lets the extra ones through as genuinely
-            // new — a plain set would silently drop all of them. Handles the duration=0
-            // re-import, same-timestamp tie, and clipped-overlap cases (#711). Fingerprint
-            // must match the (end_time, data) scheme used to build `boundary_dedup` above —
-            // see the comment there for why.
-            if !boundary_dedup.is_empty() {
-                let mut remaining = boundary_dedup.clone();
-                let before_dedup = chunk.len();
-                chunk.retain(|e| {
-                    let fp = (
-                        (e.timestamp + e.duration)
-                            .timestamp_nanos_opt()
-                            .unwrap_or(0),
-                        serde_json::to_string(&e.data).unwrap_or_default(),
-                    );
-                    match remaining.get_mut(&fp) {
-                        Some(count) if *count > 0 => {
-                            *count -= 1;
-                            false
-                        }
-                        _ => true,
-                    }
-                });
-                let skipped = before_dedup - chunk.len();
-                if skipped > 0 {
-                    info!("  - Skipped {} boundary duplicate(s)", skipped);
-                }
-            }
 
             // Use heartbeat() for the oldest event only in the single-page case:
             // dest's "last event" is still the pre-sync resume-boundary row, so heartbeat()
             // can correctly merge an adjacent new event into it (delta=0.0 → exact adjacency).
             // In multi-page syncs, newer pages are already in dest, so heartbeat() would
             // compare against the wrong row — insert directly instead.
-            if !chunk.is_empty() && pages_written == 0 {
+            // A reconciled tail already has its own source row accounted for.
+            // Every remaining row is distinct; heartbeat would collapse a new
+            // same-payload point at the old cursor into that tail.
+            // After a failed pass the destination can already hold a new
+            // occurrence. Heartbeat would merge a missing identical sibling
+            // into it; recovery must preserve counted source multiplicity.
+            if !chunk.is_empty()
+                && pages_written == 0
+                && !reconciliation.tail_reconciled
+                && !recovering
+            {
                 let oldest = chunk.remove(0);
                 ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
                 events_sent += 1;
@@ -1309,8 +1643,20 @@ fn sync_one(
         }
     }
 
+    if !reconciliation.tail_replacements.is_empty() {
+        ds_to.insert_events(bucket_to.id.as_str(), reconciliation.tail_replacements)?;
+        info!("   ~ Reconciled latest timestamp group");
+    }
+    if !reconciliation.tail_stale.is_empty() {
+        let deleted = reconciliation.tail_stale.len();
+        ds_to.delete_events_by_id(bucket_to.id.as_str(), reconciliation.tail_stale)?;
+        deleted_rows += deleted;
+    }
+
     let eventcount_to_new = ds_to.get_event_count(bucket_to.id.as_str())?;
-    let new_events_count = eventcount_to_new - eventcount_to_old;
+    // Account only for acknowledged cleanup of stale replacement copies;
+    // an otherwise unexplained count decrease remains an error.
+    let new_events_count = eventcount_to_new - eventcount_to_old + deleted_rows as i64;
     if new_events_count < 0 {
         return Err(format!(
             "Event count of bucket '{}' shrank during sync ({eventcount_to_old} -> {eventcount_to_new})",
@@ -1335,6 +1681,8 @@ fn sync_one(
             }
         }
     }
+
+    ds_to.set_sync_state(&checkpoint_key, &serde_json::Value::Null)?;
 
     Ok(BucketReport {
         bucket_id: bucket_to.id,

@@ -116,6 +116,13 @@ impl PeerFileFingerprint {
         wal_os.push("-wal");
         let wal_path = PathBuf::from(wal_os);
         let wal_meta = fs::metadata(&wal_path).ok().and_then(|m| {
+            // A 0-byte -wal file contains no WAL frames and SQLite may unlink
+            // it asynchronously when a connection closes. Treat an empty -wal
+            // the same as absent so transient 0-byte WAL files never cause
+            // spurious cache invalidations.
+            if m.len() == 0 {
+                return None;
+            }
             let mtime = m
                 .modified()
                 .ok()?
@@ -143,6 +150,54 @@ impl PeerFileFingerprint {
 struct CachedBucketState {
     bucket_id: String,
     resumed_at: Option<DateTime<Utc>>,
+    /// Destination bucket `created` timestamp at the time of the cached pull.
+    /// Changes if the bucket is deleted and recreated under the same ID.
+    #[serde(default)]
+    dest_created: Option<DateTime<Utc>>,
+    /// Destination bucket `metadata.end` at the time of the cached pull, when
+    /// populated by the destination server (`aw-server-rust`).
+    #[serde(default)]
+    dest_end: Option<DateTime<Utc>>,
+}
+
+/// Verify that a destination bucket still matches the cached pull state so an
+/// unchanged peer is never skipped after the user clears or recreates a synced
+/// destination bucket.
+fn cached_bucket_matches_dest(
+    cb: &CachedBucketState,
+    dest_buckets: &HashMap<String, Bucket>,
+    dest: &dyn AccessMethod,
+) -> bool {
+    let Some(dest_bucket) = dest_buckets.get(&cb.bucket_id) else {
+        return false;
+    };
+    if dest_bucket.created != cb.dest_created {
+        return false;
+    }
+    if let Some(resumed_at) = cb.resumed_at {
+        if let Some(cur_end) = dest_bucket.metadata.end {
+            // Destination server populates metadata.end (aw-server-rust):
+            // verify it hasn't regressed below our cached cursor in O(1).
+            if cur_end < resumed_at {
+                return false;
+            }
+        } else if cb.dest_end.is_some() {
+            // Destination previously had metadata.end and now has None -> cleared.
+            return false;
+        } else {
+            // Destination does not populate metadata.end in get_buckets()
+            // (e.g. Python aw-server): confirm with an O(log N) LIMIT 1 check
+            // that the bucket is non-empty and still reaches `resumed_at`.
+            match dest.get_events(&cb.bucket_id, None, None, Some(1)) {
+                Ok(events) => match events.first() {
+                    Some(newest) if newest.timestamp + newest.duration >= resumed_at => {}
+                    _ => return false,
+                },
+                Err(_) => return false,
+            }
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,7 +214,7 @@ struct PeerSyncCache {
     entries: HashMap<String, PeerSyncEntry>,
 }
 
-const PEER_SYNC_CACHE_VERSION: u32 = 1;
+const PEER_SYNC_CACHE_VERSION: u32 = 2;
 
 impl PeerSyncCache {
     fn state_path() -> Result<PathBuf, Box<dyn Error>> {
@@ -336,7 +391,7 @@ pub fn sync_run(
                         && entry
                             .buckets
                             .iter()
-                            .all(|b| dest_buckets.contains_key(&b.bucket_id))
+                            .all(|b| cached_bucket_matches_dest(b, dest_buckets, client))
                 }
                 _ => false,
             };
@@ -414,6 +469,14 @@ pub fn sync_run(
             );
             match pull_res {
                 Ok(completed_peers) => {
+                    // Refresh destination bucket metadata once after pulling so
+                    // cached entries capture each bucket's current `created`
+                    // and `metadata.end` (including newly created buckets).
+                    let post_pull_dest_buckets = if !completed_peers.is_empty() {
+                        client.get_buckets().ok()
+                    } else {
+                        None
+                    };
                     for (peer_path, bucket_reports) in completed_peers {
                         if let Some(fp) = cached_fingerprints.remove(&peer_path) {
                             let key = PeerSyncCache::cache_key(device_id, dest_baseurl, &peer_path);
@@ -426,15 +489,26 @@ pub fn sync_run(
                                     spec_start: sync_spec.start,
                                     buckets: bucket_reports
                                         .iter()
-                                        .map(|b| CachedBucketState {
-                                            bucket_id: b.bucket_id.clone(),
-                                            resumed_at: b.resumed_at,
+                                        .map(|b| {
+                                            let dest_meta = post_pull_dest_buckets
+                                                .as_ref()
+                                                .or(dest_buckets_map.as_ref())
+                                                .and_then(|m| m.get(&b.bucket_id));
+                                            CachedBucketState {
+                                                bucket_id: b.bucket_id.clone(),
+                                                resumed_at: b.resumed_at,
+                                                dest_created: dest_meta.and_then(|d| d.created),
+                                                dest_end: dest_meta.and_then(|d| d.metadata.end),
+                                            }
                                         })
                                         .collect(),
                                 },
                             );
                             peer_cache_dirty = true;
                         }
+                    }
+                    if post_pull_dest_buckets.is_some() {
+                        dest_buckets_map = post_pull_dest_buckets;
                     }
                 }
                 Err(e) => {
@@ -1436,7 +1510,6 @@ fn reconcile_updated_events(
         // Insert before delete so a crash cannot drop the row. A later pass
         // sees matching data, skips insert, and still removes remaining stale ids.
         if !to_insert.is_empty() {
-            let inserted_len = to_insert.len() as i64;
             let replacements: Vec<Event> = to_insert
                 .into_iter()
                 .map(|mut src| {
@@ -1444,7 +1517,7 @@ fn reconcile_updated_events(
                     src
                 })
                 .collect();
-            ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
+            let inserted_len = ds_to.insert_events(bucket_to.id.as_str(), replacements)? as i64;
             stats.mutated = true;
             stats.net_delta += inserted_len;
         }
@@ -1692,27 +1765,25 @@ fn sync_one(
                 } else {
                     most_recent_events.first().cloned()
                 };
-                let can_merge = prev_last
-                    .as_ref()
-                    .is_some_and(|prev| prev.data == oldest.data);
                 ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
                 events_sent += 1;
-                if can_merge {
-                    let after_last = ds_to
-                        .get_events(bucket_to.id.as_str(), None, None, Some(1))?
-                        .into_iter()
-                        .next();
-                    let merged_in_place = match (
-                        prev_last.as_ref().and_then(|e| e.id),
-                        after_last.as_ref().and_then(|e| e.id),
-                    ) {
-                        (Some(before_id), Some(after_id)) => before_id == after_id,
-                        _ => false,
-                    };
-                    if !merged_in_place {
-                        new_events_count += 1;
-                    }
-                } else {
+                // Check the newest destination row after heartbeat so both
+                // in-place merges and destination privacy-rule drops report 0
+                // new rows rather than overcounting.
+                let after_last = ds_to
+                    .get_events(bucket_to.id.as_str(), None, None, Some(1))?
+                    .into_iter()
+                    .next();
+                let inserted_row = match (
+                    prev_last.as_ref().and_then(|e| e.id),
+                    after_last.as_ref().and_then(|e| e.id),
+                ) {
+                    (Some(before_id), Some(after_id)) => before_id != after_id,
+                    (None, Some(_)) => true,
+                    // Dropped by destination privacy rules or still empty
+                    (_, None) => false,
+                };
+                if inserted_row {
                     new_events_count += 1;
                 }
             }
@@ -1720,10 +1791,10 @@ fn sync_one(
             // Insert the remaining events from the last page in ASC order.
             if !chunk.is_empty() {
                 events_sent += chunk.len();
-                new_events_count += chunk.len() as i64;
                 for batch in chunk.chunks(BATCH_SIZE) {
                     print!("({}/…)\r", events_sent);
-                    ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
+                    let stored = ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
+                    new_events_count += stored as i64;
                 }
             }
 
@@ -2758,6 +2829,25 @@ mod peer_fingerprint_tests {
         p
     }
 
+    fn wait_for_sqlite_close(db_path: &Path) {
+        // `Datastore::close()` sends `Command::Close()` and returns before the
+        // worker thread drops its `rusqlite::Connection` and unlinks WAL/SHM
+        // sidecars. Wait briefly so the worker does not race with subsequent
+        // filesystem assertions or synthetic `-wal` writes in this test.
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        let mut shm_os = db_path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let shm_path = PathBuf::from(shm_os);
+        for _ in 0..100 {
+            if !wal_path.exists() && !shm_path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn fingerprint_changes_on_sqlite_write_and_wal_update() {
         let dir = temp_dir();
@@ -2773,6 +2863,8 @@ mod peer_fingerprint_tests {
         ds.create_bucket(&bucket).unwrap();
         ds.force_commit().unwrap();
         ds.close();
+        drop(ds);
+        wait_for_sqlite_close(&db_path);
 
         let fp1 = PeerFileFingerprint::from_path(&db_path).expect("fp1");
         let fp1_again = PeerFileFingerprint::from_path(&db_path).expect("fp1_again");
@@ -2792,6 +2884,8 @@ mod peer_fingerprint_tests {
         .unwrap();
         ds2.force_commit().unwrap();
         ds2.close();
+        drop(ds2);
+        wait_for_sqlite_close(&db_path);
 
         let fp2 = PeerFileFingerprint::from_path(&db_path).expect("fp2");
         assert_ne!(
@@ -2839,6 +2933,8 @@ mod peer_fingerprint_tests {
                 buckets: vec![CachedBucketState {
                     bucket_id: "aw-watcher-window_peer-synced-from-peer".to_string(),
                     resumed_at: Some(Utc::now()),
+                    dest_created: Some(Utc::now()),
+                    dest_end: Some(Utc::now()),
                 }],
             },
         );
@@ -2849,5 +2945,89 @@ mod peer_fingerprint_tests {
         assert_eq!(parsed.entries[&key].buckets.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_bucket_invalidates_when_cleared_or_recreated() {
+        let ds = Datastore::new_in_memory(false);
+        let bucket_id = "aw-watcher-window_peer-synced-from-peer";
+        let created_t1 = Utc::now() - Duration::hours(2);
+        let event_ts = Utc::now() - Duration::hours(1);
+        let event_end = event_ts + Duration::seconds(10);
+
+        let mut bucket: Bucket = serde_json::from_value(serde_json::json!({
+            "id": bucket_id,
+            "type": "currentwindow",
+            "hostname": "peer",
+            "client": "test"
+        }))
+        .unwrap();
+        bucket.created = Some(created_t1);
+        ds.create_bucket(&bucket).unwrap();
+        ds.insert_events(
+            bucket_id,
+            &[Event {
+                id: None,
+                timestamp: event_ts,
+                duration: Duration::seconds(10),
+                data: serde_json::Map::new(),
+            }],
+        )
+        .unwrap();
+        ds.force_commit().unwrap();
+
+        let dest_buckets = ds.get_buckets().unwrap();
+        let cur = &dest_buckets[bucket_id];
+        let cached = CachedBucketState {
+            bucket_id: bucket_id.to_string(),
+            resumed_at: Some(event_end),
+            dest_created: cur.created,
+            dest_end: cur.metadata.end,
+        };
+        assert!(
+            cached_bucket_matches_dest(&cached, &dest_buckets, &ds),
+            "intact destination bucket should match cache"
+        );
+
+        // Recreating the bucket with a newer `created` timestamp must invalidate.
+        let mut recreated = dest_buckets.clone();
+        recreated.get_mut(bucket_id).unwrap().created = Some(created_t1 + Duration::seconds(60));
+        assert!(
+            !cached_bucket_matches_dest(&cached, &recreated, &ds),
+            "recreated bucket with new created timestamp must invalidate cache"
+        );
+
+        // Clearing the bucket (metadata.end becomes None) must invalidate.
+        let mut cleared_meta = dest_buckets.clone();
+        cleared_meta.get_mut(bucket_id).unwrap().metadata.end = None;
+        assert!(
+            !cached_bucket_matches_dest(&cached, &cleared_meta, &ds),
+            "cleared bucket with metadata.end=None must invalidate cache"
+        );
+
+        // Even when destination does not populate metadata.end (Python aw-server),
+        // deleting all events from the bucket must invalidate via LIMIT 1 check.
+        let python_style_cached = CachedBucketState {
+            bucket_id: bucket_id.to_string(),
+            resumed_at: Some(event_end),
+            dest_created: cur.created,
+            dest_end: None,
+        };
+        assert!(
+            cached_bucket_matches_dest(&python_style_cached, &cleared_meta, &ds),
+            "non-empty bucket without metadata.end should still match via LIMIT 1 check"
+        );
+        let ids: Vec<i64> = ds
+            .get_events(bucket_id, None, None, None)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.id)
+            .collect();
+        ds.delete_events_by_id(bucket_id, ids).unwrap();
+        ds.force_commit().unwrap();
+        assert!(
+            !cached_bucket_matches_dest(&python_style_cached, &cleared_meta, &ds),
+            "cleared bucket without metadata.end must invalidate via LIMIT 1 check"
+        );
     }
 }

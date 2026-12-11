@@ -104,12 +104,14 @@ impl<'a> AccessMethod for CountingAccess<'a> {
         Ok(rows)
     }
 
-    fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
+    fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<usize, String> {
         self.counts.insert_events.fetch_add(1, Ordering::Relaxed);
-        self.inner
+        let inserted = self
+            .inner
             .insert_events(bucket_id, &events[..])
             .map_err(|e| format!("{e:?}"))?;
-        self.inner.force_commit().map_err(|e| format!("{e:?}"))
+        self.inner.force_commit().map_err(|e| format!("{e:?}"))?;
+        Ok(inserted.len())
     }
 
     fn get_event_count(&self, bucket_id: &str) -> Result<i64, String> {

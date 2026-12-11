@@ -38,10 +38,21 @@ pub fn filter_period_intersect(events: Vec<Event>, filter_events: Vec<Event>) ->
     let mut filtered_events = Vec::new();
     let mut i = 0;
     let mut j = 0;
+    // First filter event that can still intersect events[i] or a later event. Events may overlap,
+    // so a later event can start within a filter event that an earlier, longer event has already
+    // been walked past: each event starts scanning the filter events from here instead of from j.
+    let mut window_start = 0;
     // Start of the part of events[i] that has not been emitted yet, so that overlapping filter
     // events don't emit the same time twice.
     let mut emitted_until: Option<DateTime<Utc>> = None;
-    while i < events.len() && j < filter_events.len() {
+    while i < events.len() && window_start < filter_events.len() {
+        if j == filter_events.len() {
+            // No filter event left for this event, but the next one can start earlier in them
+            i += 1;
+            j = window_start;
+            emitted_until = None;
+            continue;
+        }
         let event = &events[i];
         let filter = &filter_events[j];
         let e_start = match emitted_until {
@@ -59,6 +70,7 @@ pub fn filter_period_intersect(events: Vec<Event>, filter_events: Vec<Event>) ->
                 filtered_events.push(e);
                 if e_end <= f_end {
                     i += 1;
+                    j = window_start;
                     emitted_until = None;
                 } else {
                     j += 1;
@@ -68,13 +80,22 @@ pub fn filter_period_intersect(events: Vec<Event>, filter_events: Vec<Event>) ->
             // Event ended before filter event started
             None if e_end <= f_start => {
                 i += 1;
+                j = window_start;
                 emitted_until = None;
             }
             // Event started after filter event ended
-            None => j += 1,
+            None => {
+                // Events are sorted by start, so a filter event ending before this event starts
+                // can't intersect any later event either.
+                if j == window_start && f_end < event.timestamp {
+                    window_start += 1;
+                }
+                j += 1
+            }
         }
     }
-    filtered_events
+    // Parts of overlapping events are emitted per event, so put them back in time order
+    sort_by_timestamp(filtered_events)
 }
 
 /// Intersection of the intervals `a` and `b`, with the semantics of `Timeslot.intersection` from
@@ -278,6 +299,69 @@ mod tests {
             vec![ev(0, 6, ""), ev(4, 4, ""), ev(5, 0, "")],
         );
         assert_eq!(res, vec![ev(0, 6, "x"), ev(6, 2, "x")]);
+    }
+
+    #[test]
+    fn test_filter_period_intersect_keeps_event_inside_a_longer_one() {
+        // b lies within a, and a runs past the end of the filter event b lies in
+        let res = filter_period_intersect(
+            vec![ev(0, 10, "a"), ev(1, 1, "b")],
+            vec![ev(0, 5, ""), ev(6, 2, "")],
+        );
+        assert_eq!(res, vec![ev(0, 5, "a"), ev(1, 1, "b"), ev(6, 2, "a")]);
+
+        // b starts in the filter event a was walked past, and continues past it
+        let ms = |start: i64, duration: i64, app: &str| {
+            let mut e = ev(0, 0, app);
+            e.timestamp += Duration::milliseconds(start);
+            e.duration = Duration::milliseconds(duration);
+            e
+        };
+        let res = filter_period_intersect(
+            vec![ms(0, 10_500, "a"), ms(10_000, 10_000, "b")],
+            vec![ms(0, 10_200, ""), ms(15_000, 15_000, "")],
+        );
+        assert_eq!(
+            res,
+            vec![
+                ms(0, 10_200, "a"),
+                ms(10_000, 200, "b"),
+                ms(15_000, 5_000, "b")
+            ]
+        );
+
+        // Unsorted overlapping events, like concat() of two buckets
+        let res = filter_period_intersect(
+            vec![
+                ev(0, 4, "a"),
+                ev(10, 10, "a"),
+                ev(2, 10, "b"),
+                ev(13, 1, "b"),
+            ],
+            vec![ev(1, 2, ""), ev(5, 6, ""), ev(12, 3, "")],
+        );
+        assert_eq!(
+            res,
+            vec![
+                ev(1, 2, "a"),
+                ev(2, 1, "b"),
+                ev(5, 6, "b"),
+                ev(10, 1, "a"),
+                ev(12, 3, "a"),
+                ev(13, 1, "b"),
+            ]
+        );
+
+        // A filter event ending exactly where a later event starts is not reused for it, while
+        // a zero-duration event at that point is still kept
+        let res = filter_period_intersect(
+            vec![ev(0, 10, "a"), ev(5, 3, "c"), ev(5, 0, "b")],
+            vec![ev(0, 5, ""), ev(6, 1, "")],
+        );
+        assert_eq!(
+            res,
+            vec![ev(0, 5, "a"), ev(5, 0, "b"), ev(6, 1, "a"), ev(6, 1, "c")]
+        );
     }
 
     #[test]

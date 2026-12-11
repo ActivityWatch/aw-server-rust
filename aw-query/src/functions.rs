@@ -135,6 +135,25 @@ mod qfunctions {
     use crate::QueryError;
     use crate::VarEnv;
 
+    #[inline]
+    fn wrap_events(events: Vec<Event>) -> DataType {
+        DataType::List(events.into_iter().map(DataType::Event).collect())
+    }
+
+    /// Validate that every element in a `DataType::List` is `DataType::Event`,
+    /// returning the owned `Vec<DataType>` without unwrapping and re-allocating.
+    fn into_event_datatype_list(value: DataType) -> Result<Vec<DataType>, QueryError> {
+        let list: Vec<DataType> = value.try_into()?;
+        for item in &list {
+            if !matches!(item, DataType::Event(_)) {
+                return Err(QueryError::InvalidFunctionParameters(format!(
+                    "Expected function parameter of type List of Events, list contains {item:?}"
+                )));
+            }
+        }
+        Ok(list)
+    }
+
     pub fn print(
         args: &[&DataType],
         _env: &VarEnv,
@@ -175,11 +194,7 @@ mod qfunctions {
                 )))
             }
         };
-        let mut ret = Vec::new();
-        for event in events {
-            ret.push(DataType::Event(event));
-        }
-        Ok(DataType::List(ret))
+        Ok(wrap_events(events))
     }
 
     pub fn query_bucket_names(
@@ -188,7 +203,6 @@ mod qfunctions {
         ds: &Datastore,
     ) -> Result<DataType, QueryError> {
         validate::args_length(&args, 0)?;
-        let mut bucketnames: Vec<DataType> = Vec::new();
         let buckets = match ds.get_buckets() {
             Ok(buckets) => buckets,
             Err(e) => {
@@ -197,9 +211,7 @@ mod qfunctions {
                 )))
             }
         };
-        for bucketname in buckets.keys() {
-            bucketnames.push(DataType::String(bucketname.to_string()));
-        }
+        let bucketnames: Vec<DataType> = buckets.into_keys().map(DataType::String).collect();
         Ok(DataType::List(bucketnames))
     }
 
@@ -297,13 +309,8 @@ mod qfunctions {
             }
         };
         // Run flood
-        let mut flooded_events = aw_transform::flood(events, pulsetime);
-        // Put events back into DataType::Event container
-        let mut tagged_flooded_events = Vec::new();
-        for event in flooded_events.drain(..) {
-            tagged_flooded_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(tagged_flooded_events))
+        let flooded_events = aw_transform::flood(events, pulsetime);
+        Ok(wrap_events(flooded_events))
     }
 
     pub fn categorize(
@@ -317,13 +324,8 @@ mod qfunctions {
         let events: Vec<Event> = args.next().unwrap().try_into()?;
         let rules: Vec<CategoryRule> = args.next().unwrap().try_into()?;
         // Run categorize
-        let mut flooded_events = aw_transform::classify::categorize(events, &rules);
-        // Put events back into DataType::Event container
-        let mut tagged_flooded_events = Vec::new();
-        for event in flooded_events.drain(..) {
-            tagged_flooded_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(tagged_flooded_events))
+        let categorized_events = aw_transform::classify::categorize(events, &rules);
+        Ok(wrap_events(categorized_events))
     }
 
     pub fn tag(
@@ -336,14 +338,9 @@ mod qfunctions {
         let mut args = args.into_iter();
         let events: Vec<Event> = args.next().unwrap().try_into()?;
         let rules: Vec<(String, Rule)> = args.next().unwrap().try_into()?;
-        // Run categorize
-        let mut flooded_events = aw_transform::classify::tag(events, &rules);
-        // Put events back into DataType::Event container
-        let mut tagged_flooded_events = Vec::new();
-        for event in flooded_events.drain(..) {
-            tagged_flooded_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(tagged_flooded_events))
+        // Run tag
+        let tagged_events = aw_transform::classify::tag(events, &rules);
+        Ok(wrap_events(tagged_events))
     }
 
     pub fn sort_by_duration(
@@ -353,16 +350,14 @@ mod qfunctions {
     ) -> Result<DataType, QueryError> {
         // typecheck
         validate::args_length(&args, 1)?;
-        let events: Vec<Event> = args.into_iter().next().unwrap().try_into()?;
-
-        // Sort by duration
-        let mut sorted_events = aw_transform::sort_by_duration(events);
-        // Put events back into DataType::Event container
-        let mut tagged_sorted_events = Vec::new();
-        for event in sorted_events.drain(..) {
-            tagged_sorted_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(tagged_sorted_events))
+        let mut events = into_event_datatype_list(args.into_iter().next().unwrap())?;
+        // Sort in place without unwrapping/re-wrapping Vec<Event> <-> Vec<DataType>.
+        // Matches aw_transform::sort_by_duration: descending by duration.
+        events.sort_by(|a, b| match (a, b) {
+            (DataType::Event(e1), DataType::Event(e2)) => e2.duration.cmp(&e1.duration),
+            _ => unreachable!(),
+        });
+        Ok(DataType::List(events))
     }
 
     pub fn limit_events(
@@ -373,17 +368,10 @@ mod qfunctions {
         // typecheck
         validate::args_length(&args, 2)?;
         let mut args = args.into_iter();
-        let mut events: Vec<Event> = args.next().unwrap().try_into()?;
-        let mut limit: usize = args.next().unwrap().try_into()?;
-
-        if events.len() < limit {
-            limit = events.len()
-        }
-        let mut limited_tagged_events = Vec::new();
-        for event in events.drain(0..limit) {
-            limited_tagged_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(limited_tagged_events))
+        let mut events = into_event_datatype_list(args.next().unwrap())?;
+        let limit: usize = args.next().unwrap().try_into()?;
+        events.truncate(limit);
+        Ok(DataType::List(events))
     }
 
     pub fn sort_by_timestamp(
@@ -393,16 +381,14 @@ mod qfunctions {
     ) -> Result<DataType, QueryError> {
         // typecheck
         validate::args_length(&args, 1)?;
-        let events: Vec<Event> = args.into_iter().next().unwrap().try_into()?;
-
-        // Sort by duration
-        let mut sorted_events = aw_transform::sort_by_timestamp(events);
-        // Put events back into DataType::Event container
-        let mut tagged_sorted_events = Vec::new();
-        for event in sorted_events.drain(..) {
-            tagged_sorted_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(tagged_sorted_events))
+        let mut events = into_event_datatype_list(args.into_iter().next().unwrap())?;
+        // Sort in place without unwrapping/re-wrapping. Matches aw_transform::sort_by_timestamp:
+        // stable ascending sort by timestamp only, preserving input order on ties.
+        events.sort_by(|a, b| match (a, b) {
+            (DataType::Event(e1), DataType::Event(e2)) => e1.timestamp.cmp(&e2.timestamp),
+            _ => unreachable!(),
+        });
+        Ok(DataType::List(events))
     }
 
     pub fn sum_durations(
@@ -456,12 +442,8 @@ mod qfunctions {
         let events: Vec<Event> = args.next().unwrap().try_into()?;
         let keys: Vec<String> = args.next().unwrap().try_into()?;
 
-        let mut merged_events = aw_transform::merge_events_by_keys(events, keys);
-        let mut merged_tagged_events = Vec::new();
-        for event in merged_events.drain(..) {
-            merged_tagged_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(merged_tagged_events))
+        let merged_events = aw_transform::merge_events_by_keys(events, keys);
+        Ok(wrap_events(merged_events))
     }
 
     pub fn merge_subwatcher_fields(
@@ -476,26 +458,24 @@ mod qfunctions {
                 args.len()
             )));
         }
-        let base_events: Vec<Event> = (&args[0]).try_into()?;
-        let subwatcher_events: Vec<Event> = (&args[1]).try_into()?;
-        let keys: Vec<String> = (&args[2]).try_into()?;
+        // Move arguments by value instead of borrowing (&args[i]), avoiding deep clones
+        // of both base and subwatcher event lists.
+        let mut args = args.into_iter();
+        let base_events: Vec<Event> = args.next().unwrap().try_into()?;
+        let subwatcher_events: Vec<Event> = args.next().unwrap().try_into()?;
+        let keys: Vec<String> = args.next().unwrap().try_into()?;
 
         // conflict defaults to "base_wins" matching the Python API
-        let conflict = if args.len() >= 4 {
-            String::try_from(&args[3])?
-        } else {
-            "base_wins".to_string()
+        let conflict = match args.next() {
+            Some(arg) => String::try_from(arg)?,
+            None => "base_wins".to_string(),
         };
 
         let enriched =
             aw_transform::merge_subwatcher_fields(base_events, subwatcher_events, &keys, &conflict)
                 .map_err(QueryError::InvalidFunctionParameters)?;
 
-        let mut tagged_events = Vec::new();
-        for event in enriched.into_iter() {
-            tagged_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(tagged_events))
+        Ok(wrap_events(enriched))
     }
 
     #[allow(deprecated)]
@@ -519,12 +499,8 @@ mod qfunctions {
         let events: Vec<Event> = args.next().unwrap().try_into()?;
         let key: String = args.next().unwrap().try_into()?;
 
-        let mut merged_events = aw_transform::chunk_events_by_key(events, &key);
-        let mut merged_tagged_events = Vec::new();
-        for event in merged_events.drain(..) {
-            merged_tagged_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(merged_tagged_events))
+        let merged_events = aw_transform::chunk_events_by_key(events, &key);
+        Ok(wrap_events(merged_events))
     }
 
     pub fn filter_keyvals(
@@ -539,12 +515,8 @@ mod qfunctions {
         let key: String = args.next().unwrap().try_into()?;
         let vals: Vec<_> = args.next().unwrap().try_into()?;
 
-        let mut filtered_events = aw_transform::filter_keyvals(events, &key, &vals);
-        let mut filtered_tagged_events = Vec::new();
-        for event in filtered_events.drain(..) {
-            filtered_tagged_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(filtered_tagged_events))
+        let filtered_events = aw_transform::filter_keyvals(events, &key, &vals);
+        Ok(wrap_events(filtered_events))
     }
 
     use fancy_regex::RegexBuilder;
@@ -569,12 +541,8 @@ mod qfunctions {
             }
         };
 
-        let mut filtered_events = aw_transform::filter_keyvals_regex(events, &key, &regex);
-        let mut filtered_tagged_events = Vec::new();
-        for event in filtered_events.drain(..) {
-            filtered_tagged_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(filtered_tagged_events))
+        let filtered_events = aw_transform::filter_keyvals_regex(events, &key, &regex);
+        Ok(wrap_events(filtered_events))
     }
 
     pub fn exclude_keyvals(
@@ -589,12 +557,8 @@ mod qfunctions {
         let key: String = args.next().unwrap().try_into()?;
         let vals: Vec<_> = args.next().unwrap().try_into()?;
 
-        let mut filtered_events = aw_transform::exclude_keyvals(events, &key, &vals);
-        let mut filtered_tagged_events = Vec::new();
-        for event in filtered_events.drain(..) {
-            filtered_tagged_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(filtered_tagged_events))
+        let filtered_events = aw_transform::exclude_keyvals(events, &key, &vals);
+        Ok(wrap_events(filtered_events))
     }
 
     pub fn filter_period_intersect(
@@ -608,12 +572,8 @@ mod qfunctions {
         let events: Vec<Event> = args.next().unwrap().try_into()?;
         let filter_events: Vec<Event> = args.next().unwrap().try_into()?;
 
-        let mut filtered_events = aw_transform::filter_period_intersect(events, filter_events);
-        let mut filtered_tagged_events = Vec::new();
-        for event in filtered_events.drain(..) {
-            filtered_tagged_events.push(DataType::Event(event));
-        }
-        Ok(DataType::List(filtered_tagged_events))
+        let filtered_events = aw_transform::filter_period_intersect(events, filter_events);
+        Ok(wrap_events(filtered_events))
     }
 
     pub fn split_url_events(
@@ -623,14 +583,13 @@ mod qfunctions {
     ) -> Result<DataType, QueryError> {
         // typecheck
         validate::args_length(&args, 1)?;
-        let mut events: Vec<Event> = args.into_iter().next().unwrap().try_into()?;
-
-        let mut tagged_split_url_events = Vec::new();
-        for mut event in events.drain(..) {
-            aw_transform::split_url_event(&mut event);
-            tagged_split_url_events.push(DataType::Event(event));
+        let mut events = into_event_datatype_list(args.into_iter().next().unwrap())?;
+        for item in &mut events {
+            if let DataType::Event(ref mut event) = item {
+                aw_transform::split_url_event(event);
+            }
         }
-        Ok(DataType::List(tagged_split_url_events))
+        Ok(DataType::List(events))
     }
 
     pub fn concat(
@@ -638,12 +597,23 @@ mod qfunctions {
         _env: &VarEnv,
         _ds: &Datastore,
     ) -> Result<DataType, QueryError> {
-        let mut event_list = Vec::new();
+        let mut lists: Vec<Vec<DataType>> = Vec::with_capacity(args.len());
+        let mut total_len = 0usize;
         for arg in args {
-            let mut events: Vec<Event> = arg.try_into()?;
-            for event in events.drain(..) {
-                event_list.push(DataType::Event(event));
+            let list = into_event_datatype_list(arg)?;
+            total_len += list.len();
+            lists.push(list);
+        }
+        let mut lists_iter = lists.into_iter();
+        let mut event_list = match lists_iter.next() {
+            Some(mut first) => {
+                first.reserve(total_len.saturating_sub(first.len()));
+                first
             }
+            None => Vec::new(),
+        };
+        for mut list in lists_iter {
+            event_list.append(&mut list);
         }
         Ok(DataType::List(event_list))
     }
@@ -659,12 +629,8 @@ mod qfunctions {
         let events1: Vec<Event> = args.next().unwrap().try_into()?;
         let events2: Vec<Event> = args.next().unwrap().try_into()?;
 
-        let mut result = aw_transform::period_union(&events1, &events2);
-        let mut result_tagged = Vec::new();
-        for event in result.drain(..) {
-            result_tagged.push(DataType::Event(event));
-        }
-        Ok(DataType::List(result_tagged))
+        let result = aw_transform::period_union(&events1, &events2);
+        Ok(wrap_events(result))
     }
 
     pub fn union_no_overlap(
@@ -678,12 +644,8 @@ mod qfunctions {
         let events1: Vec<Event> = args.next().unwrap().try_into()?;
         let events2: Vec<Event> = args.next().unwrap().try_into()?;
 
-        let mut result = aw_transform::union_no_overlap(events1, events2);
-        let mut result_tagged = Vec::new();
-        for event in result.drain(..) {
-            result_tagged.push(DataType::Event(event));
-        }
-        Ok(DataType::List(result_tagged))
+        let result = aw_transform::union_no_overlap(events1, events2);
+        Ok(wrap_events(result))
     }
 }
 
@@ -724,5 +686,52 @@ mod validate {
                 "Failed to parse TIMEINTERVAL: {interval_str}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qfunctions;
+    use crate::{DataType, VarEnv};
+    use aw_datastore::Datastore;
+    use aw_models::Event;
+    use chrono::{Duration, Utc};
+
+    #[test]
+    fn sort_by_timestamp_preserves_input_order_on_equal_timestamps() {
+        let ts = Utc::now();
+        let make_event = |dur_secs: i64, label: &str| {
+            let mut e = Event {
+                id: None,
+                timestamp: ts,
+                duration: Duration::seconds(dur_secs),
+                data: serde_json::Map::new(),
+            };
+            e.data.insert("label".into(), serde_json::json!(label));
+            DataType::Event(e)
+        };
+
+        let ds = Datastore::new_in_memory(false);
+        let env = VarEnv::new();
+
+        // Longest-first order (as produced by sort_by_duration) must be preserved
+        // when events share the same timestamp.
+        let input = DataType::List(vec![
+            make_event(30, "longest"),
+            make_event(10, "shortest"),
+            make_event(20, "middle"),
+        ]);
+        let sorted = qfunctions::sort_by_timestamp(vec![input], &env, &ds).unwrap();
+        let labels: Vec<String> = match sorted {
+            DataType::List(items) => items
+                .into_iter()
+                .map(|item| match item {
+                    DataType::Event(e) => e.data["label"].as_str().unwrap().to_string(),
+                    _ => panic!("expected Event"),
+                })
+                .collect(),
+            _ => panic!("expected List"),
+        };
+        assert_eq!(labels, vec!["longest", "shortest", "middle"]);
     }
 }

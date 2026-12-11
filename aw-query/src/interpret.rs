@@ -52,6 +52,34 @@ fn check_deadline(deadline: Option<Instant>, what: &str) -> Result<(), QueryErro
     }
 }
 
+/// Returns `true` if `expr` is pure (cannot mutate `env`) and counts how many
+/// times `Var(target)` appears anywhere inside it.
+fn count_pure_var_refs(expr: &Expr, target: &str) -> Option<usize> {
+    use crate::ast::Expr_::*;
+    match &expr.node {
+        Bool(_) | Number(_) | String(_) => Some(0),
+        Var(name) => Some(usize::from(name == target)),
+        List(items) => {
+            let mut total = 0usize;
+            for item in items {
+                total += count_pure_var_refs(item, target)?;
+            }
+            Some(total)
+        }
+        Dict(entries) => {
+            let mut total = 0usize;
+            for v in entries.values() {
+                total += count_pure_var_refs(v, target)?;
+            }
+            Some(total)
+        }
+        Add(a, b) | Sub(a, b) | Mul(a, b) | Div(a, b) | Mod(a, b) | Equal(a, b) => {
+            Some(count_pure_var_refs(a, target)? + count_pure_var_refs(b, target)?)
+        }
+        Assign(_, _) | Return(_) | If(_) | Function(_, _) => None,
+    }
+}
+
 fn interpret_expr(
     env: &mut HashMap<String, DataType>,
     ds: &Datastore,
@@ -205,6 +233,71 @@ fn interpret_expr(
             Ok(DataType::Bool(lhs_res.query_eq(&rhs_res)?))
         }
         Assign(var, b) => {
+            // Fast path for self-reassignment pipelines (`events = flood(events);`):
+            // when `var` is overwritten by a function call whose arguments are pure
+            // and reference `var` exactly once as a top-level argument, move `var`
+            // out of `env` instead of deep-cloning its entire event list.
+            if var != "TIMEINTERVAL" {
+                if let Function(ref fname, ref args_box) = b.node {
+                    if fname != &var {
+                        if let List(ref arg_exprs) = args_box.node {
+                            let is_owned_fn =
+                                matches!(env.get(fname.as_str()), Some(DataType::Function(_, _)));
+                            if is_owned_fn {
+                                let mut total_refs = 0usize;
+                                let mut move_idx: Option<usize> = None;
+                                let mut pure = true;
+                                for (i, arg) in arg_exprs.iter().enumerate() {
+                                    match count_pure_var_refs(arg, &var) {
+                                        Some(c) => {
+                                            total_refs += c;
+                                            if c == 1
+                                                && matches!(&arg.node, Var(name) if name == &var)
+                                            {
+                                                move_idx = Some(i);
+                                            }
+                                        }
+                                        None => {
+                                            pure = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if pure && total_refs == 1 {
+                                    if let Some(target_idx) = move_idx {
+                                        let Function(fname, args_box) = b.node else {
+                                            unreachable!()
+                                        };
+                                        let List(arg_exprs) = args_box.node else {
+                                            unreachable!()
+                                        };
+                                        let mut eval_args = Vec::with_capacity(arg_exprs.len());
+                                        for (i, arg_expr) in arg_exprs.into_iter().enumerate() {
+                                            if i == target_idx {
+                                                let moved = env.remove(&var).ok_or_else(|| {
+                                                    QueryError::VariableNotDefined(var.clone())
+                                                })?;
+                                                eval_args.push(moved);
+                                            } else {
+                                                eval_args.push(interpret_expr(
+                                                    env, ds, arg_expr, deadline,
+                                                )?);
+                                            }
+                                        }
+                                        let fun = match env.get(fname.as_str()) {
+                                            Some(DataType::Function(_, fun)) => *fun,
+                                            _ => unreachable!(),
+                                        };
+                                        let val = fun(eval_args, env, ds)?;
+                                        env.insert(var, val);
+                                        return Ok(DataType::None());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let val = interpret_expr(env, ds, *b, deadline)?;
             env.insert(var, val);
             Ok(DataType::None())
@@ -292,7 +385,7 @@ fn interpret_expr(
             }
         }
         List(list) => {
-            let mut l = Vec::new();
+            let mut l = Vec::with_capacity(list.len());
             for entry in list {
                 let res = interpret_expr(env, ds, entry, deadline)?;
                 l.push(res);
@@ -300,7 +393,7 @@ fn interpret_expr(
             Ok(DataType::List(l))
         }
         Dict(d) => {
-            let mut dict = HashMap::new();
+            let mut dict = HashMap::with_capacity(d.len());
             for (key, val_uninterpreted) in d {
                 let val = interpret_expr(env, ds, val_uninterpreted, deadline)?;
                 dict.insert(key, val);
@@ -440,8 +533,10 @@ mod tests {
         let ds = Datastore::new_in_memory(false);
         let mut env = VarEnv::new();
         functions::fill_env(&mut env);
-        let mut event = aw_models::Event::default();
-        event.duration = chrono::Duration::seconds(3);
+        let event = aw_models::Event {
+            duration: chrono::Duration::seconds(3),
+            ..Default::default()
+        };
         env.insert(
             "events".into(),
             DataType::List(vec![DataType::Event(event)]),
@@ -458,5 +553,55 @@ mod tests {
                 DataType::List(vec![DataType::Number(1.0), DataType::Number(2.0)])
             ])
         );
+    }
+
+    #[test]
+    fn self_reassignment_moves_single_ref_and_preserves_multi_ref() {
+        fn check_moved(
+            args: Vec<DataType>,
+            env: &VarEnv,
+            _: &Datastore,
+        ) -> Result<DataType, QueryError> {
+            // When `events` is moved into `check_moved`, `env` no longer holds the old binding.
+            assert!(
+                !env.contains_key("events"),
+                "expected single-ref self-reassignment to move out of env"
+            );
+            Ok(args.into_iter().next().unwrap())
+        }
+        let ds = Datastore::new_in_memory(false);
+        let mut env = VarEnv::new();
+        functions::fill_env(&mut env);
+        env.insert(
+            "check_moved".into(),
+            DataType::Function("check_moved".into(), check_moved),
+        );
+        let e1 = aw_models::Event {
+            duration: chrono::Duration::seconds(5),
+            ..Default::default()
+        };
+        let e2 = aw_models::Event {
+            duration: chrono::Duration::seconds(10),
+            ..Default::default()
+        };
+        env.insert(
+            "events".into(),
+            DataType::List(vec![DataType::Event(e1), DataType::Event(e2)]),
+        );
+        // Single-ref self-reassignment moves without cloning
+        let out = run(
+            "events = check_moved(events); events = sort_by_duration(events); events = limit_events(events, 1); return sum_durations(events);",
+            &mut env,
+            &ds,
+        );
+        assert_eq!(out, DataType::Number(10.0));
+
+        // Multi-ref self-reassignment (`concat(events, events)`) must NOT move early
+        let doubled = run(
+            "events = concat(events, events); return sum_durations(events);",
+            &mut env,
+            &ds,
+        );
+        assert_eq!(doubled, DataType::Number(20.0));
     }
 }

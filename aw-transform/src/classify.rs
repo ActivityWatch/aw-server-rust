@@ -20,8 +20,12 @@ const REGEX_DELEGATE_SIZE_LIMIT: usize = 256 * 1024;
 // Upper bound for a single compiled RegexSet; larger rule sets are split into
 // multiple batches automatically so compilation never fails on huge trees.
 const REGEX_SET_SIZE_LIMIT: usize = 10 * 1024 * 1024;
-const PLAN_CACHE_CAPACITY: usize = 32;
-const CROSS_QUERY_MEMO_CAPACITY: usize = 32_768;
+const PLAN_CACHE_CAPACITY: usize = 8;
+const CROSS_QUERY_MEMO_CAPACITY: usize = 8_192;
+/// Skip storing unusually large event keys in the cross-query cache so
+/// long titles/URLs cannot retain unbounded memory across queries (they are
+/// still memoized within a single call via the local cache).
+const CROSS_QUERY_MEMO_MAX_KEY_BYTES: usize = 512;
 
 #[derive(Clone)]
 struct CachedRegex {
@@ -78,6 +82,112 @@ pub struct RegexRule {
     never_matches: bool,
 }
 
+/// Returns `true` if `pattern` may contain a `fancy_regex` possessive
+/// quantifier (`*+`, `++`, `?+`, `{m,n}+`, or verbose-mode equivalents).
+///
+/// The `regex` crate parses repeated quantifiers like `a++` as nested
+/// repetitions `(a+)+` instead of atomic repetitions, so a successful
+/// `regex::Regex` compile does not imply equivalent matching semantics with
+/// `fancy_regex` (e.g. `^a++a$` does not match `"aa"` in `fancy_regex`, but
+/// does in `regex`). Conservatively keep any such pattern on the `fancy_regex`
+/// fallback path.
+fn has_possessive_quantifier(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let maybe_verbose = pattern.contains("(?") && pattern.contains('x');
+    let mut i = 0;
+    let mut in_class_depth: usize = 0;
+    let mut class_just_started = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'Q' {
+                i += 2;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'\\' && bytes[i + 1] == b'E' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 2;
+            class_just_started = false;
+            continue;
+        }
+
+        if in_class_depth > 0 {
+            if b == b'[' {
+                in_class_depth += 1;
+                i += 1;
+                class_just_started = true;
+                if i < bytes.len() && bytes[i] == b'^' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b']' && !class_just_started {
+                in_class_depth -= 1;
+            }
+            class_just_started = false;
+            i += 1;
+            continue;
+        }
+
+        if b == b'[' {
+            in_class_depth = 1;
+            i += 1;
+            class_just_started = true;
+            if i < bytes.len() && bytes[i] == b'^' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if matches!(b, b'*' | b'+' | b'?' | b'}') {
+            let mut j = i + 1;
+            let skip_verbose = |mut pos: usize| -> usize {
+                if !maybe_verbose {
+                    return pos;
+                }
+                while pos < bytes.len() {
+                    if bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    } else if bytes[pos] == b'#' {
+                        while pos < bytes.len() && bytes[pos] != b'\n' {
+                            pos += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                pos
+            };
+            j = skip_verbose(j);
+            if j < bytes.len() && bytes[j] == b'?' {
+                j = skip_verbose(j + 1);
+            }
+            if j < bytes.len() && bytes[j] == b'+' {
+                return true;
+            }
+        }
+
+        i += 1;
+    }
+
+    false
+}
+
+fn can_use_linear_regex_set(pattern: &str, never_matches: bool) -> bool {
+    !never_matches
+        && !has_possessive_quantifier(pattern)
+        && LinearRegexBuilder::new(pattern)
+            .size_limit(REGEX_DELEGATE_SIZE_LIMIT)
+            .build()
+            .is_ok()
+}
+
 impl RegexRule {
     pub fn new(
         regex_str: &str,
@@ -121,11 +231,7 @@ impl RegexRule {
                     .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
                     .build()?,
             );
-            let is_linear = !never_matches
-                && LinearRegexBuilder::new(&full_regex_str)
-                    .size_limit(REGEX_DELEGATE_SIZE_LIMIT)
-                    .build()
-                    .is_ok();
+            let is_linear = can_use_linear_regex_set(&full_regex_str, never_matches);
             let entry = CachedRegex {
                 regex: re,
                 is_linear,
@@ -181,11 +287,7 @@ impl From<Regex> for Rule {
         // cannot silently match every event.
         let pattern: Arc<str> = Arc::from(re.as_str());
         let never_matches = pattern.is_empty();
-        let is_linear = !never_matches
-            && LinearRegexBuilder::new(&pattern)
-                .size_limit(REGEX_DELEGATE_SIZE_LIMIT)
-                .build()
-                .is_ok();
+        let is_linear = can_use_linear_regex_set(&pattern, never_matches);
         Rule::Regex(RegexRule {
             regex: Arc::new(re),
             pattern,
@@ -712,16 +814,21 @@ pub fn categorize(mut events: Vec<Event>, rules: &[CategoryRule]) -> Vec<Event> 
         let category_val = if let Some(val) = local_cache.get(key_buf.as_slice()) {
             val.clone()
         } else {
-            let val = {
+            let cacheable_globally = key_buf.len() <= CROSS_QUERY_MEMO_MAX_KEY_BYTES;
+            let val = if cacheable_globally {
                 let mut memo = plan.memo.lock().unwrap();
                 memo.get(key_buf.as_slice()).cloned()
+            } else {
+                None
             };
             let val = match val {
                 Some(hit) => hit,
                 None => {
                     let computed = plan.evaluate(event);
-                    let mut memo = plan.memo.lock().unwrap();
-                    memo.put(key_buf.clone(), computed.clone());
+                    if cacheable_globally {
+                        let mut memo = plan.memo.lock().unwrap();
+                        memo.put(key_buf.clone(), computed.clone());
+                    }
                     computed
                 }
             };
@@ -747,16 +854,21 @@ pub fn tag(mut events: Vec<Event>, rules: &[(String, Rule)]) -> Vec<Event> {
         let tags_val = if let Some(val) = local_cache.get(key_buf.as_slice()) {
             val.clone()
         } else {
-            let val = {
+            let cacheable_globally = key_buf.len() <= CROSS_QUERY_MEMO_MAX_KEY_BYTES;
+            let val = if cacheable_globally {
                 let mut memo = plan.memo.lock().unwrap();
                 memo.get(key_buf.as_slice()).cloned()
+            } else {
+                None
             };
             let val = match val {
                 Some(hit) => hit,
                 None => {
                     let computed = plan.evaluate(event);
-                    let mut memo = plan.memo.lock().unwrap();
-                    memo.put(key_buf.clone(), computed.clone());
+                    if cacheable_globally {
+                        let mut memo = plan.memo.lock().unwrap();
+                        memo.put(key_buf.clone(), computed.clone());
+                    }
                     computed
                 }
             };
@@ -1453,5 +1565,75 @@ fn test_tag_matches_naive_oracle() {
             actual, expected,
             "case {case}: tag diverged from naive oracle"
         );
+    }
+}
+
+#[test]
+fn test_possessive_quantifiers_match_fancy_regex_semantics() {
+    let patterns = [
+        r"^a++a$",
+        r"^a*+a$",
+        r"^a?+a$",
+        r"^a{1,2}+a$",
+        r"(?x)^a+ +a$",
+    ];
+    let inputs = ["a", "aa", "aaa", "ab"];
+
+    for pat in patterns {
+        let re = Regex::new(pat).unwrap();
+        let rules_from_new = vec![CategoryRule::new(
+            vec!["Possessive".to_string()],
+            Rule::Regex(RegexRule::new(pat, false, None).unwrap()),
+        )];
+        let rules_from_regex = vec![CategoryRule::new(
+            vec!["Possessive".to_string()],
+            Rule::from(re.clone()),
+        )];
+        let tag_rules_from_new = vec![(
+            "possessive".to_string(),
+            Rule::Regex(RegexRule::new(pat, false, None).unwrap()),
+        )];
+        let tag_rules_from_regex = vec![("possessive".to_string(), Rule::from(re.clone()))];
+
+        for text in inputs {
+            let expected_match = re.is_match(text).unwrap();
+            let mut e = Event::default();
+            e.data
+                .insert("title".into(), serde_json::Value::String(text.into()));
+
+            for (label, rules) in [
+                ("RegexRule::new", &rules_from_new),
+                ("Rule::from(Regex)", &rules_from_regex),
+            ] {
+                let out = categorize(vec![e.clone()], rules);
+                let expected_cat = if expected_match {
+                    serde_json::json!(["Possessive"])
+                } else {
+                    serde_json::json!(["Uncategorized"])
+                };
+                assert_eq!(
+                    out[0].data.get("$category").unwrap(),
+                    &expected_cat,
+                    "categorize mismatch for {label} pattern {pat:?} on {text:?}"
+                );
+            }
+
+            for (label, rules) in [
+                ("RegexRule::new", &tag_rules_from_new),
+                ("Rule::from(Regex)", &tag_rules_from_regex),
+            ] {
+                let out = tag(vec![e.clone()], rules);
+                let expected_tags = if expected_match {
+                    serde_json::json!(["possessive"])
+                } else {
+                    serde_json::json!([])
+                };
+                assert_eq!(
+                    out[0].data.get("$tags").unwrap(),
+                    &expected_tags,
+                    "tag mismatch for {label} pattern {pat:?} on {text:?}"
+                );
+            }
+        }
     }
 }

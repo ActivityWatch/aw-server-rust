@@ -383,12 +383,9 @@ mod qfunctions {
         validate::args_length(&args, 1)?;
         let mut events = into_event_datatype_list(args.into_iter().next().unwrap())?;
         // Sort in place without unwrapping/re-wrapping. Matches aw_transform::sort_by_timestamp:
-        // ascending by (timestamp, duration).
+        // stable ascending sort by timestamp only, preserving input order on ties.
         events.sort_by(|a, b| match (a, b) {
-            (DataType::Event(e1), DataType::Event(e2)) => e1
-                .timestamp
-                .cmp(&e2.timestamp)
-                .then_with(|| e1.duration.cmp(&e2.duration)),
+            (DataType::Event(e1), DataType::Event(e2)) => e1.timestamp.cmp(&e2.timestamp),
             _ => unreachable!(),
         });
         Ok(DataType::List(events))
@@ -689,5 +686,52 @@ mod validate {
                 "Failed to parse TIMEINTERVAL: {interval_str}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qfunctions;
+    use crate::{DataType, VarEnv};
+    use aw_datastore::Datastore;
+    use aw_models::Event;
+    use chrono::{Duration, Utc};
+
+    #[test]
+    fn sort_by_timestamp_preserves_input_order_on_equal_timestamps() {
+        let ts = Utc::now();
+        let make_event = |dur_secs: i64, label: &str| {
+            let mut e = Event {
+                id: None,
+                timestamp: ts,
+                duration: Duration::seconds(dur_secs),
+                data: serde_json::Map::new(),
+            };
+            e.data.insert("label".into(), serde_json::json!(label));
+            DataType::Event(e)
+        };
+
+        let ds = Datastore::new_in_memory(false);
+        let env = VarEnv::new();
+
+        // Longest-first order (as produced by sort_by_duration) must be preserved
+        // when events share the same timestamp.
+        let input = DataType::List(vec![
+            make_event(30, "longest"),
+            make_event(10, "shortest"),
+            make_event(20, "middle"),
+        ]);
+        let sorted = qfunctions::sort_by_timestamp(vec![input], &env, &ds).unwrap();
+        let labels: Vec<String> = match sorted {
+            DataType::List(items) => items
+                .into_iter()
+                .map(|item| match item {
+                    DataType::Event(e) => e.data["label"].as_str().unwrap().to_string(),
+                    _ => panic!("expected Event"),
+                })
+                .collect(),
+            _ => panic!("expected List"),
+        };
+        assert_eq!(labels, vec!["longest", "shortest", "middle"]);
     }
 }

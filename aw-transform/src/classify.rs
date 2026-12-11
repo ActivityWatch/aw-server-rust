@@ -4,30 +4,49 @@
 use aw_models::Event;
 use fancy_regex::{Regex, RegexBuilder};
 use lru::LruCache;
+use regex::{RegexBuilder as LinearRegexBuilder, RegexSet, RegexSetBuilder};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 
-const REGEX_CACHE_CAPACITY: usize = 512;
+// Large user category trees routinely exceed 400+ rules; keep generous headroom
+// above 512 to avoid LRU thrashing across queries and rule edits.
+const REGEX_CACHE_CAPACITY: usize = 4096;
 // Limit each delegated automaton before admitting a rule to the shared cache.
 // fancy-regex applies these per delegated subexpression, not to the total VM.
 const REGEX_DELEGATE_SIZE_LIMIT: usize = 256 * 1024;
+// Upper bound for a single compiled RegexSet; larger rule sets are split into
+// multiple batches automatically so compilation never fails on huge trees.
+const REGEX_SET_SIZE_LIMIT: usize = 10 * 1024 * 1024;
+const PLAN_CACHE_CAPACITY: usize = 32;
+const CROSS_QUERY_MEMO_CAPACITY: usize = 32_768;
 
-static REGEX_CACHE: OnceLock<Mutex<LruCache<String, Arc<Regex>>>> = OnceLock::new();
+#[derive(Clone)]
+struct CachedRegex {
+    regex: Arc<Regex>,
+    /// True when `regex` uses no fancy-regex-only features (lookaround, backrefs,
+    /// possessive quantifiers) and can be compiled into a linear-time `regex::RegexSet`.
+    is_linear: bool,
+}
+
+static REGEX_CACHE: OnceLock<Mutex<LruCache<String, CachedRegex>>> = OnceLock::new();
+static CATEGORY_PLAN_CACHE: OnceLock<Mutex<LruCache<PlanKey, Arc<CompiledCategoryPlan>>>> =
+    OnceLock::new();
+static TAG_PLAN_CACHE: OnceLock<Mutex<LruCache<PlanKey, Arc<CompiledTagPlan>>>> = OnceLock::new();
 
 pub enum Rule {
     None,
     Regex(RegexRule),
 }
 
+#[cfg(test)]
 trait RuleTrait {
     fn matches(&self, event: &Event, values: &MatchValues) -> bool;
-
-    /// Whether this rule reads the shared extracted values (i.e. matches
-    /// against all of the event's values rather than `select_keys`).
-    fn needs_values(&self) -> bool;
 }
 
+#[cfg(test)]
 impl RuleTrait for Rule {
     fn matches(&self, event: &Event, values: &MatchValues) -> bool {
         match self {
@@ -35,36 +54,22 @@ impl RuleTrait for Rule {
             Rule::Regex(rule) => rule.matches(event, values),
         }
     }
-
-    fn needs_values(&self) -> bool {
-        match self {
-            Rule::None => false,
-            Rule::Regex(regex_rule) => regex_rule.select_keys.is_none(),
-        }
-    }
 }
 
 /// The string values of an event's data, extracted once and shared across every
 /// rule in the set.
-///
-/// Rules without `select_keys` match against all of an event's values. Extracting
-/// them once here avoids re-iterating `event.data.values()` (and re-running
-/// `as_str()`) for each of the potentially hundreds of rules.
 struct MatchValues<'a>(Vec<&'a str>);
 
 impl<'a> MatchValues<'a> {
     fn from_event(event: &'a Event) -> Self {
         Self(event.data.values().filter_map(|v| v.as_str()).collect())
     }
-
-    /// An empty set, for rule sets where no rule reads the shared values.
-    fn none() -> Self {
-        Self(Vec::new())
-    }
 }
 
 pub struct RegexRule {
     regex: Arc<Regex>,
+    pattern: Arc<str>,
+    is_linear: bool,
     select_keys: Option<Vec<String>>,
     // An empty pattern compiles to a match-all regex, which would silently
     // categorize every event. aw-core's Python `Rule` deliberately never
@@ -108,25 +113,37 @@ impl RegexRule {
         });
         let mut cache = cache.lock().unwrap();
 
-        let regex = if let Some(re) = cache.get(&full_regex_str) {
-            re.clone()
+        let cached = if let Some(entry) = cache.get(&full_regex_str) {
+            entry.clone()
         } else {
             let re = Arc::new(
                 RegexBuilder::new(&full_regex_str)
                     .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
                     .build()?,
             );
-            cache.put(full_regex_str.clone(), re.clone());
-            re
+            let is_linear = !never_matches
+                && LinearRegexBuilder::new(&full_regex_str)
+                    .size_limit(REGEX_DELEGATE_SIZE_LIMIT)
+                    .build()
+                    .is_ok();
+            let entry = CachedRegex {
+                regex: re,
+                is_linear,
+            };
+            cache.put(full_regex_str.clone(), entry.clone());
+            entry
         };
 
         Ok(RegexRule {
-            regex,
+            regex: cached.regex,
+            pattern: Arc::from(full_regex_str),
+            is_linear: cached.is_linear,
             select_keys,
             never_matches,
         })
     }
 
+    #[cfg(test)]
     fn value_matches(&self, value: &serde_json::Value) -> bool {
         if self.never_matches {
             return false;
@@ -138,11 +155,7 @@ impl RegexRule {
     }
 }
 
-/// This struct defines the rules for classification.
-/// For now it just needs to contain the regex to match with, but in the future it might contain a
-/// glob-pattern, or other options for classifying.
-/// It's puropse is to make the API easy to extend in the future without having to break backwards
-/// compatibility (or have to maintain "old" query2 functions).
+#[cfg(test)]
 impl RuleTrait for RegexRule {
     fn matches(&self, event: &Event, values: &MatchValues) -> bool {
         if self.never_matches {
@@ -153,17 +166,11 @@ impl RuleTrait for RegexRule {
                 .iter()
                 .filter_map(|key| event.data.get(key))
                 .any(|val| self.value_matches(val)),
-            // `values` holds the same strings (in the same order) that the
-            // previous `event.data.values()` iteration produced.
             None => values
                 .0
                 .iter()
                 .any(|value| self.regex.is_match(value).unwrap_or(false)),
         }
-    }
-
-    fn needs_values(&self) -> bool {
-        self.select_keys.is_none()
     }
 }
 
@@ -172,9 +179,17 @@ impl From<Regex> for Rule {
         // Mirror `RegexRule::new`: derive `never_matches` from the source
         // pattern so an empty regex passed through this public conversion
         // cannot silently match every event.
-        let never_matches = re.as_str().is_empty();
+        let pattern: Arc<str> = Arc::from(re.as_str());
+        let never_matches = pattern.is_empty();
+        let is_linear = !never_matches
+            && LinearRegexBuilder::new(&pattern)
+                .size_limit(REGEX_DELEGATE_SIZE_LIMIT)
+                .build()
+                .is_ok();
         Rule::Regex(RegexRule {
             regex: Arc::new(re),
+            pattern,
+            is_linear,
             select_keys: None,
             never_matches,
         })
@@ -215,6 +230,461 @@ impl From<(Vec<String>, Rule)> for CategoryRule {
     }
 }
 
+/// Structural fingerprint for caching compiled rule plans across queries.
+/// Stores a precomputed 64-bit hash for fast rejection alongside the exact
+/// rule descriptors so hash collisions can never alias distinct rule sets.
+#[derive(Clone, PartialEq, Eq)]
+struct PlanKey {
+    hash: u64,
+    entries: Vec<PlanRuleDescriptor>,
+}
+
+impl Hash for PlanKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PlanRuleDescriptor {
+    label: Vec<String>,
+    priority: Option<i64>,
+    pattern: Option<Arc<str>>,
+    select_keys: Option<Vec<String>>,
+    never_matches: bool,
+}
+
+impl PlanKey {
+    fn from_category_rules(rules: &[CategoryRule]) -> Self {
+        let mut hasher = DefaultHasher::new();
+        let mut entries = Vec::with_capacity(rules.len());
+        for cr in rules {
+            let (pattern, select_keys, never_matches) = match &cr.rule {
+                Rule::None => (None, None, true),
+                Rule::Regex(rr) => (
+                    Some(Arc::clone(&rr.pattern)),
+                    rr.select_keys.clone(),
+                    rr.never_matches,
+                ),
+            };
+            let desc = PlanRuleDescriptor {
+                label: cr.category.clone(),
+                priority: cr.priority,
+                pattern,
+                select_keys,
+                never_matches,
+            };
+            desc.hash(&mut hasher);
+            entries.push(desc);
+        }
+        Self {
+            hash: hasher.finish(),
+            entries,
+        }
+    }
+
+    fn from_tag_rules(rules: &[(String, Rule)]) -> Self {
+        let mut hasher = DefaultHasher::new();
+        let mut entries = Vec::with_capacity(rules.len());
+        for (cls, rule) in rules {
+            let (pattern, select_keys, never_matches) = match rule {
+                Rule::None => (None, None, true),
+                Rule::Regex(rr) => (
+                    Some(Arc::clone(&rr.pattern)),
+                    rr.select_keys.clone(),
+                    rr.never_matches,
+                ),
+            };
+            let desc = PlanRuleDescriptor {
+                label: vec![cls.clone()],
+                priority: None,
+                pattern,
+                select_keys,
+                never_matches,
+            };
+            desc.hash(&mut hasher);
+            entries.push(desc);
+        }
+        Self {
+            hash: hasher.finish(),
+            entries,
+        }
+    }
+}
+
+struct LinearBatch {
+    set: RegexSet,
+    /// Maps pattern index inside `set` -> output index (ranked index for categorize,
+    /// tag index for tag). Sorted ascending so the first match in `set.matches(s)`
+    /// is always the lowest output index in this batch.
+    rule_indices: Vec<usize>,
+    min_index: usize,
+}
+
+struct KeyGroupMatcher {
+    /// `None` means match all string values in `event.data`; `Some(keys)` matches only those keys.
+    select_keys: Option<Vec<String>>,
+    linear_batches: Vec<LinearBatch>,
+    /// Fallback rules requiring `fancy_regex` (lookaround, backrefs, etc.), sorted by index asc.
+    fancy_rules: Vec<(usize, Arc<Regex>)>,
+    /// Minimum output index present in this group, for early exit in `categorize`.
+    min_index: usize,
+}
+
+fn build_linear_batches(
+    mut linear_items: Vec<(usize, &str, Arc<Regex>)>,
+    out_batches: &mut Vec<LinearBatch>,
+    out_fancy: &mut Vec<(usize, Arc<Regex>)>,
+) {
+    if linear_items.is_empty() {
+        return;
+    }
+    let patterns: Vec<&str> = linear_items.iter().map(|(_, p, _)| *p).collect();
+    match RegexSetBuilder::new(&patterns)
+        .size_limit(REGEX_SET_SIZE_LIMIT)
+        .build()
+    {
+        Ok(set) => {
+            let rule_indices: Vec<usize> = linear_items.iter().map(|(idx, _, _)| *idx).collect();
+            let min_index = rule_indices[0];
+            out_batches.push(LinearBatch {
+                set,
+                rule_indices,
+                min_index,
+            });
+        }
+        Err(_) if linear_items.len() > 1 => {
+            let mid = linear_items.len() / 2;
+            let right = linear_items.split_off(mid);
+            build_linear_batches(linear_items, out_batches, out_fancy);
+            build_linear_batches(right, out_batches, out_fancy);
+        }
+        Err(_) => {
+            for (idx, _, re) in linear_items {
+                out_fancy.push((idx, re));
+            }
+        }
+    }
+}
+
+struct CompiledMatcher {
+    all_values_group: Option<KeyGroupMatcher>,
+    select_key_groups: Vec<KeyGroupMatcher>,
+}
+
+impl CompiledMatcher {
+    /// Build a grouped dual-engine matcher from `(output_index, &RegexRule)` items
+    /// already ordered by `output_index` ascending.
+    fn build(items: Vec<(usize, &RegexRule)>) -> Self {
+        let mut all_vals: Vec<(usize, &RegexRule)> = Vec::new();
+        let mut by_keys: HashMap<Vec<String>, Vec<(usize, &RegexRule)>> = HashMap::new();
+        for (idx, rule) in items {
+            if rule.never_matches {
+                continue;
+            }
+            match &rule.select_keys {
+                None => all_vals.push((idx, rule)),
+                Some(keys) => by_keys.entry(keys.clone()).or_default().push((idx, rule)),
+            }
+        }
+
+        let build_group = |select_keys: Option<Vec<String>>,
+                           group_items: Vec<(usize, &RegexRule)>|
+         -> KeyGroupMatcher {
+            let min_index = group_items
+                .iter()
+                .map(|(i, _)| *i)
+                .min()
+                .unwrap_or(usize::MAX);
+            let mut linear_items: Vec<(usize, &str, Arc<Regex>)> = Vec::new();
+            let mut fancy_rules: Vec<(usize, Arc<Regex>)> = Vec::new();
+            for (idx, rule) in group_items {
+                if rule.is_linear {
+                    linear_items.push((idx, rule.pattern.as_ref(), Arc::clone(&rule.regex)));
+                } else {
+                    fancy_rules.push((idx, Arc::clone(&rule.regex)));
+                }
+            }
+            let mut linear_batches = Vec::new();
+            build_linear_batches(linear_items, &mut linear_batches, &mut fancy_rules);
+            fancy_rules.sort_by_key(|(idx, _)| *idx);
+            KeyGroupMatcher {
+                select_keys,
+                linear_batches,
+                fancy_rules,
+                min_index,
+            }
+        };
+
+        let all_values_group = if all_vals.is_empty() {
+            None
+        } else {
+            Some(build_group(None, all_vals))
+        };
+
+        let mut select_key_groups: Vec<KeyGroupMatcher> = by_keys
+            .into_iter()
+            .map(|(keys, group_items)| build_group(Some(keys), group_items))
+            .collect();
+        // Evaluate groups with higher-ranked (smaller min_index) rules first so
+        // lower-ranked groups can be pruned early in `first_match`.
+        select_key_groups.sort_by_key(|g| g.min_index);
+
+        Self {
+            all_values_group,
+            select_key_groups,
+        }
+    }
+
+    fn eval_group_first(group: &KeyGroupMatcher, values: &[&str], best: &mut usize) {
+        if values.is_empty() || group.min_index >= *best {
+            return;
+        }
+        for batch in &group.linear_batches {
+            if batch.min_index >= *best {
+                break;
+            }
+            for val in values {
+                if let Some(pat_idx) = batch.set.matches(val).iter().next() {
+                    let rule_idx = batch.rule_indices[pat_idx];
+                    if rule_idx < *best {
+                        *best = rule_idx;
+                    }
+                }
+            }
+        }
+        for (rule_idx, re) in &group.fancy_rules {
+            if *rule_idx >= *best {
+                break;
+            }
+            if values.iter().any(|val| re.is_match(val).unwrap_or(false)) {
+                *best = *rule_idx;
+                break;
+            }
+        }
+    }
+
+    fn first_match(&self, event: &Event) -> Option<usize> {
+        let mut best = usize::MAX;
+        if let Some(ref group) = self.all_values_group {
+            let values = MatchValues::from_event(event);
+            Self::eval_group_first(group, &values.0, &mut best);
+        }
+        if !self.select_key_groups.is_empty() {
+            let mut selected: Vec<&str> = Vec::new();
+            for group in &self.select_key_groups {
+                if group.min_index >= best {
+                    break;
+                }
+                selected.clear();
+                if let Some(ref keys) = group.select_keys {
+                    for key in keys {
+                        if let Some(val) = event.data.get(key).and_then(|v| v.as_str()) {
+                            selected.push(val);
+                        }
+                    }
+                }
+                Self::eval_group_first(group, &selected, &mut best);
+            }
+        }
+        if best < usize::MAX {
+            Some(best)
+        } else {
+            None
+        }
+    }
+
+    fn eval_group_all(group: &KeyGroupMatcher, values: &[&str], matches: &mut Vec<usize>) {
+        if values.is_empty() {
+            return;
+        }
+        for batch in &group.linear_batches {
+            for val in values {
+                for pat_idx in batch.set.matches(val) {
+                    matches.push(batch.rule_indices[pat_idx]);
+                }
+            }
+        }
+        for (rule_idx, re) in &group.fancy_rules {
+            if values.iter().any(|val| re.is_match(val).unwrap_or(false)) {
+                matches.push(*rule_idx);
+            }
+        }
+    }
+
+    fn all_matches(&self, event: &Event) -> Vec<usize> {
+        let mut matches = Vec::new();
+        if let Some(ref group) = self.all_values_group {
+            let values = MatchValues::from_event(event);
+            Self::eval_group_all(group, &values.0, &mut matches);
+        }
+        if !self.select_key_groups.is_empty() {
+            let mut selected: Vec<&str> = Vec::new();
+            for group in &self.select_key_groups {
+                selected.clear();
+                if let Some(ref keys) = group.select_keys {
+                    for key in keys {
+                        if let Some(val) = event.data.get(key).and_then(|v| v.as_str()) {
+                            selected.push(val);
+                        }
+                    }
+                }
+                Self::eval_group_all(group, &selected, &mut matches);
+            }
+        }
+        matches
+    }
+}
+
+struct CompiledCategoryPlan {
+    /// Pre-serialized `serde_json::Value` for each ranked rule's category path.
+    categories: Vec<serde_json::Value>,
+    uncategorized: serde_json::Value,
+    matcher: CompiledMatcher,
+    /// Cross-query memo: injective string-field key -> pre-built `$category` JSON value.
+    memo: Mutex<LruCache<Vec<u8>, serde_json::Value>>,
+}
+
+impl CompiledCategoryPlan {
+    fn compile(rules: &[CategoryRule]) -> Self {
+        let mut ranked: Vec<(i64, usize, &CategoryRule)> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| !rule.category.is_empty())
+            .map(|(index, rule)| (_effective_rank(&rule.category, rule.priority), index, rule))
+            .collect();
+        // Descending rank, descending original index on ties so the first match
+        // equals the historical best-of-all `>=` winner.
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut categories = Vec::with_capacity(ranked.len());
+        let mut active_rules = Vec::with_capacity(ranked.len());
+        for (ranked_idx, (_, _, cr)) in ranked.into_iter().enumerate() {
+            categories.push(serde_json::json!(cr.category));
+            if let Rule::Regex(ref rr) = cr.rule {
+                if !rr.never_matches {
+                    active_rules.push((ranked_idx, rr));
+                }
+            }
+        }
+        let matcher = CompiledMatcher::build(active_rules);
+        Self {
+            categories,
+            uncategorized: serde_json::json!(["Uncategorized"]),
+            matcher,
+            memo: Mutex::new(LruCache::new(
+                NonZeroUsize::new(CROSS_QUERY_MEMO_CAPACITY).unwrap(),
+            )),
+        }
+    }
+
+    fn evaluate(&self, event: &Event) -> serde_json::Value {
+        match self.matcher.first_match(event) {
+            Some(idx) => self.categories[idx].clone(),
+            None => self.uncategorized.clone(),
+        }
+    }
+}
+
+struct CompiledTagPlan {
+    tag_names: Vec<String>,
+    matcher: CompiledMatcher,
+    memo: Mutex<LruCache<Vec<u8>, serde_json::Value>>,
+}
+
+impl CompiledTagPlan {
+    fn compile(rules: &[(String, Rule)]) -> Self {
+        let mut tag_names = Vec::with_capacity(rules.len());
+        let mut active_rules = Vec::with_capacity(rules.len());
+        for (idx, (cls, rule)) in rules.iter().enumerate() {
+            tag_names.push(cls.clone());
+            if let Rule::Regex(ref rr) = rule {
+                if !rr.never_matches {
+                    active_rules.push((idx, rr));
+                }
+            }
+        }
+        let matcher = CompiledMatcher::build(active_rules);
+        Self {
+            tag_names,
+            matcher,
+            memo: Mutex::new(LruCache::new(
+                NonZeroUsize::new(CROSS_QUERY_MEMO_CAPACITY).unwrap(),
+            )),
+        }
+    }
+
+    fn evaluate(&self, event: &Event) -> serde_json::Value {
+        let matched = self.matcher.all_matches(event);
+        if matched.is_empty() {
+            return serde_json::Value::Array(Vec::new());
+        }
+        let mut tags: Vec<&str> = matched
+            .into_iter()
+            .map(|idx| self.tag_names[idx].as_str())
+            .collect();
+        tags.sort_unstable();
+        tags.dedup();
+        serde_json::Value::Array(
+            tags.into_iter()
+                .map(|t| serde_json::Value::String(t.to_string()))
+                .collect(),
+        )
+    }
+}
+
+fn get_or_compile_category_plan(rules: &[CategoryRule]) -> Arc<CompiledCategoryPlan> {
+    let key = PlanKey::from_category_rules(rules);
+    let cache = CATEGORY_PLAN_CACHE.get_or_init(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(PLAN_CACHE_CAPACITY).unwrap(),
+        ))
+    });
+    let mut guard = cache.lock().unwrap();
+    if let Some(plan) = guard.get(&key) {
+        return Arc::clone(plan);
+    }
+    // Release the global lock while compiling RegexSet automata.
+    drop(guard);
+    let plan = Arc::new(CompiledCategoryPlan::compile(rules));
+    let mut guard = cache.lock().unwrap();
+    guard.put(key, Arc::clone(&plan));
+    plan
+}
+
+fn get_or_compile_tag_plan(rules: &[(String, Rule)]) -> Arc<CompiledTagPlan> {
+    let key = PlanKey::from_tag_rules(rules);
+    let cache = TAG_PLAN_CACHE.get_or_init(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(PLAN_CACHE_CAPACITY).unwrap(),
+        ))
+    });
+    let mut guard = cache.lock().unwrap();
+    if let Some(plan) = guard.get(&key) {
+        return Arc::clone(plan);
+    }
+    drop(guard);
+    let plan = Arc::new(CompiledTagPlan::compile(rules));
+    let mut guard = cache.lock().unwrap();
+    guard.put(key, Arc::clone(&plan));
+    plan
+}
+
+/// Encode all string-valued entries of `event.data` into a reusable buffer as a
+/// collision-free length-prefixed byte key. Non-string values can never match any
+/// `RegexRule`, so omitting them improves cache hit rate without altering semantics.
+fn fill_event_string_key(buf: &mut Vec<u8>, data: &serde_json::Map<String, serde_json::Value>) {
+    buf.clear();
+    for (k, v) in data {
+        if let Some(s) = v.as_str() {
+            buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            buf.extend_from_slice(k.as_bytes());
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+    }
+}
+
 /// Categorizes a list of events
 ///
 /// An event can only have one category, although the category may have a hierarchy,
@@ -225,93 +695,42 @@ impl From<(Vec<String>, Rule)> for CategoryRule {
 /// slot values between levels). Equal ranks keep the later match, matching
 /// the previous depth-only `>=` comparison.
 ///
-/// Performance: two complementary optimizations.
-///
-/// 1. Rules are pre-ranked once per `categorize` call and evaluated in
-///    descending rank order, so the first matching rule *is* the winner and the
-///    remaining (lower-ranked) rules can be skipped. Previously every event was
-///    matched against every rule, even after a top-priority match.
-/// 2. An in-memory cache keyed on the event's data JSON means events with
-///    identical data (same app/title — very common in practice) are only matched
-///    against the rule set once. On a month's data with 50k+ events but only a
-///    few hundred distinct app/title pairs this reduces regex work by >99%.
+/// Performance:
+/// 1. Linear regex rules are compiled into a cached `regex::RegexSet` multi-pattern
+///    DFA per key-group (with `fancy_regex` fallback only for lookaround/backref
+///    rules), evaluating hundreds of rules in a single pass per string value.
+/// 2. Compiled plans and per-event classifications are cached across queries (LRU),
+///    fronted by an allocation-free per-call cache keyed on length-prefixed string
+///    fields instead of per-event `serde_json::to_string`.
 pub fn categorize(mut events: Vec<Event>, rules: &[CategoryRule]) -> Vec<Event> {
-    let ranked_rules = _ranked_rules(rules);
-    // Cache: serialized event data → assigned category
-    let mut category_cache: HashMap<String, Vec<String>> = HashMap::new();
-    let mut classified_events = Vec::with_capacity(events.len());
-    for mut event in events.drain(..) {
-        // Key on the full event data. serde_json::Map preserves insertion order, so
-        // events with the same fields in the same order produce the same key — which
-        // is the normal case for heartbeat-based watchers.
-        let cache_key = serde_json::to_string(&event.data).unwrap_or_default();
-        let category = category_cache
-            .entry(cache_key)
-            .or_insert_with(|| _pick_category(&event, &ranked_rules))
-            .clone();
-        event
-            .data
-            .insert("$category".into(), serde_json::json!(category));
-        classified_events.push(event);
+    let plan = get_or_compile_category_plan(rules);
+    let mut local_cache: HashMap<Vec<u8>, serde_json::Value> = HashMap::new();
+    let mut key_buf: Vec<u8> = Vec::with_capacity(256);
+
+    for event in &mut events {
+        fill_event_string_key(&mut key_buf, &event.data);
+        let category_val = if let Some(val) = local_cache.get(key_buf.as_slice()) {
+            val.clone()
+        } else {
+            let val = {
+                let mut memo = plan.memo.lock().unwrap();
+                memo.get(key_buf.as_slice()).cloned()
+            };
+            let val = match val {
+                Some(hit) => hit,
+                None => {
+                    let computed = plan.evaluate(event);
+                    let mut memo = plan.memo.lock().unwrap();
+                    memo.put(key_buf.clone(), computed.clone());
+                    computed
+                }
+            };
+            local_cache.insert(key_buf.clone(), val.clone());
+            val
+        };
+        event.data.insert("$category".into(), category_val);
     }
-    classified_events
-}
-
-/// A [`CategoryRule`] with its rank precomputed, for ordered evaluation.
-struct RankedRule<'a> {
-    rank: i64,
-    index: usize,
-    rule: &'a CategoryRule,
-}
-
-/// Precomputes rule ranks and orders rules so that the first match is the
-/// winner under the historical `>=` semantics.
-///
-/// The old best-of-all loop selected the matching rule with the highest
-/// `_effective_rank`, keeping the *later* rule on a tie. Sorting by rank
-/// descending and breaking ties by descending original index makes the
-/// first match in this order exactly that rule, so `_pick_category` can return
-/// early instead of running every remaining rule.
-///
-/// Rules with an empty category path are dropped up front: they can never
-/// replace the `Uncategorized` fallback (old depth comparison: len 0 does not
-/// beat Uncategorized's len 1).
-fn _ranked_rules(rules: &[CategoryRule]) -> Vec<RankedRule<'_>> {
-    let mut ranked: Vec<RankedRule> = rules
-        .iter()
-        .enumerate()
-        .filter(|(_, rule)| !rule.category.is_empty())
-        .map(|(index, rule)| RankedRule {
-            rank: _effective_rank(&rule.category, rule.priority),
-            index,
-            rule,
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.rank.cmp(&a.rank).then_with(|| b.index.cmp(&a.index)));
-    ranked
-}
-
-fn _pick_category(event: &Event, ranked_rules: &[RankedRule<'_>]) -> Vec<String> {
-    // Rules with `select_keys` match against specific keys and never read the
-    // shared values, so skip the extraction entirely when no rule needs it
-    // (including the empty-rule-set case).
-    let values = if ranked_rules
-        .iter()
-        .any(|ranked| ranked.rule.rule.needs_values())
-    {
-        MatchValues::from_event(event)
-    } else {
-        MatchValues::none()
-    };
-    // `Uncategorized` loses to any non-empty match, including one with a very
-    // low explicit priority, so no rank threshold is needed here — the first
-    // match in rank order always wins.
-    for ranked in ranked_rules {
-        if ranked.rule.rule.matches(event, &values) {
-            return ranked.rule.category.clone();
-        }
-    }
-    vec!["Uncategorized".into()]
+    events
 }
 
 /// Tags a list of events
@@ -319,33 +738,34 @@ fn _pick_category(event: &Event, ranked_rules: &[RankedRule<'_>]) -> Vec<String>
 /// An event can have many tags (as opposed to only one category) which will be put into the `$tags` key of
 /// the event data object.
 pub fn tag(mut events: Vec<Event>, rules: &[(String, Rule)]) -> Vec<Event> {
-    // Whether any rule needs shared values does not depend on the event,
-    // so compute it once instead of scanning the rule set per event.
-    let needs_values = rules.iter().any(|(_, rule)| rule.needs_values());
-    let mut events_tagged = Vec::new();
-    for event in events.drain(..) {
-        events_tagged.push(tag_one(event, rules, needs_values));
-    }
-    events_tagged
-}
+    let plan = get_or_compile_tag_plan(rules);
+    let mut local_cache: HashMap<Vec<u8>, serde_json::Value> = HashMap::new();
+    let mut key_buf: Vec<u8> = Vec::with_capacity(256);
 
-fn tag_one(mut event: Event, rules: &[(String, Rule)], needs_values: bool) -> Event {
-    let values = if needs_values {
-        MatchValues::from_event(&event)
-    } else {
-        MatchValues::none()
-    };
-    let mut tags: Vec<String> = Vec::new();
-    for (cls, rule) in rules {
-        if rule.matches(&event, &values) {
-            tags.push(cls.clone());
-        }
+    for event in &mut events {
+        fill_event_string_key(&mut key_buf, &event.data);
+        let tags_val = if let Some(val) = local_cache.get(key_buf.as_slice()) {
+            val.clone()
+        } else {
+            let val = {
+                let mut memo = plan.memo.lock().unwrap();
+                memo.get(key_buf.as_slice()).cloned()
+            };
+            let val = match val {
+                Some(hit) => hit,
+                None => {
+                    let computed = plan.evaluate(event);
+                    let mut memo = plan.memo.lock().unwrap();
+                    memo.put(key_buf.clone(), computed.clone());
+                    computed
+                }
+            };
+            local_cache.insert(key_buf.clone(), val.clone());
+            val
+        };
+        event.data.insert("$tags".into(), tags_val);
     }
-    drop(values);
-    tags.sort_unstable();
-    tags.dedup();
-    event.data.insert("$tags".into(), serde_json::json!(tags));
-    event
+    events
 }
 
 fn _effective_rank(category: &[String], priority: Option<i64>) -> i64 {
@@ -832,6 +1252,9 @@ fn naive_rule_matches(rule: &Rule, event: &Event) -> bool {
     match rule {
         Rule::None => false,
         Rule::Regex(r) => {
+            if r.never_matches {
+                return false;
+            }
             let matches_value = |v: &serde_json::Value| {
                 v.as_str()
                     .map(|s| r.regex.is_match(s).unwrap_or(false))
@@ -871,17 +1294,19 @@ fn naive_pick_category(event: &Event, rules: &[CategoryRule]) -> Vec<String> {
 
 #[test]
 fn test_categorize_matches_naive_best_of_all() {
-    // Randomized cross-check: the rank-ordered early exit must select exactly
-    // the category the old best-of-all (`>=`, later-wins) loop selected —
-    // including ties, explicit priorities, empty paths, `select_keys` and
-    // `ignore_case`.
-    const PATTERNS: [&str; 6] = [
+    // Randomized cross-check: the dual-engine RegexSet + fancy fallback + rank-ordered
+    // early exit must select exactly the category the old best-of-all (`>=`, later-wins)
+    // loop selected — including ties, explicit priorities, empty paths, `select_keys`,
+    // `ignore_case`, `Rule::None`, and lookahead (fancy-only) patterns.
+    const PATTERNS: [&str; 8] = [
         "firefox",
         "chrome",
         "^term",
         "code$",
         "note|slack",
         "no-match-xyz",
+        "fire(?!fox-blocked)",
+        "",
     ];
     const KEYS: [&str; 3] = ["app", "title", "pid"];
 
@@ -890,14 +1315,18 @@ fn test_categorize_matches_naive_best_of_all() {
         let rule_count = 1 + rng.below(12) as usize;
         let mut rules: Vec<CategoryRule> = Vec::with_capacity(rule_count);
         for _ in 0..rule_count {
-            let pattern = PATTERNS[rng.below(PATTERNS.len() as u64) as usize];
-            let ignore_case = rng.below(2) == 0;
-            let select_keys = if rng.below(2) == 0 {
-                None
+            let rule = if rng.below(10) == 0 {
+                Rule::None
             } else {
-                Some(vec![KEYS[rng.below(KEYS.len() as u64) as usize].to_string()])
+                let pattern = PATTERNS[rng.below(PATTERNS.len() as u64) as usize];
+                let ignore_case = rng.below(2) == 0;
+                let select_keys = if rng.below(2) == 0 {
+                    None
+                } else {
+                    Some(vec![KEYS[rng.below(KEYS.len() as u64) as usize].to_string()])
+                };
+                Rule::Regex(RegexRule::new(pattern, ignore_case, select_keys).unwrap())
             };
-            let rule = Rule::Regex(RegexRule::new(pattern, ignore_case, select_keys).unwrap());
             let depth = 1 + rng.below(3) as usize;
             let category: Vec<String> = (0..depth).map(|i| format!("Cat{case}_{i}")).collect();
             let mut cr = CategoryRule::new(category, rule);
@@ -943,6 +1372,86 @@ fn test_categorize_matches_naive_best_of_all() {
         assert_eq!(
             actual, expected,
             "case {case}: rank-ordered pick diverged from best-of-all"
+        );
+    }
+}
+
+#[test]
+fn test_tag_matches_naive_oracle() {
+    const PATTERNS: [&str; 7] = [
+        "firefox",
+        "chrome",
+        "^term",
+        "code$",
+        "note|slack",
+        "fire(?!blocked)",
+        "",
+    ];
+    const KEYS: [&str; 3] = ["app", "title", "pid"];
+
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    for case in 0..100 {
+        let rule_count = 1 + rng.below(12) as usize;
+        let mut rules: Vec<(String, Rule)> = Vec::with_capacity(rule_count);
+        for i in 0..rule_count {
+            let rule = if rng.below(8) == 0 {
+                Rule::None
+            } else {
+                let pattern = PATTERNS[rng.below(PATTERNS.len() as u64) as usize];
+                let ignore_case = rng.below(2) == 0;
+                let select_keys = if rng.below(2) == 0 {
+                    None
+                } else {
+                    Some(vec![KEYS[rng.below(KEYS.len() as u64) as usize].to_string()])
+                };
+                Rule::Regex(RegexRule::new(pattern, ignore_case, select_keys).unwrap())
+            };
+            rules.push((format!("tag_{}", i % 5), rule));
+        }
+
+        let events: Vec<Event> = (0..8)
+            .map(|_| {
+                let mut e = Event::default();
+                for key in KEYS {
+                    if rng.below(3) == 0 {
+                        continue;
+                    }
+                    let value = if key == "pid" {
+                        serde_json::json!(rng.below(100))
+                    } else {
+                        serde_json::json!(PATTERNS[rng.below(PATTERNS.len() as u64) as usize])
+                    };
+                    e.data.insert(key.into(), value);
+                }
+                e
+            })
+            .collect();
+
+        let expected: Vec<Vec<String>> = events
+            .iter()
+            .map(|e| {
+                let mut t: Vec<String> = rules
+                    .iter()
+                    .filter(|(_, r)| naive_rule_matches(r, e))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                t.sort_unstable();
+                t.dedup();
+                t
+            })
+            .collect();
+
+        let actual: Vec<Vec<String>> = tag(events.clone(), &rules)
+            .iter()
+            .map(|e| {
+                serde_json::from_value(e.data.get("$tags").unwrap().clone())
+                    .expect("$tags must be a string array")
+            })
+            .collect();
+
+        assert_eq!(
+            actual, expected,
+            "case {case}: tag diverged from naive oracle"
         );
     }
 }

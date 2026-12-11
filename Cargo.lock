@@ -338,6 +338,7 @@ dependencies = [
  "fancy-regex",
  "log",
  "lru",
+ "regex",
  "serde",
  "serde_json",
  "url",

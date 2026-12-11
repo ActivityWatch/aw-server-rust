@@ -5,6 +5,7 @@ use serde_json::Map;
 use serde_json::Value;
 
 use aw_models::Event;
+use aw_transform::classify::{categorize, tag, CategoryRule, RegexRule, Rule};
 use aw_transform::*;
 
 // TODO: Move me to an appropriate place
@@ -211,6 +212,7 @@ fn bench_filter_keyvals(c: &mut Criterion) {
     group.finish();
 }
 
+#[allow(deprecated)]
 fn bench_chunk_events_by_key(c: &mut Criterion) {
     let mut group = c.benchmark_group("chunk_events_by_key");
     for n in SIZES {
@@ -226,6 +228,199 @@ fn bench_chunk_events_by_key(c: &mut Criterion) {
     group.finish();
 }
 
+fn create_classify_events(num_events: usize, num_distinct: usize) -> Vec<Event> {
+    let apps = [
+        "Firefox",
+        "Google Chrome",
+        "Code",
+        "Alacritty",
+        "Slack",
+        "Discord",
+        "Spotify",
+        "Obsidian",
+        "Finder",
+        "iTerm2",
+    ];
+    let topics = [
+        "ActivityWatch/aw-server-rust PR #942",
+        "Rust Criterion benchmarking guide",
+        "Quarterly planning document",
+        "YouTube - Music Mix",
+        "Stack Overflow - regex DFA",
+        "Email - Inbox",
+        "Calendar - Weekly Sync",
+        "Terminal - cargo bench",
+        "Design Spec - Performance",
+        "Uncategorized scratchpad",
+    ];
+    let now = chrono::Utc::now();
+    let templates: Vec<Map<String, Value>> = (0..num_distinct)
+        .map(|i| {
+            json_map! {
+                "app": apps[i % apps.len()],
+                "title": format!("{} [tab-{}]", topics[(i / apps.len()) % topics.len()], i)
+            }
+        })
+        .collect();
+    (0..num_events)
+        .map(|i| Event {
+            id: None,
+            timestamp: now + Duration::seconds(i as i64 * 10),
+            duration: Duration::seconds(10),
+            data: templates[i % num_distinct].clone(),
+        })
+        .collect()
+}
+
+fn create_500_category_rules() -> Vec<CategoryRule> {
+    let mut rules = Vec::with_capacity(500);
+    // 450 specific rules that rarely match (typical large user category tree)
+    for i in 0..450 {
+        let pat = format!(r"project-alpha-{i}|internal-tool-{i}|domain{i}\.example\.com");
+        let cat = if i % 3 == 0 {
+            vec!["Work".into(), "Projects".into(), format!("P{i}")]
+        } else {
+            vec!["Work".into(), format!("Group{}", i % 20)]
+        };
+        rules.push(CategoryRule::new(
+            cat,
+            Rule::Regex(RegexRule::new(&pat, true, None).unwrap()),
+        ));
+    }
+    // 30 select_keys rules
+    for i in 0..30 {
+        let pat = format!(r"special-app-{i}|custom-editor-{i}");
+        rules.push(CategoryRule::new(
+            vec!["Tools".into(), format!("Tool{i}")],
+            Rule::Regex(RegexRule::new(&pat, true, Some(vec!["app".into()])).unwrap()),
+        ));
+    }
+    // 5 fancy-regex rules (negative lookahead)
+    for i in 0..5 {
+        let pat = format!(r"Calendar(?!.*Canceled-{i})");
+        rules.push(CategoryRule::new(
+            vec!["Work".into(), "Meetings".into(), format!("M{i}")],
+            Rule::Regex(RegexRule::new(&pat, true, None).unwrap()),
+        ));
+    }
+    // 15 common rules that match real traffic at varying depths
+    let common = [
+        (
+            vec!["Work", "Programming", "ActivityWatch"],
+            r"ActivityWatch|aw-server",
+        ),
+        (vec!["Work", "Programming", "Rust"], r"Rust|cargo|Criterion"),
+        (
+            vec!["Work", "Programming"],
+            r"Code|Alacritty|iTerm2|Terminal",
+        ),
+        (vec!["Work", "Docs"], r"Quarterly|Design Spec|Obsidian"),
+        (vec!["Comms", "Chat"], r"Slack|Discord"),
+        (vec!["Comms", "Email"], r"Email|Inbox"),
+        (vec!["Media", "Video"], r"YouTube"),
+        (vec!["Media", "Music"], r"Spotify"),
+        (vec!["Browsing"], r"Firefox|Chrome"),
+        (vec!["System"], r"Finder"),
+        (vec!["Reference"], r"Stack Overflow"),
+        (vec!["Work", "PRs"], r"PR #[0-9]+"),
+        (vec!["Work", "Planning"], r"Weekly Sync"),
+        (vec!["Work", "Perf"], r"benchmarking|Performance"),
+        (vec!["Other", "Tabs"], r"tab-999999"),
+    ];
+    for (cat, pat) in common {
+        rules.push(CategoryRule::new(
+            cat.into_iter().map(String::from).collect(),
+            Rule::Regex(RegexRule::new(pat, true, None).unwrap()),
+        ));
+    }
+    rules
+}
+
+fn create_500_tag_rules() -> Vec<(String, Rule)> {
+    create_500_category_rules()
+        .into_iter()
+        .enumerate()
+        .map(|(i, cr)| (format!("tag-{i}"), cr.rule))
+        .collect()
+}
+
+fn bench_categorize(c: &mut Criterion) {
+    let mut group = c.benchmark_group("classify_categorize");
+    group.sample_size(10);
+    let rules = create_500_category_rules();
+
+    // Realistic workload: 50k events with ~2,000 distinct (app, title) pairs x 500 rules
+    let events_50k = create_classify_events(50_000, 2_000);
+    group.bench_function("50k_events_2k_distinct_500_rules", |b| {
+        b.iter_batched(
+            || events_50k.clone(),
+            |events| categorize(events, &rules),
+            BatchSize::LargeInput,
+        );
+    });
+
+    // High-cardinality cold workload: 2k brand-new unseen events per iteration x 500 rules
+    // (unique nonce per iteration bypasses cross-query memo to measure pure RegexSet DFA speed)
+    let mut iter_nonce = 0u64;
+    group.bench_function("2k_unique_cold_events_500_rules", |b| {
+        b.iter_batched(
+            || {
+                iter_nonce += 1;
+                let nonce = iter_nonce;
+                let mut evs = create_classify_events(2_000, 2_000);
+                for (i, e) in evs.iter_mut().enumerate() {
+                    if let Some(serde_json::Value::String(ref mut title)) = e.data.get_mut("title")
+                    {
+                        title.push_str(&format!(" #{nonce}-{i}"));
+                    }
+                }
+                evs
+            },
+            |events| categorize(events, &rules),
+            BatchSize::LargeInput,
+        );
+    });
+    group.finish();
+}
+
+fn bench_tag(c: &mut Criterion) {
+    let mut group = c.benchmark_group("classify_tag");
+    group.sample_size(10);
+    let rules = create_500_tag_rules();
+
+    // 10k events with 500 distinct (app, title) pairs x 500 tag rules (warm cross-query)
+    let events_10k = create_classify_events(10_000, 500);
+    group.bench_function("10k_events_500_distinct_500_rules", |b| {
+        b.iter_batched(
+            || events_10k.clone(),
+            |events| tag(events, &rules),
+            BatchSize::LargeInput,
+        );
+    });
+
+    // Cold tag workload: 2k unseen unique events per iteration x 500 tag rules
+    let mut tag_nonce = 0u64;
+    group.bench_function("2k_unique_cold_events_500_rules", |b| {
+        b.iter_batched(
+            || {
+                tag_nonce += 1;
+                let nonce = tag_nonce;
+                let mut evs = create_classify_events(2_000, 2_000);
+                for (i, e) in evs.iter_mut().enumerate() {
+                    if let Some(serde_json::Value::String(ref mut title)) = e.data.get_mut("title")
+                    {
+                        title.push_str(&format!(" #{nonce}-{i}"));
+                    }
+                }
+                evs
+            },
+            |events| tag(events, &rules),
+            BatchSize::LargeInput,
+        );
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_filter_period_intersect,
@@ -234,6 +429,8 @@ criterion_group!(
     bench_flood,
     bench_sort_by_timestamp,
     bench_filter_keyvals,
-    bench_chunk_events_by_key
+    bench_chunk_events_by_key,
+    bench_categorize,
+    bench_tag
 );
 criterion_main!(benches);

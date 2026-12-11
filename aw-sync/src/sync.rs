@@ -158,6 +158,11 @@ struct CachedBucketState {
     /// populated by the destination server (`aw-server-rust`).
     #[serde(default)]
     dest_end: Option<DateTime<Utc>>,
+    /// True if the destination bucket held events after the cached pull
+    /// (including an initial full pull where `resumed_at` was `None` and the
+    /// destination server does not populate `metadata.end`).
+    #[serde(default)]
+    had_events: bool,
 }
 
 /// Verify that a destination bucket still matches the cached pull state so an
@@ -174,11 +179,12 @@ fn cached_bucket_matches_dest(
     if dest_bucket.created != cb.dest_created {
         return false;
     }
-    if let Some(resumed_at) = cb.resumed_at {
+    let expected_end = cb.dest_end.or(cb.resumed_at);
+    if let Some(min_end) = expected_end {
         if let Some(cur_end) = dest_bucket.metadata.end {
             // Destination server populates metadata.end (aw-server-rust):
-            // verify it hasn't regressed below our cached cursor in O(1).
-            if cur_end < resumed_at {
+            // verify it hasn't regressed below our cached bound in O(1).
+            if cur_end < min_end {
                 return false;
             }
         } else if cb.dest_end.is_some() {
@@ -187,13 +193,22 @@ fn cached_bucket_matches_dest(
         } else {
             // Destination does not populate metadata.end in get_buckets()
             // (e.g. Python aw-server): confirm with an O(log N) LIMIT 1 check
-            // that the bucket is non-empty and still reaches `resumed_at`.
+            // that the bucket is non-empty and still reaches `min_end`.
             match dest.get_events(&cb.bucket_id, None, None, Some(1)) {
                 Ok(events) => match events.first() {
-                    Some(newest) if newest.timestamp + newest.duration >= resumed_at => {}
+                    Some(newest) if newest.timestamp + newest.duration >= min_end => {}
                     _ => return false,
                 },
                 Err(_) => return false,
+            }
+        }
+    } else if cb.had_events {
+        // Initial full pull on a server without metadata.end: verify the
+        // bucket is still non-empty via an O(log N) LIMIT 1 check.
+        if dest_bucket.metadata.end.is_none() {
+            match dest.get_events(&cb.bucket_id, None, None, Some(1)) {
+                Ok(events) if !events.is_empty() => {}
+                _ => return false,
             }
         }
     }
@@ -494,11 +509,15 @@ pub fn sync_run(
                                                 .as_ref()
                                                 .or(dest_buckets_map.as_ref())
                                                 .and_then(|m| m.get(&b.bucket_id));
+                                            let dest_end = dest_meta.and_then(|d| d.metadata.end);
                                             CachedBucketState {
                                                 bucket_id: b.bucket_id.clone(),
                                                 resumed_at: b.resumed_at,
                                                 dest_created: dest_meta.and_then(|d| d.created),
-                                                dest_end: dest_meta.and_then(|d| d.metadata.end),
+                                                dest_end,
+                                                had_events: b.events_new > 0
+                                                    || b.resumed_at.is_some()
+                                                    || dest_end.is_some(),
                                             }
                                         })
                                         .collect(),
@@ -1703,11 +1722,11 @@ fn sync_one(
             // Reverse to ASC order (oldest first) before inserting.
             chunk.reverse();
             events_sent += chunk.len();
-            new_events_count += chunk.len() as i64;
             pages_written += 1;
             for batch in chunk.chunks(BATCH_SIZE) {
                 print!("({}/…)\r", events_sent);
-                ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
+                let stored = ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
+                new_events_count += stored as i64;
             }
         } else {
             // Last (oldest) page: process oldest-first to preserve ID ordering.
@@ -2935,6 +2954,7 @@ mod peer_fingerprint_tests {
                     resumed_at: Some(Utc::now()),
                     dest_created: Some(Utc::now()),
                     dest_end: Some(Utc::now()),
+                    had_events: true,
                 }],
             },
         );
@@ -2983,10 +3003,25 @@ mod peer_fingerprint_tests {
             resumed_at: Some(event_end),
             dest_created: cur.created,
             dest_end: cur.metadata.end,
+            had_events: true,
         };
         assert!(
             cached_bucket_matches_dest(&cached, &dest_buckets, &ds),
             "intact destination bucket should match cache"
+        );
+
+        // Initial full pull has resumed_at=None (pre-sync cursor) but dest_end=Some(...);
+        // clearing the bucket afterwards must still invalidate.
+        let initial_full_pull_cached = CachedBucketState {
+            bucket_id: bucket_id.to_string(),
+            resumed_at: None,
+            dest_created: cur.created,
+            dest_end: cur.metadata.end,
+            had_events: true,
+        };
+        assert!(
+            cached_bucket_matches_dest(&initial_full_pull_cached, &dest_buckets, &ds),
+            "intact bucket after initial full pull should match cache"
         );
 
         // Recreating the bucket with a newer `created` timestamp must invalidate.
@@ -2997,25 +3032,43 @@ mod peer_fingerprint_tests {
             "recreated bucket with new created timestamp must invalidate cache"
         );
 
-        // Clearing the bucket (metadata.end becomes None) must invalidate.
+        // Clearing the bucket (metadata.end becomes None) must invalidate both
+        // resumed pulls and initial full pulls.
         let mut cleared_meta = dest_buckets.clone();
         cleared_meta.get_mut(bucket_id).unwrap().metadata.end = None;
         assert!(
             !cached_bucket_matches_dest(&cached, &cleared_meta, &ds),
             "cleared bucket with metadata.end=None must invalidate cache"
         );
+        assert!(
+            !cached_bucket_matches_dest(&initial_full_pull_cached, &cleared_meta, &ds),
+            "cleared bucket after initial full pull must invalidate cache"
+        );
 
         // Even when destination does not populate metadata.end (Python aw-server),
-        // deleting all events from the bucket must invalidate via LIMIT 1 check.
+        // deleting all events from the bucket must invalidate via LIMIT 1 check
+        // for both resumed pulls and initial full pulls.
         let python_style_cached = CachedBucketState {
             bucket_id: bucket_id.to_string(),
             resumed_at: Some(event_end),
             dest_created: cur.created,
             dest_end: None,
+            had_events: true,
+        };
+        let python_initial_pull_cached = CachedBucketState {
+            bucket_id: bucket_id.to_string(),
+            resumed_at: None,
+            dest_created: cur.created,
+            dest_end: None,
+            had_events: true,
         };
         assert!(
             cached_bucket_matches_dest(&python_style_cached, &cleared_meta, &ds),
             "non-empty bucket without metadata.end should still match via LIMIT 1 check"
+        );
+        assert!(
+            cached_bucket_matches_dest(&python_initial_pull_cached, &cleared_meta, &ds),
+            "non-empty bucket after initial full pull without metadata.end should match"
         );
         let ids: Vec<i64> = ds
             .get_events(bucket_id, None, None, None)
@@ -3028,6 +3081,10 @@ mod peer_fingerprint_tests {
         assert!(
             !cached_bucket_matches_dest(&python_style_cached, &cleared_meta, &ds),
             "cleared bucket without metadata.end must invalidate via LIMIT 1 check"
+        );
+        assert!(
+            !cached_bucket_matches_dest(&python_initial_pull_cached, &cleared_meta, &ds),
+            "cleared bucket after initial full pull without metadata.end must invalidate"
         );
     }
 }

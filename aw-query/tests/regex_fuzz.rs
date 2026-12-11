@@ -235,6 +235,8 @@ fn classification_rejects_oversized_compiled_rules() {
     for code in [
         r#"return categorize([], [[["large"], {"type":"regex", "regex":"a{200000}z"}]]);"#,
         r#"return tag([], [["large", {"type":"regex", "regex":"a{200000}z", "ignore_case":true, "select_keys":["title"]}]]);"#,
+        r#"return categorize([], [[["large"], {"type":"regex", "fields":{"title":"a{200000}z"}}]]);"#,
+        r#"return tag([], [["large", {"type":"regex", "fields":{"title":"a{200000}z"}, "ignore_case":true}]]);"#,
     ] {
         let result = aw_query::query(code, &interval, &ds);
         assert!(

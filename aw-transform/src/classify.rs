@@ -74,6 +74,11 @@ pub struct RegexRule {
     regex: Arc<Regex>,
     pattern: Arc<str>,
     is_linear: bool,
+    /// True when constructed via `impl From<Regex> for Rule`, where builder
+    /// options (e.g. `case_insensitive`, `multi_line`) are not reflected in
+    /// `re.as_str()`. Such rules bypass both `RegexSet` and cross-query plan
+    /// caching so caller-supplied `RegexBuilder` flags are always honored.
+    opaque_builder: bool,
     select_keys: Option<Vec<String>>,
     // An empty pattern compiles to a match-all regex, which would silently
     // categorize every event. aw-core's Python `Rule` deliberately never
@@ -132,6 +137,13 @@ fn has_possessive_quantifier(pattern: &str) -> bool {
             }
             class_just_started = false;
             i += 1;
+            continue;
+        }
+
+        if b == b'#' && maybe_verbose {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
             continue;
         }
 
@@ -244,6 +256,7 @@ impl RegexRule {
             regex: cached.regex,
             pattern: Arc::from(full_regex_str),
             is_linear: cached.is_linear,
+            opaque_builder: false,
             select_keys,
             never_matches,
         })
@@ -285,13 +298,19 @@ impl From<Regex> for Rule {
         // Mirror `RegexRule::new`: derive `never_matches` from the source
         // pattern so an empty regex passed through this public conversion
         // cannot silently match every event.
+        //
+        // Keep `is_linear = false` and `opaque_builder = true`: a caller-built
+        // `fancy_regex::Regex` may carry `RegexBuilder` flags (case_insensitive,
+        // multi_line, dot_matches_new_line, etc.) that are not present in
+        // `re.as_str()`, so it must execute directly via `re` and bypass the
+        // pattern-keyed cross-query plan cache.
         let pattern: Arc<str> = Arc::from(re.as_str());
         let never_matches = pattern.is_empty();
-        let is_linear = can_use_linear_regex_set(&pattern, never_matches);
         Rule::Regex(RegexRule {
             regex: Arc::new(re),
             pattern,
-            is_linear,
+            is_linear: false,
+            opaque_builder: true,
             select_keys: None,
             never_matches,
         })
@@ -736,6 +755,12 @@ impl CompiledTagPlan {
 }
 
 fn get_or_compile_category_plan(rules: &[CategoryRule]) -> Arc<CompiledCategoryPlan> {
+    if rules
+        .iter()
+        .any(|r| matches!(&r.rule, Rule::Regex(rr) if rr.opaque_builder))
+    {
+        return Arc::new(CompiledCategoryPlan::compile(rules));
+    }
     let key = PlanKey::from_category_rules(rules);
     let cache = CATEGORY_PLAN_CACHE.get_or_init(|| {
         Mutex::new(LruCache::new(
@@ -755,6 +780,12 @@ fn get_or_compile_category_plan(rules: &[CategoryRule]) -> Arc<CompiledCategoryP
 }
 
 fn get_or_compile_tag_plan(rules: &[(String, Rule)]) -> Arc<CompiledTagPlan> {
+    if rules
+        .iter()
+        .any(|(_, r)| matches!(r, Rule::Regex(rr) if rr.opaque_builder))
+    {
+        return Arc::new(CompiledTagPlan::compile(rules));
+    }
     let key = PlanKey::from_tag_rules(rules);
     let cache = TAG_PLAN_CACHE.get_or_init(|| {
         Mutex::new(LruCache::new(
@@ -1576,6 +1607,7 @@ fn test_possessive_quantifiers_match_fancy_regex_semantics() {
         r"^a?+a$",
         r"^a{1,2}+a$",
         r"(?x)^a+ +a$",
+        "(?x)# [\n^a++a$",
     ];
     let inputs = ["a", "aa", "aaa", "ab"];
 
@@ -1636,4 +1668,60 @@ fn test_possessive_quantifiers_match_fancy_regex_semantics() {
             }
         }
     }
+}
+
+#[test]
+fn test_from_regex_preserves_builder_flags_and_isolates_plan_cache() {
+    let case_sensitive = Regex::new("firefox").unwrap();
+    let case_insensitive = RegexBuilder::new("firefox")
+        .case_insensitive(true)
+        .build()
+        .unwrap();
+
+    let mut ev = Event::default();
+    ev.data
+        .insert("app".into(), serde_json::Value::String("Firefox".into()));
+
+    let cs_cat = vec![CategoryRule::new(
+        vec!["Browser".to_string()],
+        Rule::from(case_sensitive.clone()),
+    )];
+    let ci_cat = vec![CategoryRule::new(
+        vec!["Browser".to_string()],
+        Rule::from(case_insensitive.clone()),
+    )];
+
+    assert_eq!(
+        categorize(vec![ev.clone()], &cs_cat)[0]
+            .data
+            .get("$category")
+            .unwrap(),
+        &serde_json::json!(["Uncategorized"])
+    );
+    assert_eq!(
+        categorize(vec![ev.clone()], &ci_cat)[0]
+            .data
+            .get("$category")
+            .unwrap(),
+        &serde_json::json!(["Browser"])
+    );
+    // Re-running case-sensitive after case-insensitive must still not match.
+    assert_eq!(
+        categorize(vec![ev.clone()], &cs_cat)[0]
+            .data
+            .get("$category")
+            .unwrap(),
+        &serde_json::json!(["Uncategorized"])
+    );
+
+    let cs_tag = vec![("browser".to_string(), Rule::from(case_sensitive))];
+    let ci_tag = vec![("browser".to_string(), Rule::from(case_insensitive))];
+    assert_eq!(
+        tag(vec![ev.clone()], &cs_tag)[0].data.get("$tags").unwrap(),
+        &serde_json::json!([])
+    );
+    assert_eq!(
+        tag(vec![ev.clone()], &ci_tag)[0].data.get("$tags").unwrap(),
+        &serde_json::json!(["browser"])
+    );
 }

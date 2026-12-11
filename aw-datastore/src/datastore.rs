@@ -1444,6 +1444,30 @@ impl DatastoreInstance {
     ) -> Result<i64, DatastoreError> {
         let bucket = self.get_bucket(bucket_id)?;
 
+        if starttime_opt.is_none() && endtime_opt.is_none() {
+            // Unbounded count: omit `endtime >= i64::MIN AND starttime <= i64::MAX` so
+            // SQLite can satisfy the query with a covering index-only scan on both v4
+            // (`events_bucketrow_index`) and v5+ composite indexes without reading table rows.
+            let mut stmt =
+                match conn.prepare_cached("SELECT count(*) FROM events WHERE bucketrow = ?1") {
+                    Ok(stmt) => stmt,
+                    Err(err) => {
+                        return Err(DatastoreError::InternalError(format!(
+                            "Failed to prepare get_event_count SQL statement: {err}",
+                        )))
+                    }
+                };
+            let count = match stmt.query_row([&bucket.bid.unwrap()], |row| row.get(0)) {
+                Ok(count) => count,
+                Err(err) => {
+                    return Err(DatastoreError::InternalError(format!(
+                        "Failed to query get_event_count SQL statement: {err}"
+                    )))
+                }
+            };
+            return Ok(count);
+        }
+
         if filter_excludes_everything(starttime_opt, endtime_opt) {
             return Ok(0);
         }

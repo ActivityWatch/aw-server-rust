@@ -117,6 +117,12 @@ impl AwClient {
     );
     proxy_method!(delete_event, (), bucketname: &str, event_id: i64);
     proxy_method!(
+        insert_events_returning_count,
+        usize,
+        bucketname: &str,
+        events: Vec<Event>
+    );
+    proxy_method!(
         get_event_count,
         i64,
         bucketname: &str,

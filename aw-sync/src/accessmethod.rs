@@ -19,6 +19,36 @@ pub trait AccessMethod: std::fmt::Debug {
         end: Option<DateTime<Utc>>,
         limit: Option<u64>,
     ) -> Result<Vec<Event>, String>;
+    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String>;
+
+    /// Select overlapping events without using query-clipped rows as identities.
+    /// HTTP has no bulk unclipped endpoint: recover only rows touching a bound.
+    /// Python floors start bounds and ceils end bounds to milliseconds, so use
+    /// inequalities rather than equality with the requested boundary.
+    fn get_events_unclipped(
+        &self,
+        bucket_id: &str,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        limit: Option<u64>,
+    ) -> Result<Vec<Event>, String> {
+        self.get_events(bucket_id, start, end, limit)?
+            .into_iter()
+            .map(|event| {
+                if start.is_some_and(|start| event.timestamp <= start)
+                    || end.is_some_and(|end| event.timestamp + event.duration >= end)
+                {
+                    let id = event
+                        .id
+                        .ok_or("Cannot recover a clipped event without an ID")?;
+                    self.get_event(bucket_id, id)
+                } else {
+                    Ok(event)
+                }
+            })
+            .collect()
+    }
+
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String>;
     fn get_event_count(&self, bucket_id: &str) -> Result<i64, String>;
     fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String>;
@@ -52,6 +82,19 @@ impl AccessMethod for Datastore {
         limit: Option<u64>,
     ) -> Result<Vec<Event>, String> {
         Datastore::get_events(self, bucket_id, start, end, limit).map_err(|e| format!("{e:?}"))
+    }
+    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String> {
+        Datastore::get_event(self, bucket_id, event_id).map_err(|e| format!("{e:?}"))
+    }
+    fn get_events_unclipped(
+        &self,
+        bucket_id: &str,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        limit: Option<u64>,
+    ) -> Result<Vec<Event>, String> {
+        Datastore::get_events_unclipped(self, bucket_id, start, end, limit)
+            .map_err(|e| format!("{e:?}"))
     }
     fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String> {
         Datastore::heartbeat(self, bucket_id, event, duration).map_err(|e| format!("{e:?}"))?;
@@ -102,6 +145,11 @@ impl AccessMethod for AwClient {
         limit: Option<u64>,
     ) -> Result<Vec<Event>, String> {
         AwClient::get_events(self, bucket_id, start, end, limit).map_err(|e| e.to_string())
+    }
+    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String> {
+        AwClient::get_event(self, bucket_id, event_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Event {event_id} disappeared from bucket '{bucket_id}'"))
     }
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
         AwClient::insert_events(self, bucket_id, events).map_err(|e| e.to_string())

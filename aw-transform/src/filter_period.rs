@@ -1,7 +1,7 @@
 use std::cmp::max;
 
 use aw_models::Event;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 use crate::sort_by_timestamp;
 
@@ -26,8 +26,14 @@ pub fn filter_period_intersect(events: Vec<Event>, filter_events: Vec<Event>) ->
     // Intervals are treated as closed when either of them has zero duration: a zero-duration event
     // lying within a filter event (boundaries included) is kept, and an event containing a
     // zero-duration filter event yields a zero-duration part at that point.
-    let events = sort_by_timestamp(events);
-    let filter_events = sort_by_timestamp(filter_events);
+    //
+    // Negative-duration events (invalid imports, clock jumps) are discarded on both sides, like in
+    // `flood`: an interval that ends before it starts has no time to keep, and passing one through
+    // would make later duration sums lose time.
+    let mut events = sort_by_timestamp(events);
+    let mut filter_events = sort_by_timestamp(filter_events);
+    events.retain(|e| e.duration >= Duration::zero());
+    filter_events.retain(|e| e.duration >= Duration::zero());
 
     let mut filtered_events = Vec::new();
     let mut i = 0;
@@ -351,5 +357,24 @@ mod tests {
                 assert_eq!(count, usize::from(inside), "{e:?}\n{ctx}");
             }
         }
+    }
+
+    #[test]
+    fn test_filter_period_intersect_drops_negative_duration() {
+        // ActivityWatch/aw-server-rust#908: a negative-duration event used to be returned unchanged.
+        let res = filter_period_intersect(vec![ev(5, -3, "x")], vec![ev(0, 10, "")]);
+        assert_eq!(res, vec![]);
+
+        // A negative-duration filter event used to yield a negative-duration part.
+        let res = filter_period_intersect(vec![ev(0, 10, "x")], vec![ev(5, -3, "")]);
+        assert_eq!(res, vec![]);
+
+        // Valid neighbours are unaffected.
+        let res = filter_period_intersect(
+            vec![ev(0, 2, "a"), ev(5, -3, "bad"), ev(8, 1, "b")],
+            vec![ev(0, 10, "")],
+        );
+        assert_eq!(res, vec![ev(0, 2, "a"), ev(8, 1, "b")]);
+        assert!(res.iter().all(|e| e.duration >= Duration::zero()));
     }
 }

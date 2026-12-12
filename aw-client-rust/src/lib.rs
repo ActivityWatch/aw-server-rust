@@ -379,15 +379,27 @@ impl AwClient {
         bucketname: &str,
         events: Vec<Event>,
     ) -> Result<(), reqwest::Error> {
-        let url = self.api_url(&["buckets", bucketname, "events"]);
+        self.insert_events_with_commit(bucketname, events, false)
+            .await
+    }
+
+    /// Request commit-before-ack on servers that support durable sync writes.
+    pub async fn insert_events_with_commit(
+        &self,
+        bucketname: &str,
+        events: Vec<Event>,
+        commit: bool,
+    ) -> Result<(), reqwest::Error> {
+        let mut url = self.api_url(&["buckets", bucketname, "events"]);
+        if commit {
+            url.query_pairs_mut().append_pair("commit", "true");
+        }
         Self::send_success(self.client.post(url).json(&events)).await?;
         Ok(())
     }
 
-    /// Wait until the server has committed acknowledged writes.
-    ///
-    /// Inserts and heartbeats can return before the datastore worker commits
-    /// (15s / 100-event window). Sync uses this before recording a rowid cursor.
+    /// Commit the current transaction. A flush cannot detect an earlier
+    /// batch failure; sync also requests commit-before-ack on each write.
     pub async fn flush(&self) -> Result<(), reqwest::Error> {
         let url = self.api_url(&["flush"]);
         Self::send_success(self.client.post(url)).await?;
@@ -400,9 +412,24 @@ impl AwClient {
         event: &Event,
         pulsetime: f64,
     ) -> Result<(), reqwest::Error> {
+        self.heartbeat_with_commit(bucketname, event, pulsetime, false)
+            .await
+    }
+
+    /// Request commit-before-ack on servers that support durable sync writes.
+    pub async fn heartbeat_with_commit(
+        &self,
+        bucketname: &str,
+        event: &Event,
+        pulsetime: f64,
+        commit: bool,
+    ) -> Result<(), reqwest::Error> {
         let mut url = self.api_url(&["buckets", bucketname, "heartbeat"]);
         url.query_pairs_mut()
             .append_pair("pulsetime", &pulsetime.to_string());
+        if commit {
+            url.query_pairs_mut().append_pair("commit", "true");
+        }
         Self::send_success(self.client.post(url).json(&event)).await?;
         Ok(())
     }
@@ -412,8 +439,22 @@ impl AwClient {
         bucketname: &str,
         event_id: i64,
     ) -> Result<(), reqwest::Error> {
+        self.delete_event_with_commit(bucketname, event_id, false)
+            .await
+    }
+
+    /// Request commit-before-ack on servers that support durable sync writes.
+    pub async fn delete_event_with_commit(
+        &self,
+        bucketname: &str,
+        event_id: i64,
+        commit: bool,
+    ) -> Result<(), reqwest::Error> {
         let event_id = event_id.to_string();
-        let url = self.api_url(&["buckets", bucketname, "events", &event_id]);
+        let mut url = self.api_url(&["buckets", bucketname, "events", &event_id]);
+        if commit {
+            url.query_pairs_mut().append_pair("commit", "true");
+        }
         Self::send_success(self.client.delete(url)).await?;
         Ok(())
     }

@@ -236,9 +236,9 @@ pub enum Command {
     DeleteBucket(String),
     GetBucket(String),
     GetBuckets(),
-    InsertEvents(String, Vec<Event>),
+    InsertEvents(String, Vec<Event>, bool),
     FilterEvents(String, Vec<Event>),
-    Heartbeat(String, Event, f64),
+    Heartbeat(String, Event, f64, bool),
     GetEvent(String, i64),
     GetEvents(
         String,
@@ -250,7 +250,7 @@ pub enum Command {
     GetEventCount(String, Option<DateTime<Utc>>, Option<DateTime<Utc>>),
     GetEventsSinceRowid(String, i64, Option<u64>),
     GetMaxEventRowid(String),
-    DeleteEventsById(String, Vec<i64>),
+    DeleteEventsById(String, Vec<i64>, bool),
     ForceCommit(),
     GetKeyValues(String),
     GetKeyValue(String),
@@ -692,7 +692,8 @@ impl DatastoreWorker {
                 Err(e) => Err(e),
             },
             Command::GetBuckets() => Ok(Response::BucketMap(ds.get_buckets())),
-            Command::InsertEvents(bucketname, events) => {
+            Command::InsertEvents(bucketname, events, commit) => {
+                self.commit |= commit;
                 let filtered = self.privacy_engine.filter_events(&bucketname, events);
                 if filtered.is_empty() {
                     return Ok(Response::EventList(vec![]));
@@ -715,7 +716,8 @@ impl DatastoreWorker {
                     .map(|e| self.privacy_engine.filter_event(&bucketname, e))
                     .collect(),
             )),
-            Command::Heartbeat(bucketname, event, pulsetime) => {
+            Command::Heartbeat(bucketname, event, pulsetime, commit) => {
+                self.commit |= commit;
                 // Apply privacy filter to heartbeat
                 let filtered = match self.privacy_engine.filter_event(&bucketname, event.clone()) {
                     Some(event) => event,
@@ -782,7 +784,8 @@ impl DatastoreWorker {
                     Err(e) => Err(e),
                 }
             }
-            Command::DeleteEventsById(bucketname, event_ids) => {
+            Command::DeleteEventsById(bucketname, event_ids, commit) => {
+                self.commit |= commit;
                 // The cached last event may be one of the deleted events; a
                 // heartbeat merging into it would update a missing row. Drop
                 // it even if the delete fails partway.
@@ -1128,7 +1131,17 @@ impl Datastore {
         bucket_id: &str,
         events: &[Event],
     ) -> Result<Vec<Event>, DatastoreError> {
-        let cmd = Command::InsertEvents(bucket_id.to_string(), events.to_vec());
+        self.insert_events_with_commit(bucket_id, events, false)
+    }
+
+    /// Like [`Self::insert_events`], optionally awaiting this write's own commit.
+    pub fn insert_events_with_commit(
+        &self,
+        bucket_id: &str,
+        events: &[Event],
+        commit: bool,
+    ) -> Result<Vec<Event>, DatastoreError> {
+        let cmd = Command::InsertEvents(bucket_id.to_string(), events.to_vec(), commit);
         match self.request(cmd)? {
             Response::EventList(events) => Ok(events),
             _ => panic!("Invalid response"),
@@ -1156,7 +1169,18 @@ impl Datastore {
         heartbeat: Event,
         pulsetime: f64,
     ) -> Result<Event, DatastoreError> {
-        let cmd = Command::Heartbeat(bucket_id.to_string(), heartbeat, pulsetime);
+        self.heartbeat_with_commit(bucket_id, heartbeat, pulsetime, false)
+    }
+
+    /// Like [`Self::heartbeat`], optionally awaiting this write's own commit.
+    pub fn heartbeat_with_commit(
+        &self,
+        bucket_id: &str,
+        heartbeat: Event,
+        pulsetime: f64,
+        commit: bool,
+    ) -> Result<Event, DatastoreError> {
+        let cmd = Command::Heartbeat(bucket_id.to_string(), heartbeat, pulsetime, commit);
         match self.request(cmd)? {
             Response::Event(e) => Ok(e),
             _ => panic!("Invalid response"),
@@ -1254,7 +1278,17 @@ impl Datastore {
         bucket_id: &str,
         event_ids: Vec<i64>,
     ) -> Result<(), DatastoreError> {
-        let cmd = Command::DeleteEventsById(bucket_id.to_string(), event_ids);
+        self.delete_events_by_id_with_commit(bucket_id, event_ids, false)
+    }
+
+    /// Like [`Self::delete_events_by_id`], optionally awaiting this write's own commit.
+    pub fn delete_events_by_id_with_commit(
+        &self,
+        bucket_id: &str,
+        event_ids: Vec<i64>,
+        commit: bool,
+    ) -> Result<(), DatastoreError> {
+        let cmd = Command::DeleteEventsById(bucket_id.to_string(), event_ids, commit);
         _unwrap_empty_response(self.request(cmd)?)
     }
 

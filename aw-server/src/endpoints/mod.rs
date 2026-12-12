@@ -212,11 +212,8 @@ fn root_manifest(state: &State<ServerState>) -> Option<(ContentType, Vec<u8>)> {
     get_file("manifest.json".into(), state)
 }
 
-/// Make acknowledged datastore writes durable.
-///
-/// Heartbeats and inserts return before the worker commits (15s / 100-event
-/// window). aw-sync calls this before advancing a rowid cursor so a crash
-/// cannot skip source rows whose dest copies never landed.
+/// Commit the current datastore transaction. Earlier batches may have
+/// already failed; aw-sync also requests commit=true on its event writes.
 #[post("/")]
 fn datastore_flush(state: &State<ServerState>) -> Result<Status, HttpErrorJson> {
     let _flushing = state.flush_lock.lock().unwrap();

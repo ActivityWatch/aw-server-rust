@@ -178,10 +178,15 @@ pub fn bucket_events_get_single(
     }
 }
 
-#[post("/<bucket_id>/events", data = "<events>", format = "application/json")]
+#[post(
+    "/<bucket_id>/events?<commit>",
+    data = "<events>",
+    format = "application/json"
+)]
 pub fn bucket_events_create(
     bucket_id: &str,
     events: ApiJson<Vec<Event>>,
+    commit: Option<bool>,
     state: &State<ServerState>,
 ) -> Result<Json<Vec<Event>>, HttpErrorJson> {
     // Hold the write lock across (read old ranges + write + invalidate) so a
@@ -210,7 +215,7 @@ pub fn bucket_events_create(
             }
         }
     }
-    let res = datastore.insert_events(bucket_id, &events);
+    let res = datastore.insert_events_with_commit(bucket_id, &events, commit.unwrap_or(false));
     match res {
         Ok(events) => {
             state.query_cache.invalidate(affected);
@@ -221,7 +226,7 @@ pub fn bucket_events_create(
 }
 
 #[post(
-    "/<bucket_id>/heartbeat?<pulsetime>",
+    "/<bucket_id>/heartbeat?<pulsetime>&<commit>",
     data = "<heartbeat_json>",
     format = "application/json"
 )]
@@ -229,6 +234,7 @@ pub fn bucket_events_heartbeat(
     bucket_id: &str,
     heartbeat_json: ApiJson<Event>,
     pulsetime: f64,
+    commit: Option<bool>,
     state: &State<ServerState>,
 ) -> Result<Json<Event>, HttpErrorJson> {
     let _guard = state.write_lock.lock().unwrap();
@@ -244,7 +250,8 @@ pub fn bucket_events_heartbeat(
     // extent covers the stored previous event even if it had a different range.
     let heartbeat_range = event_range(&heartbeat);
     let datastore = &state.datastore;
-    match datastore.heartbeat(bucket_id, heartbeat, pulsetime) {
+    match datastore.heartbeat_with_commit(bucket_id, heartbeat, pulsetime, commit.unwrap_or(false))
+    {
         Ok(e) => {
             state
                 .query_cache
@@ -284,16 +291,21 @@ pub fn bucket_event_count(
     }
 }
 
-#[delete("/<bucket_id>/events/<event_id>")]
+#[delete("/<bucket_id>/events/<event_id>?<commit>")]
 pub fn bucket_events_delete_by_id(
     bucket_id: &str,
     event_id: i64,
+    commit: Option<bool>,
     state: &State<ServerState>,
 ) -> Result<(), HttpErrorJson> {
     let _guard = state.write_lock.lock().unwrap();
     let datastore = &state.datastore;
     let old = datastore.get_event(bucket_id, event_id).ok();
-    match datastore.delete_events_by_id(bucket_id, vec![event_id]) {
+    match datastore.delete_events_by_id_with_commit(
+        bucket_id,
+        vec![event_id],
+        commit.unwrap_or(false),
+    ) {
         Ok(_) => {
             if let Some(event) = old {
                 state.query_cache.invalidate(vec![event_range(&event)]);

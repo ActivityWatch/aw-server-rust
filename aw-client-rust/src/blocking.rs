@@ -116,6 +116,9 @@ impl AwClient {
     );
     proxy_method!(insert_event, (), bucketname: &str, event: &Event);
     proxy_method!(insert_events, (), bucketname: &str, events: Vec<Event>);
+    proxy_method!(insert_events_with_commit, (), bucketname: &str, events: Vec<Event>, commit: bool);
+    proxy_method!(heartbeat_with_commit, (), bucketname: &str, event: &Event, pulsetime: f64, commit: bool);
+    proxy_method!(delete_event_with_commit, (), bucketname: &str, event_id: i64, commit: bool);
     proxy_method!(flush, (),);
     proxy_method!(
         heartbeat,

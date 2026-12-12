@@ -69,12 +69,10 @@ pub trait AccessMethod: std::fmt::Debug {
         Ok(true)
     }
 
-    /// Make acknowledged writes durable before the caller records progress.
-    ///
-    /// Datastore inserts already force-commit in this trait. AwClient talks to
-    /// aw-server, which acks inserts before the worker commits (15s / 100-event
-    /// window). A no-op here would let a crash skip source rows whose dest
-    /// copies never landed.
+    /// Finish the current batch before recording progress. This alone
+    /// cannot detect a previous automatic commit that failed. Backends
+    /// supporting durable cursors must also acknowledge each sync write
+    /// only after its own transaction commits.
     fn flush(&self) -> Result<(), String> {
         Ok(())
     }
@@ -119,22 +117,21 @@ impl AccessMethod for Datastore {
         Datastore::get_events(self, bucket_id, start, end, limit).map_err(|e| format!("{e:?}"))
     }
     fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String> {
-        Datastore::heartbeat(self, bucket_id, event, duration).map_err(|e| format!("{e:?}"))?;
-        self.force_commit().map_err(|e| format!("{e:?}"))?;
-        Ok(())
+        Datastore::heartbeat_with_commit(self, bucket_id, event, duration, true)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
     }
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
-        Datastore::insert_events(self, bucket_id, &events[..]).map_err(|e| format!("{e:?}"))?;
-        self.force_commit().map_err(|e| format!("{e:?}"))?;
-        Ok(())
+        Datastore::insert_events_with_commit(self, bucket_id, &events[..], true)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
     }
     fn get_event_count(&self, bucket_id: &str) -> Result<i64, String> {
         Datastore::get_event_count(self, bucket_id, None, None).map_err(|e| format!("{e:?}"))
     }
     fn delete_events_by_id(&self, bucket_id: &str, event_ids: Vec<i64>) -> Result<(), String> {
-        Datastore::delete_events_by_id(self, bucket_id, event_ids).map_err(|e| format!("{e:?}"))?;
-        self.force_commit().map_err(|e| format!("{e:?}"))?;
-        Ok(())
+        Datastore::delete_events_by_id_with_commit(self, bucket_id, event_ids, true)
+            .map_err(|e| format!("{e:?}"))
     }
 
     fn get_events_unclipped(
@@ -217,7 +214,8 @@ impl AccessMethod for AwClient {
             .map_err(|e| e.to_string())
     }
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
-        AwClient::insert_events(self, bucket_id, events).map_err(|e| e.to_string())
+        AwClient::insert_events_with_commit(self, bucket_id, events, true)
+            .map_err(|e| e.to_string())
     }
     fn get_event_count(&self, bucket_id: &str) -> Result<i64, String> {
         AwClient::get_event_count(self, bucket_id, None, None).map_err(|e| e.to_string())
@@ -228,11 +226,13 @@ impl AccessMethod for AwClient {
         Ok(())
     }
     fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String> {
-        AwClient::heartbeat(self, bucket_id, &event, duration).map_err(|e| format!("{e:?}"))
+        AwClient::heartbeat_with_commit(self, bucket_id, &event, duration, true)
+            .map_err(|e| format!("{e:?}"))
     }
     fn delete_events_by_id(&self, bucket_id: &str, event_ids: Vec<i64>) -> Result<(), String> {
         for event_id in event_ids {
-            AwClient::delete_event(self, bucket_id, event_id).map_err(|e| e.to_string())?;
+            AwClient::delete_event_with_commit(self, bucket_id, event_id, true)
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -265,6 +265,63 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::Duration;
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn sync_write_reports_its_own_failed_commit_and_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db").to_string_lossy().into_owned();
+        let ds = Datastore::new(path.clone(), false);
+        ds.create_bucket(
+            &serde_json::from_value(serde_json::json!({
+                "id": "test", "client": "test", "type": "test", "hostname": "test"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        ds.close();
+        // The bundled SQLite enforces foreign keys. A deferred constraint
+        // makes INSERT/DELETE succeed and only COMMIT fail, without I/O races.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE commit_fault (
+                 id INTEGER REFERENCES buckets(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_insert AFTER INSERT ON events
+             WHEN EXISTS(SELECT 1 FROM key_value WHERE key='fail')
+             BEGIN INSERT INTO commit_fault VALUES(-1); END;
+             CREATE TRIGGER fail_delete AFTER DELETE ON events
+             WHEN EXISTS(SELECT 1 FROM key_value WHERE key='fail')
+             BEGIN INSERT INTO commit_fault VALUES(-1); END;",
+            )
+            .unwrap();
+        let ds = Datastore::new(path, false);
+        // Exceed the auto-commit threshold. A separate ForceCommit would
+        // succeed in the *next* transaction after these rows were lost.
+        let insert = || AccessMethod::insert_events(&ds, "test", vec![Event::default(); 101]);
+        ds.set_key_value_and_commit("fail", "1").unwrap();
+        let error = insert().unwrap_err();
+        assert!(error.contains("Failed to commit"), "{error}");
+        ds.force_commit().unwrap();
+        assert_eq!(ds.get_event_count("test", None, None).unwrap(), 0);
+        ds.delete_key_value("fail").unwrap();
+        insert().unwrap();
+        assert_eq!(ds.get_event_count("test", None, None).unwrap(), 101);
+
+        let id = ds.get_events("test", None, None, Some(1)).unwrap()[0]
+            .id
+            .unwrap();
+        let delete = || AccessMethod::delete_events_by_id(&ds, "test", vec![id]);
+        ds.set_key_value_and_commit("fail", "1").unwrap();
+        let error = delete().unwrap_err();
+        assert!(error.contains("Failed to commit"), "{error}");
+        ds.force_commit().unwrap();
+        assert!(ds.get_event("test", id).is_ok());
+        ds.delete_key_value("fail").unwrap();
+        delete().unwrap();
+        assert_eq!(ds.get_event_count("test", None, None).unwrap(), 100);
+        ds.close();
+    }
 
     #[test]
     fn http_durable_cursor_support_requires_a_successful_flush() {

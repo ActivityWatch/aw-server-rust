@@ -9,7 +9,7 @@ extern crate chrono;
 extern crate reqwest;
 extern crate serde_json;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use aw_client_rust::blocking::AwClient;
 use chrono::{DateTime, Duration, Utc};
 
-use aw_datastore::{Datastore, DatastoreError};
+use aw_datastore::{Datastore, DatastoreError, PrivacyFilterEngine};
 use aw_models::{Bucket, Event};
 
 use crate::accessmethod::AccessMethod;
@@ -54,6 +54,161 @@ impl Default for SyncSpec {
     }
 }
 
+/// Stable tag identifying a sync root, so one root's cursors cannot be read as
+/// another's (ActivityWatch/aw-server-rust#789).
+///
+/// FNV-1a rather than `DefaultHasher`: std makes no stability promise for the
+/// latter across releases, and an unstable tag would silently reset every
+/// user's cursors. It also avoids a new dependency — `sha2` is only pulled in
+/// by the optional `sync-v2` feature.
+fn sync_root_tag(sync_root: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in sync_root.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// aw-sync's local state dir, next to `last-sync-report.json`.
+///
+/// Override with `AW_SYNC_CURSORS_DIR` (absolute path) for relocation.
+fn cursor_store_dir() -> Result<PathBuf, String> {
+    if let Ok(p) = std::env::var("AW_SYNC_CURSORS_DIR") {
+        if !p.is_empty() {
+            return Ok(PathBuf::from(p));
+        }
+    }
+    // Read-only resolution: aw-sync follows whichever dir the server uses, and
+    // must not migrate it (same contract as `report::last_report_path`).
+    aw_server::dirs::data_dir_path()
+        .map(|dir| dir.join("aw-sync"))
+        .map_err(|_| "Could not get data dir".to_string())
+}
+
+/// Path of the pull-cursor store for `sync_root`, inside `dir`.
+fn cursor_store_path_in(dir: &Path, sync_root: &Path) -> PathBuf {
+    dir.join(format!("cursors-{}.db", sync_root_tag(sync_root)))
+}
+
+/// Path of the pull-cursor store for `sync_root` in aw-sync's local state dir.
+///
+/// The store must not live in the sync root: that directory is shared state
+/// (Dropbox/Syncthing/NFS/USB), so a live sqlite file there gets replicated to
+/// every peer, invites cloud-sync conflict on a file nobody else reads, and
+/// breaks the "each device only writes files it owns" invariant
+/// (ActivityWatch/aw-server-rust#682). Root-scoping keeps two configured sync
+/// roots from sharing one peer's progress; `cursor_key` already carries the
+/// source device id, so no per-device subdirectory is needed
+/// (ActivityWatch/aw-server-rust#789).
+fn cursor_store_path(sync_root: &Path) -> Result<PathBuf, String> {
+    // Both daemon and one-shot pulls must use the same local checkpoints,
+    // even if one uses a relative path, a trailing slash or a symlink.
+    let root = sync_root
+        .canonicalize()
+        .map_err(|e| format!("Cannot resolve sync root '{}': {e}", sync_root.display()))?;
+    Ok(cursor_store_path_in(&cursor_store_dir()?, &root))
+}
+
+/// Checkpoints describe writes to one destination, not just reads from a root.
+/// Include the server endpoint and reported device id: named/testing servers
+/// may share a local data directory (and even a device id), but not history.
+fn cursor_store_path_for_destination(
+    sync_root: &Path,
+    client: &AwClient,
+    device_id: &str,
+) -> Result<PathBuf, String> {
+    let root_path = cursor_store_path(sync_root)?;
+    // JSON encodes the pair unambiguously, including user-controlled ids.
+    let destination =
+        serde_json::to_string(&(client.baseurl.as_str(), device_id)).map_err(|e| e.to_string())?;
+    let tag = sync_root_tag(Path::new(&destination));
+    let root_stem = root_path.file_stem().unwrap().to_string_lossy();
+    Ok(root_path.with_file_name(format!("{root_stem}-{tag}.db")))
+}
+
+/// Open (or create) the pull-cursor datastore at `path`.
+fn open_or_create_cursor_ds(path: &Path) -> Result<Datastore, String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create cursor dir {}: {e}", dir.display()))?;
+    }
+    let ds = create_datastore(path)?;
+    // Datastore opens SQLite lazily on its worker. Probe it before handing the
+    // store to sync, so a dead worker takes the advertised timestamp fallback.
+    if let Err(e) = ds.force_commit() {
+        ds.close();
+        return Err(format!(
+            "Failed to open cursor datastore {}: {e:?}",
+            path.display()
+        ));
+    }
+    Ok(ds)
+}
+
+/// Key identifying the last-synced source rowid for a given (device, bucket) pair.
+///
+/// Components are joined with U+001F (ASCII unit separator). Any U+001F within
+/// a component is percent-encoded as `%1F` so the separator remains unambiguous
+/// even for user-controlled device and bucket IDs that may contain control chars.
+/// For normal watcher-generated IDs the key format is unchanged (replace is no-op).
+fn cursor_key(src_device_id: &str, bucket_id: &str) -> String {
+    // Escape `%` before `\u{1f}` so that a literal `%1F` in an input string
+    // cannot collide with an escaped unit-separator: "A%1F" → "A%251F" while
+    // "A\u{1f}" → "A%1F", keeping the two distinct.
+    let enc = |s: &str| s.replace('%', "%25").replace('\u{1f}', "%1F");
+    format!("sync.cursor.{}\u{1f}{}", enc(src_device_id), enc(bucket_id))
+}
+
+/// Keep both sides in a single committed value. The count detects a destination
+/// restored to a smaller backup while this local cursor file stayed current.
+/// It cannot detect replacement with a different history of equal or greater size.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RowidCursor {
+    source_rowid: i64,
+    destination_count: i64,
+}
+
+fn load_rowid_cursor(cds: &Datastore, ck: &str) -> Result<Option<RowidCursor>, String> {
+    match cds.get_key_value(ck) {
+        Err(DatastoreError::NoSuchKey(_)) => Ok(None),
+        Err(e) => Err(format!("Failed to read sync cursor: {e:?}")),
+        // Older integer-only cursors have no destination checkpoint. Replay
+        // once with dedup rather than trusting a possibly stale high watermark.
+        Ok(value) => Ok(Some(serde_json::from_str(&value).unwrap_or_else(|_| {
+            warn!("Sync cursor lacks a destination checkpoint; replaying from the beginning");
+            RowidCursor {
+                source_rowid: 0,
+                destination_count: 0,
+            }
+        }))),
+    }
+}
+
+/// Persist the rowid cursor only after destination writes are durable.
+///
+/// Sync writes request commit-before-ack. Keep the final flush as a
+/// barrier: recording progress before durability could skip a lost page.
+fn persist_rowid_cursor(
+    ds_to: &dyn AccessMethod,
+    cds: &Datastore,
+    ck: &str,
+    max_rowid: i64,
+    destination_count: i64,
+    bucket_id: &str,
+) -> Result<(), String> {
+    ds_to.flush().map_err(|e| {
+        format!("Failed to flush destination before persisting sync cursor for '{bucket_id}': {e}")
+    })?;
+    let cursor = RowidCursor {
+        source_rowid: max_rowid,
+        destination_count,
+    };
+    let value = serde_json::to_string(&cursor).map_err(|e| e.to_string())?;
+    cds.set_key_value_and_commit(ck, &value)
+        .map_err(|e| format!("Failed to commit sync cursor for '{bucket_id}': {e:?}"))
+}
+
 /// Discover all sync peers reachable from `sync_root`, excluding `own_device_id`.
 ///
 /// Unions the 3-level Android/new-desktop walker (`list_remote_dbs`) with the
@@ -81,10 +236,30 @@ pub(crate) fn discover_peers(
 /// A `Ok` report is complete. On error, a partial report (failed peer, any
 /// peers already imported) is persisted so `aw-sync status` can show the
 /// failure without the process having to stay alive.
+///
+/// Pull cursors are stored locally and keyed by `sync_spec.path`, the sync root.
+/// Callers whose `path` is a host subfolder use [`sync_run_with_cursor_root`].
 pub fn sync_run(
     client: &AwClient,
     sync_spec: &SyncSpec,
     mode: SyncMode,
+) -> Result<SyncReport, Box<dyn Error>> {
+    sync_run_with_cursor_root(client, sync_spec, mode, sync_spec.path.as_path())
+}
+
+/// [`sync_run`] with an explicit sync root used to identify the pull-cursor
+/// store.
+///
+/// Every pull of a given peer must resolve the same cursor store, whatever
+/// `sync_spec.path` points at; otherwise one pull mode replays rows another
+/// mode already copied. Pass the sync **root**: the store path is derived from
+/// it (see [`cursor_store_path`]), so passing a peer host folder would split
+/// one root's cursors across files.
+pub(crate) fn sync_run_with_cursor_root(
+    client: &AwClient,
+    sync_spec: &SyncSpec,
+    mode: SyncMode,
+    cursor_root: &Path,
 ) -> Result<SyncReport, Box<dyn Error>> {
     let mut report = SyncReport::new(mode);
     let info = client.get_info()?;
@@ -189,7 +364,33 @@ pub fn sync_run(
             .iter()
             .map(|(db, ds)| (db, ds as &dyn AccessMethod))
             .collect();
-        if let Err(e) = pull_from_remotes(&remotes, client, sync_spec, &mut report, true) {
+        // Open the local cursor store so aw-sync can resume from the last-seen
+        // source rowid rather than the destination's newest timestamp — fixing
+        // late-arriving backfill blindness (#696). It lives in aw-sync's own
+        // state dir, scoped to root and destination, never in the (shared)
+        // sync root (#789).
+        // Non-fatal: an unavailable cursor store or legacy destination takes
+        // the timestamp path. Real flush errors still fail closed.
+        let cursor_ds = cursor_store_path_for_destination(cursor_root, client, device_id)
+            .and_then(|path| open_or_create_cursor_ds(&path))
+            .map_err(|e| {
+                warn!("Could not open cursor datastore: {e}; falling back to timestamp-based sync");
+            })
+            .ok();
+        let pull_result = pull_from_remotes(
+            &remotes,
+            client,
+            sync_spec,
+            &mut report,
+            true,
+            cursor_ds.as_ref(),
+        );
+        // Close the cursor datastore on both paths: a long-lived daemon must
+        // not leak the connection across failed pull passes.
+        if let Some(cds) = cursor_ds {
+            cds.close();
+        }
+        if let Err(e) = pull_result {
             report.finish();
             crate::report::persist_last_report_warn(&report);
             close_opened_datastores(&ds_remotes, &ds_localremote);
@@ -501,13 +702,17 @@ fn pull_from_remotes(
     sync_spec: &SyncSpec,
     report: &mut SyncReport,
     record_peers: bool,
+    cursor_ds: Option<&Datastore>,
 ) -> Result<(), String> {
     let mut attempted = 0usize;
     let mut succeeded = 0usize;
     let mut last_err: Option<String> = None;
     for (db, ds_from) in remotes {
         attempted += 1;
-        match sync_datastores(*ds_from, dest, false, None, sync_spec) {
+        let src_did = Some(db.device_id.as_str());
+        match sync_datastores_with_cursor(
+            *ds_from, dest, false, None, sync_spec, cursor_ds, src_did,
+        ) {
             Ok(buckets) => {
                 succeeded += 1;
                 if record_peers {
@@ -825,20 +1030,40 @@ pub fn sync_datastores(
     src_did: Option<&str>,
     sync_spec: &SyncSpec,
 ) -> Result<Vec<BucketReport>, String> {
-    // FIXME: "-synced" should only be appended when synced to the local database, not to the
-    // staging area for local buckets.
-    info!("Syncing {:?} to {:?}", ds_from, ds_to);
+    // Delegate to the cursor-aware variant with no cursor state so the external
+    // API is unchanged.  All bucket-selection, hostname-fix, error-reporting and
+    // logging logic lives in one place; changes no longer need to be made twice.
+    sync_datastores_with_cursor(ds_from, ds_to, is_push, src_did, sync_spec, None, None)
+}
 
+/// Core bucket-sync loop used by both `sync_datastores` (no cursor state) and
+/// cursor-aware internal callers.  When `cursor_ds` and `src_device_id` are both
+/// provided and the source supports rowid queries, each bucket's sync resumes
+/// from the persisted per-source rowid cursor instead of the destination's newest
+/// timestamp.
+fn sync_datastores_with_cursor(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    is_push: bool,
+    src_did: Option<&str>,
+    sync_spec: &SyncSpec,
+    cursor_ds: Option<&Datastore>,
+    src_device_id: Option<&str>,
+) -> Result<Vec<BucketReport>, String> {
+    info!("Syncing {:?} to {:?} (cursor path)", ds_from, ds_to);
+    // Probe before any bucket writes. Only an absent route downgrades to the
+    // legacy path; auth, network and server failures remain errors. Never
+    // persist rowid progress on a destination without a durability barrier.
+    let cursor_ds = if cursor_ds.is_some() && !ds_to.supports_durable_cursors()? {
+        warn!("Destination has no flush endpoint; using timestamp-based sync without durable rowid cursors");
+        None
+    } else {
+        cursor_ds
+    };
     let mut buckets_from: Vec<Bucket> = ds_from
         .get_buckets()
         .map_err(|e| format!("Failed to list buckets in {ds_from:?}: {e}"))?
         .iter_mut()
-        // Never sync a bucket that is itself a copy synced from another host.
-        // A host must only ever offer data it collected itself. Without this,
-        // HOSTA's buckets reach HOSTB, are re-exported by HOSTB's next push, and
-        // come back to HOSTA as `<bucket>_HOSTA-synced-from-HOSTA` — a duplicate
-        // of the local bucket, so /timeline renders every event twice.
-        // See https://github.com/orgs/ActivityWatch/discussions/1373
         .filter(|tup| {
             if is_synced_bucket(tup.1) {
                 debug!(" - Skipping already-synced bucket '{}'", tup.1.id);
@@ -847,30 +1072,20 @@ pub fn sync_datastores(
                 true
             }
         })
-        // Only filter buckets if specific bucket IDs are provided
         .filter(|tup| {
             let bucket = &tup.1;
             if let Some(buckets) = &sync_spec.buckets {
-                // If "*" is in the buckets list or no buckets specified, sync all buckets
                 if buckets.iter().any(|b_id| b_id == "*") || buckets.is_empty() {
                     true
                 } else {
                     buckets.iter().any(|b_id| b_id == &bucket.id)
                 }
             } else {
-                // By default, sync all buckets
                 true
             }
         })
         .map(|tup| {
-            // TODO: Refuse to sync buckets without hostname/device ID set, or if set to 'unknown'
             if tup.1.hostname == "unknown" {
-                // Only the push path carries a source device ID to substitute.
-                // On pull there is none, and continuing would give the bucket a
-                // `-synced-from-unknown` destination ID shared by every remote
-                // with that bucket ID, mixing events from unrelated devices.
-                // Refuse the sync instead (the previous code unwrapped the None
-                // here, which on Android aborts the whole app).
                 let did = src_did.ok_or_else(|| {
                     format!(
                         "Bucket '{}' has an unknown hostname/device ID and there is no source \
@@ -885,7 +1100,6 @@ pub fn sync_datastores(
         })
         .collect::<Result<Vec<Bucket>, String>>()?;
 
-    // Log warning for buckets requested but not found
     if let Some(buckets) = &sync_spec.buckets {
         for b_id in buckets {
             if !buckets_from.iter().any(|b| b.id == *b_id) {
@@ -894,12 +1108,8 @@ pub fn sync_datastores(
         }
     }
 
-    // Sync buckets in order of most recently updated
     buckets_from.sort_by_key(|b| b.metadata.end);
 
-    // Partial failure is non-fatal (one bad bucket must not skip the rest).
-    // Total failure must still be Err: otherwise a destination that is down
-    // reports success, which is the #682 silence reintroduced via #688's skip.
     let mut buckets = Vec::with_capacity(buckets_from.len());
     let mut attempted = 0usize;
     let mut succeeded = 0usize;
@@ -915,7 +1125,15 @@ pub fn sync_datastores(
                 continue;
             }
         };
-        match sync_one(ds_from, ds_to, bucket_from, bucket_to, sync_spec) {
+        match sync_one(
+            ds_from,
+            ds_to,
+            bucket_from,
+            bucket_to,
+            sync_spec,
+            cursor_ds,
+            src_device_id,
+        ) {
             Ok(synced) => {
                 succeeded += 1;
                 buckets.push(synced);
@@ -946,6 +1164,101 @@ fn event_identity(event: &Event) -> (DateTime<Utc>, i64) {
     )
 }
 
+/// Compare in the destination's representation, but always insert the
+/// original. Running chained rules twice can turn a redaction into a drop.
+/// Retain only changed rows, scoped to one page or reconciliation window.
+#[derive(Default)]
+struct Originals(HashMap<i64, Event>);
+
+impl Originals {
+    fn project(
+        &mut self,
+        filter: Option<&PrivacyFilterEngine>,
+        bucket: &str,
+        events: Vec<Event>,
+    ) -> Result<Vec<Event>, String> {
+        let Some(filter) = filter else {
+            return Ok(events);
+        };
+        let mut visible = Vec::with_capacity(events.len());
+        for raw in events {
+            if let Some(stored) = filter.filter_event(bucket, raw.clone()) {
+                if stored.data != raw.data {
+                    let id = raw
+                        .id
+                        .ok_or("Cannot reconcile a redacted row without a source id")?;
+                    self.0.insert(id, raw);
+                }
+                visible.push(stored);
+            }
+        }
+        Ok(visible)
+    }
+
+    fn for_insert(&self, event: Event) -> Event {
+        let mut raw = event
+            .id
+            .and_then(|id| self.0.get(&id))
+            .cloned()
+            .unwrap_or(event);
+        raw.id = None;
+        raw
+    }
+}
+
+/// Legacy multi-page pulls could store one extended heartbeat as adjacent
+/// fragments. When replacing the head, also retire the tail, but only for
+/// an exact, unambiguous chain up to the new end. Never delete an independent
+/// row still present on the source. Probe joins, not the whole (possibly
+/// multi-day) interval, and verify stored identities before using row IDs.
+fn legacy_tail_ids(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    bucket_from: &Bucket,
+    bucket_to: &Bucket,
+    filter: Option<&PrivacyFilterEngine>,
+    head: &Event,
+    full: &Event,
+) -> Result<Vec<i64>, String> {
+    let end = full.timestamp + full.duration;
+    let mut at = head.timestamp + head.duration;
+    let mut ids = Vec::new();
+    while at < end {
+        let near = ds_to.get_events_unclipped(&bucket_to.id, Some(at), Some(at), None)?;
+        let mut candidates = near.iter().filter(|e| {
+            e.timestamp == at
+                && e.duration > Duration::zero()
+                && at + e.duration <= end
+                && e.data == full.data
+        });
+        let Some(tail) = candidates.next() else {
+            return Ok(Vec::new());
+        };
+        let Some(id) = tail.id else {
+            return Ok(Vec::new());
+        };
+        if candidates.next().is_some()
+            || ds_to.get_stored_event(&bucket_to.id, id)?.as_ref() != Some(tail)
+        {
+            return Ok(Vec::new());
+        }
+        let source = ds_from.get_events_unclipped(&bucket_from.id, Some(at), Some(at), None)?;
+        let source = match filter {
+            Some(engine) => engine.filter_events(&bucket_to.id, source),
+            None => source,
+        };
+        if source
+            .iter()
+            .any(|e| e.timestamp == at && e.data == tail.data)
+        {
+            return Ok(Vec::new());
+        }
+        ids.push(id);
+        at += tail.duration;
+    }
+    Ok(ids)
+}
+
 /// Replace dest events whose timestamp+duration still exist on the source but
 /// whose data changed.
 ///
@@ -962,42 +1275,198 @@ fn event_identity(event: &Event) -> (DateTime<Utc>, i64) {
 /// also re-fetched as a start-clipped fragment, and heartbeat() refuses to
 /// merge different data, which would insert a duplicate unless dest already
 /// holds the new payload.
+///
+/// Returns the source ids of every in-window event that is now present on
+/// dest (already matching, or just inserted as a replacement). The rowid
+/// cursor path skips these: an edit is a new source row with a rowid above the
+/// cursor, so without the skip it would be inserted a second time.
+/// The second result is the net change to the destination count, used by
+/// intermediate page checkpoints before the final count is available.
 fn reconcile_updated_events(
     ds_from: &dyn AccessMethod,
     ds_to: &dyn AccessMethod,
     bucket_from: &Bucket,
     bucket_to: &Bucket,
     resume_sync_at: Option<DateTime<Utc>>,
-) -> Result<(), String> {
+    use_unclipped_source: bool,
+    filter: Option<&PrivacyFilterEngine>,
+) -> Result<(HashSet<i64>, i64), String> {
+    let mut count_delta = 0;
+    let mut on_dest: HashSet<i64> = HashSet::new();
     let Some(resume) = resume_sync_at else {
-        return Ok(());
+        return Ok((on_dest, count_delta));
     };
     let lookback_start = resume - EDIT_RECONCILE_LOOKBACK;
 
     // Bound both fetches to the lookback window ending at `resume`.
     // end=None would load every newer source event when dest is far behind,
     // exhausting Android RAM and bypassing the paginated incremental copy.
-    // get_events clips to the query range; dest-latest ends at `resume`, so
-    // that clip is a no-op on its (timestamp, duration) identity. Title edits
-    // keep duration; duration-only updates stay on the heartbeat path. Do not
-    // also cap by count — a newest-first cap silently skips older in-window
-    // edits.
+    //
+    // Source is fetched UNCLIPPED when the rowid cursor path will be active
+    // (`use_unclipped_source = true`). Unclipped preserves the true end_time of
+    // a duration-only edit. Refresh uniquely identified in-place heartbeat
+    // updates here: their rowids do not advance, so the rowid path cannot see
+    // them. Newly inserted replacements are also reconciled before pagination.
+    //
+    // When the rowid cursor is NOT active (push path, timestamp-fallback path),
+    // `use_unclipped_source = false`: source is fetched CLIPPED. With clipped
+    // source, a duration-only edit has the same identity as the dest copy, so
+    // the timestamp-based heartbeat path naturally extends the destination
+    // duration. More importantly, an edit that changes BOTH duration AND data
+    // produces a source event whose clipped identity matches the dest copy —
+    // the data mismatch triggers the replacement insert + stale delete here,
+    // and the tail portion (from resume onward) is picked up by the incremental
+    // timestamp path. Without clipping, the identity mismatch would leave the
+    // stale dest row in place and the heartbeat would insert only the tail,
+    // keeping the old data in the head portion (ActivityWatch/aw-server-rust#789).
+    //
+    // Dest is fetched with clipping (get_events): dest-latest ends exactly at
+    // `resume`, so that clip is a no-op on its identity.
+    //
+    // Do not also cap by count — a newest-first cap silently skips older
+    // in-window edits.
     //
     // Datastore errors return rather than unwrap: a panic here aborts the
     // whole pass (and on Android, the JNI frame). The per-bucket skip in
     // ActivityWatch/aw-server-rust#697 then drops this bucket, not the daemon.
-    let source_events = ds_from.get_events(
-        bucket_from.id.as_str(),
-        Some(lookback_start),
-        Some(resume),
-        None,
-    )?;
-    let dest_events = ds_to.get_events(
-        bucket_to.id.as_str(),
-        Some(lookback_start),
-        Some(resume),
-        None,
-    )?;
+    let source_events = if use_unclipped_source {
+        ds_from.get_events_unclipped(
+            bucket_from.id.as_str(),
+            Some(lookback_start),
+            Some(resume),
+            None,
+        )?
+    } else {
+        ds_from.get_events(
+            bucket_from.id.as_str(),
+            Some(lookback_start),
+            Some(resume),
+            None,
+        )?
+    };
+    let mut originals = Originals::default();
+    let source_events = originals.project(filter, &bucket_to.id, source_events)?;
+    // Unclipped dest matches unclipped source for in-place heartbeat
+    // refresh: a long AFK/window event that started before lookback_start
+    // still has its original timestamp. Clipping would shift dest to
+    // lookback_start and miss the duration update.
+    let mut dest_events = if use_unclipped_source {
+        ds_to.get_events_unclipped(
+            bucket_to.id.as_str(),
+            Some(lookback_start),
+            Some(resume),
+            None,
+        )?
+    } else {
+        ds_to.get_events(
+            bucket_to.id.as_str(),
+            Some(lookback_start),
+            Some(resume),
+            None,
+        )?
+    };
+
+    if use_unclipped_source {
+        let mut existing: HashSet<_> = dest_events
+            .iter()
+            .map(|e| (e.timestamp, e.duration, e.data.clone()))
+            .collect();
+        let mut retired = HashSet::new();
+        let mut source_groups: HashMap<SourceFingerprint, Vec<&Event>> = HashMap::new();
+        for src in &source_events {
+            source_groups
+                .entry((src.timestamp, src.data.clone()))
+                .or_default()
+                .push(src);
+        }
+        let mut dest_groups: HashMap<SourceFingerprint, Vec<usize>> = HashMap::new();
+        for (index, dst) in dest_events.iter().enumerate() {
+            dest_groups
+                .entry((dst.timestamp, dst.data.clone()))
+                .or_default()
+                .push(index);
+        }
+        // Heartbeats keep their rowids. Match unchanged siblings first; only
+        // one remaining source row can identify a duration edit unambiguously.
+        // Index both sides once instead of rescanning the entire window per row.
+        for (key, srcs) in source_groups {
+            let mut remaining = HashMap::new();
+            for src in &srcs {
+                *remaining.entry(src.duration).or_insert(0usize) += 1;
+            }
+            let mut unmatched = Vec::new();
+            for &index in dest_groups.get(&key).into_iter().flatten() {
+                let count = remaining.entry(dest_events[index].duration).or_default();
+                if *count > 0 {
+                    *count -= 1;
+                } else {
+                    unmatched.push(index);
+                }
+            }
+            let mut missing = Vec::new();
+            for src in &srcs {
+                let count = remaining.get_mut(&src.duration).unwrap();
+                if *count > 0 {
+                    *count -= 1;
+                    missing.push(src);
+                }
+            }
+            let src = if srcs.len() == 1 {
+                srcs[0]
+            } else if missing.len() == 1 {
+                *missing[0]
+            } else {
+                continue;
+            };
+
+            let mut replacement_needed = !missing.is_empty();
+            // Overlap the lookback window. A ten-day AFK event starts before
+            // lookback_start; skipping on start time leaves heartbeat
+            // extensions stale forever because the rowid path never re-fetches
+            // the same id.
+            // A zero-duration destination heartbeat starts exactly at
+            // resume. Extending it in place does not advance its rowid.
+            if src.timestamp > resume || src.timestamp + src.duration <= lookback_start {
+                continue;
+            }
+            for index in unmatched {
+                let dst = &mut dest_events[index];
+                if dst.duration != src.duration {
+                    let Some(id) = dst.id else { continue };
+                    if retired.contains(&id) {
+                        continue;
+                    }
+                    let stored = ds_to.get_stored_event(bucket_to.id.as_str(), id)?;
+                    if !stored.is_some_and(|e| {
+                        e.timestamp == dst.timestamp
+                            && e.duration == dst.duration
+                            && e.data == dst.data
+                    }) {
+                        continue;
+                    }
+                    let fingerprint = (src.timestamp, src.duration, src.data.clone());
+                    if replacement_needed || !existing.contains(&fingerprint) {
+                        let replacement = originals.for_insert(src.clone());
+                        ds_to.insert_events(bucket_to.id.as_str(), vec![replacement])?;
+                        count_delta += 1;
+                        existing.insert(fingerprint);
+                        replacement_needed = false;
+                    }
+                    let mut remove = if dst.timestamp + dst.duration < resume {
+                        legacy_tail_ids(ds_from, ds_to, bucket_from, bucket_to, filter, dst, src)?
+                    } else {
+                        Vec::new()
+                    };
+                    retired.extend(remove.iter().copied());
+                    remove.push(id);
+                    count_delta -= remove.len() as i64;
+                    ds_to.delete_events_by_id(bucket_to.id.as_str(), remove)?;
+                    dst.duration = src.duration;
+                }
+            }
+        }
+        dest_events.retain(|e| !e.id.is_some_and(|id| retired.contains(&id)));
+    }
 
     let mut dest_by_identity: HashMap<(DateTime<Utc>, i64), Vec<Event>> = HashMap::new();
     for event in dest_events {
@@ -1010,6 +1479,12 @@ fn reconcile_updated_events(
     }
 
     let mut src_by_identity: HashMap<(DateTime<Utc>, i64), Vec<Event>> = HashMap::new();
+    // (timestamp, data) set across ALL source events in the window.  Used below
+    // to protect dest events that are clipped copies of a longer source event:
+    // if the source still has an event with the same (timestamp, data) (any
+    // duration), the dest copy is not stale — only its end_time differs.
+    let mut source_ts_data: HashSet<(DateTime<Utc>, serde_json::Map<String, serde_json::Value>)> =
+        HashSet::new();
     for src in source_events {
         // Skip events that start at/after the dest cursor; the incremental
         // copy owns those. Do not use end>resume: the dest-latest event starts
@@ -1017,6 +1492,7 @@ fn reconcile_updated_events(
         if src.timestamp < lookback_start || src.timestamp >= resume {
             continue;
         }
+        source_ts_data.insert((src.timestamp, src.data.clone()));
         src_by_identity
             .entry(event_identity(&src))
             .or_default()
@@ -1028,39 +1504,121 @@ fn reconcile_updated_events(
             Some(dsts) if !dsts.is_empty() => dsts,
             _ => continue,
         };
+        // Every source row in a group that exists on dest ends up on dest:
+        // either it already matches or it is inserted below.
+        on_dest.extend(srcs.iter().filter_map(|src| src.id));
         let mut to_insert = Vec::new();
+        let mut matched = Vec::new();
         for src in srcs {
             if let Some(idx) = dsts.iter().position(|dst| dst.data == src.data) {
                 // Still present on dest — keep it, including same-identity
                 // siblings a later source row must not treat as stale.
-                dsts.remove(idx);
+                let keep = dsts.remove(idx);
+                if !dsts.is_empty() {
+                    matched.push(keep);
+                }
             } else {
                 to_insert.push(src);
             }
         }
-        if to_insert.is_empty() && dsts.is_empty() {
+        let ts = identity.0;
+        let mut stale = Vec::new();
+        for dst in dsts {
+            let Some(id) = dst.id else { continue };
+            if !source_ts_data.contains(&(ts, dst.data.clone())) {
+                stale.push(id);
+                continue;
+            }
+            // Same start and data may be a clipped copy of a longer event.
+            // Only remove a surplus copy when both stored rows really match
+            // the full identity. Range results alone can look identical.
+            let Some(kept_id) = matched
+                .iter()
+                .find(|e| e.data == dst.data)
+                .and_then(|e| e.id)
+            else {
+                continue;
+            };
+            let exact = |event_id| -> Result<bool, String> {
+                Ok(ds_to
+                    .get_stored_event(&bucket_to.id, event_id)?
+                    .is_some_and(|e| event_identity(&e) == identity && e.data == dst.data))
+            };
+            if id != kept_id && exact(kept_id)? && exact(id)? {
+                stale.push(id);
+            }
+        }
+        if stale.is_empty() && to_insert.is_empty() {
             continue;
         }
-        let ts = identity.0;
         // Insert before delete so a crash cannot drop the row. A later pass
         // sees matching data, skips insert, and still removes remaining stale ids.
         if !to_insert.is_empty() {
             let replacements: Vec<Event> = to_insert
                 .into_iter()
-                .map(|mut src| {
-                    src.id = None;
-                    src
-                })
+                .map(|src| originals.for_insert(src))
                 .collect();
+            count_delta += replacements.len() as i64;
             ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
         }
-        let stale: Vec<i64> = dsts.into_iter().filter_map(|dst| dst.id).collect();
         if !stale.is_empty() {
+            count_delta -= stale.len() as i64;
             ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
         }
         info!("   ~ Reconciled edited event at {:?}", ts);
     }
-    Ok(())
+    Ok((on_dest, count_delta))
+}
+
+/// (start, data) fingerprint of a source event, used to decide whether a
+/// destination row is still represented in the source at its timestamp.
+///
+/// end_time is deliberately excluded: a destination copy may carry an end_time
+/// that was clipped by a previous timestamp-path sync, while the source still
+/// holds the same event with its true (longer) end_time.  Comparing on end_time
+/// would falsely mark the dest row as stale and delete it even though the source
+/// still has an event with the same start and data.
+///
+/// Duration-only edits (same timestamp+data, new duration) are detected separately
+/// via the chunk: if the chunk contains an event with the same (timestamp, data) as
+/// a dest row but a different end_time, the dest copy is a replacement target.
+/// See the stale-row loop below.
+type SourceFingerprint = (
+    chrono::DateTime<chrono::Utc>,
+    serde_json::Map<String, serde_json::Value>,
+);
+/// Replay-dedup key for the rowid cursor path: a replayed source row is
+/// byte-identical to its destination copy, so the full stored interval plus
+/// data identifies it without dropping distinct events that share only the
+/// end time and data.
+type ReplayFingerprint = (
+    DateTime<Utc>,
+    DateTime<Utc>,
+    serde_json::Map<String, serde_json::Value>,
+);
+
+fn consume_copy(counts: &mut HashMap<ReplayFingerprint, usize>, key: &ReplayFingerprint) -> bool {
+    if let Some(n) = counts.get_mut(key).filter(|n| **n > 0) {
+        *n -= 1;
+        return true;
+    }
+    false
+}
+
+/// Rowid pages follow insertion order: one backfill can be months away
+/// from the rest of the page. Batch nearby starts, never the gap between
+/// distant groups. Each start belongs to exactly one inclusive window.
+fn rowid_probe_windows(starts: &HashSet<DateTime<Utc>>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut sorted: Vec<_> = starts.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut windows = Vec::new();
+    let mut remaining = sorted.as_slice();
+    while let Some(&first) = remaining.first() {
+        let n = remaining.partition_point(|&ts| ts - first <= Duration::hours(1));
+        windows.push((first, remaining[n - 1]));
+        remaining = &remaining[n..];
+    }
+    windows
 }
 
 /// Syncs a single bucket from one datastore to another
@@ -1070,6 +1628,8 @@ fn sync_one(
     bucket_from: Bucket,
     bucket_to: Bucket,
     sync_spec: &SyncSpec,
+    cursor_ds: Option<&Datastore>,
+    src_device_id: Option<&str>,
 ) -> Result<BucketReport, String> {
     let eventcount_to_old = ds_to.get_event_count(bucket_to.id.as_str())?;
     info!(" ⟳  Syncing bucket '{}'", bucket_to.id);
@@ -1093,7 +1653,354 @@ fn sync_one(
         info!("   + Starting from beginning");
     }
 
-    reconcile_updated_events(ds_from, ds_to, &bucket_from, &bucket_to, resume_sync_at)?;
+    // A nonempty destination without a checkpoint may predate the cursor.
+    // Its newest timestamp proves nothing about older backfills. Replay from
+    // zero with the same bounded pages and multiplicity checks as a retry.
+    let source_max = if cursor_ds.is_some() && src_device_id.is_some() {
+        ds_from.get_max_event_rowid(&bucket_from.id).transpose()?
+    } else {
+        None
+    };
+    let cursor_ctx = if let (Some(ck_did), Some(cds), Some(max_rowid)) =
+        (src_device_id, cursor_ds, source_max)
+    {
+        let base_key = cursor_key(ck_did, &bucket_from.id);
+        // A checkpoint for a restricted range cannot certify older history.
+        // Encode the pair rather than concatenating an unescaped suffix onto
+        // a user-controlled bucket id. Unrestricted keys remain compatible.
+        let ck = match sync_spec.start {
+            Some(start) => serde_json::to_string(&(base_key, start)).map_err(|e| e.to_string())?,
+            None => base_key,
+        };
+        let cursor = load_rowid_cursor(cds, &ck)?;
+        let mut stored_rowid = 0;
+        if let Some(saved) = cursor {
+            if saved.source_rowid > max_rowid
+                || saved.destination_count > eventcount_to_old
+                || (eventcount_to_old == 0 && saved.source_rowid > 0)
+            {
+                warn!(
+                    "Source or destination for '{}' moved backwards; replaying from the beginning",
+                    bucket_from.id
+                );
+                // Make the reset sticky before the first write. A crash during
+                // replay can otherwise leave enough rows to mask the rollback.
+                persist_rowid_cursor(ds_to, cds, &ck, 0, eventcount_to_old, &bucket_from.id)?;
+            } else {
+                stored_rowid = saved.source_rowid;
+            }
+        } else if eventcount_to_old == 0 && max_rowid > 0 {
+            // Explicitly mark the start of a fresh import before writing.
+            persist_rowid_cursor(ds_to, cds, &ck, 0, 0, &bucket_from.id)?;
+        }
+        Some((cds, ck, stored_rowid))
+    } else {
+        None
+    };
+
+    let use_unclipped_source = cursor_ctx.is_some();
+    let filter = if use_unclipped_source {
+        ds_to.pull_privacy_filter()?
+    } else {
+        None
+    };
+    let filter = filter.as_ref();
+    let (reconciled, count_delta) = reconcile_updated_events(
+        ds_from,
+        ds_to,
+        &bucket_from,
+        &bucket_to,
+        resume_sync_at,
+        use_unclipped_source,
+        filter,
+    )?;
+
+    // ── Rowid cursor fast path ──────────────────────────────────────────────
+    // When the source is a file-based Datastore and a cursor_ds is provided,
+    // resume from the last persisted source rowid instead of the destination's
+    // newest timestamp.  This catches late-arriving events (backfills, retroactive
+    // edits) that have old timestamps but newer rowids, which the
+    // destination-as-marker path permanently misses (#696).
+    //
+    // HTTP sources and destinations without durable cursors still use timestamps.
+    // A rowid range can span newer rows belonging to other buckets. Avoid
+    // scanning that suffix on every pull of a quiet bucket, or after the last page.
+    let read_page = |since| {
+        if source_max == Some(since) {
+            Some(Ok((Vec::new(), since)))
+        } else {
+            ds_from.get_events_since_rowid(&bucket_from.id, since, Some(BATCH_SIZE as u64))
+        }
+    };
+    if let Some((cds, ck, stored_rowid)) = cursor_ctx {
+        if let Some(first_result) = read_page(stored_rowid) {
+            // Track writes for intermediate checkpoints without counting the
+            // entire destination per page. Use its actual final count below.
+            let mut destination_count = eventcount_to_old + count_delta;
+            let (first_batch, first_scanned) = first_result.map_err(|e| {
+                format!(
+                    "get_events_since_rowid failed for '{}': {e}",
+                    bucket_from.id
+                )
+            })?;
+            let mut current_batch = first_batch;
+            // max_rowid tracks the highest rowid scanned (including corrupt rows)
+            // so the cursor always advances past damaged rows and never stalls.
+            let mut max_rowid = first_scanned;
+            let mut events_sent = 0usize;
+            let mut previous_scanned = stored_rowid;
+            loop {
+                if max_rowid <= previous_scanned {
+                    break;
+                }
+                // A short parsed page can still be a full scanned page containing
+                // corrupt rows. Keep fetching while the scanned cursor advances;
+                // one empty query is cheaper than silently delaying valid rows.
+                let page_start = previous_scanned;
+                previous_scanned = max_rowid;
+                // P4: Honour sync_spec.start: skip events that end before the
+                // requested start date.  Overlap semantics match the timestamp
+                // path, so an event crossing the start boundary is kept.  The
+                // cursor still advances past skipped rows (max_rowid already set
+                // above) so they are not re-fetched on subsequent passes.
+                // Reconciled rows still need stale-copy probes at their starts;
+                // only their insertion is skipped below.
+                let chunk: Vec<Event> = current_batch
+                    .into_iter()
+                    .filter(|e| {
+                        sync_spec
+                            .start
+                            .is_none_or(|start| e.timestamp + e.duration >= start)
+                    })
+                    .collect();
+                // A dropped replacement still invalidates its old destination
+                // copy. Keep its timestamp for stale-row probes even though
+                // the row itself must never be inserted or used for replay dedup.
+                let ts_set: HashSet<DateTime<Utc>> = chunk.iter().map(|e| e.timestamp).collect();
+                let chunk = chunk
+                    .into_iter()
+                    .filter(|e| e.id.is_none_or(|id| !reconciled.contains(&id)))
+                    .collect();
+                let mut originals = Originals::default();
+                let chunk = originals.project(filter, &bucket_to.id, chunk)?;
+                // Edits are delete+insert in the source: the replacement row
+                // usually keeps the original timestamp. reconcile_updated_events
+                // only sees the EDIT_RECONCILE_LOOKBACK window and matches on
+                // (timestamp, duration) identity, so a stale dest row survives
+                // its replacement when the edited event is older than the
+                // lookback window, or when the edit changed the duration (the
+                // new row's identity no longer matches the dest row). Probe dest
+                // for rows starting at a chunk timestamp holding different data
+                // and delete only verified stale copies after inserting the replacement.
+                // Replay dedup: a crash between insert_events and the cursor
+                // persist replays this page on the next pull. A destination
+                // occurrence can suppress only one incoming copy, and only
+                // if it isn't already accounted for by an earlier page.
+                let mut replay_copies: HashMap<ReplayFingerprint, usize> = HashMap::new();
+                let mut stale: Vec<i64> = Vec::new();
+                if !ts_set.is_empty() {
+                    let chunk_ts_data: HashSet<_> = chunk
+                        .iter()
+                        .map(|e| (e.timestamp, e.data.clone()))
+                        .collect();
+                    let chunk_fps: HashSet<ReplayFingerprint> = chunk
+                        .iter()
+                        .map(|e| (e.timestamp, e.timestamp + e.duration, e.data.clone()))
+                        .collect();
+                    for (min, max) in rowid_probe_windows(&ts_set) {
+                        // Pad both edges. A peer ignoring unclipped=true can
+                        // otherwise shift an overlapping event onto min.
+                        let start = min - Duration::seconds(1);
+                        let end = max + Duration::seconds(1);
+                        let near = ds_to.get_events_unclipped(
+                            bucket_to.id.as_str(),
+                            Some(start),
+                            Some(end),
+                            None,
+                        )?;
+                        // Reconcile against the SOURCE, not against the chunk:
+                        // "some chunk event at this timestamp differs" cannot
+                        // distinguish an edit (old row deleted from source,
+                        // replacement inserted) from legitimate distinct events
+                        // sharing a timestamp (deleting the dest copy would be
+                        // data loss). A dest row is stale only if the source
+                        // currently has NO event with the same (end_time, data)
+                        // at that timestamp. Source rows below the cursor are
+                        // still returned by this window query, so untouched
+                        // coexisting events are never deleted.
+                        let source_near = ds_from.get_events_unclipped(
+                            bucket_from.id.as_str(),
+                            Some(start),
+                            Some(end),
+                            None,
+                        )?;
+                        // Keep every live fingerprint for duration checks, but
+                        // count only copies already covered by the cursor.
+                        let mut source_prefix: HashMap<ReplayFingerprint, usize> = HashMap::new();
+                        let mut source_fps: HashSet<SourceFingerprint> = HashSet::new();
+                        let source_near = match filter {
+                            Some(engine) => engine.filter_events(&bucket_to.id, source_near),
+                            None => source_near,
+                        };
+                        for e in source_near {
+                            if !ts_set.contains(&e.timestamp) {
+                                continue;
+                            }
+                            let fp = (e.timestamp, e.timestamp + e.duration, e.data.clone());
+                            let n = source_prefix.entry(fp).or_default();
+                            if e.id.is_some_and(|id| id <= page_start) {
+                                *n += 1;
+                            }
+                            source_fps.insert((e.timestamp, e.data));
+                        }
+                        // Duration-only replacement detection: if the chunk has an
+                        // event at (timestamp, data) but a different end_time than a
+                        // dest row, that dest row is a stale copy of the old duration.
+                        // The original source row was deleted and re-inserted with the
+                        // new duration (new rowid in the chunk), so source_fps still
+                        // contains the (timestamp, data) key and cannot detect this.
+                        for mut d in near {
+                            // A long event can overlap several windows. Only
+                            // its own window may deduplicate or replace it.
+                            if d.timestamp < min
+                                || d.timestamp > max
+                                || !ts_set.contains(&d.timestamp)
+                            {
+                                continue;
+                            }
+                            // A clipped tail would look like a different
+                            // duration and cause a duplicate on replay.
+                            if d.timestamp + d.duration == end {
+                                if let Some(id) = d.id {
+                                    if let Some(stored) =
+                                        ds_to.get_stored_event(&bucket_to.id, id)?
+                                    {
+                                        if stored.timestamp != d.timestamp {
+                                            continue;
+                                        }
+                                        d = stored;
+                                    }
+                                }
+                            }
+                            let dest_fp = (d.timestamp, d.timestamp + d.duration, d.data.clone());
+                            if chunk_fps.contains(&dest_fp) {
+                                if !consume_copy(&mut source_prefix, &dest_fp) {
+                                    *replay_copies.entry(dest_fp).or_default() += 1;
+                                }
+                                continue;
+                            }
+                            let Some(id) = d.id else { continue };
+                            let in_source = source_fps.contains(&(d.timestamp, d.data.clone()));
+                            // Chunk has same (timestamp, data) but different end_time →
+                            // this is a duration-only replacement, not just a coexisting
+                            // event. Unless the source still holds the dest row's exact
+                            // interval: then the chunk event is a distinct sibling that
+                            // only shares (timestamp, data), and the dest copy is live.
+                            let chunk_replaces = chunk_ts_data
+                                .contains(&(d.timestamp, d.data.clone()))
+                                && !source_prefix.contains_key(&dest_fp);
+                            if !in_source || chunk_replaces {
+                                // Older HTTP servers ignore unclipped=true. A
+                                // range-clipped row must never authorize deletion
+                                // of the full stored event behind the same id.
+                                let stored = ds_to.get_stored_event(bucket_to.id.as_str(), id)?;
+                                if stored.is_some_and(|e| {
+                                    (e.timestamp, e.timestamp + e.duration, e.data) == dest_fp
+                                }) {
+                                    if chunk_replaces {
+                                        if let Some(full) = chunk.iter().find(|e| {
+                                            e.timestamp == d.timestamp
+                                                && e.data == d.data
+                                                && e.duration > d.duration
+                                        }) {
+                                            stale.extend(legacy_tail_ids(
+                                                ds_from,
+                                                ds_to,
+                                                &bucket_from,
+                                                &bucket_to,
+                                                filter,
+                                                &d,
+                                                full,
+                                            )?);
+                                        }
+                                    }
+                                    stale.push(id);
+                                } else {
+                                    warn!("Skipping stale deletion of event {id}: unclipped identity not verified");
+                                }
+                            }
+                        }
+                    }
+                }
+                let to_insert: Vec<Event> = chunk
+                    .into_iter()
+                    .filter(|e| {
+                        let fp = (e.timestamp, e.timestamp + e.duration, e.data.clone());
+                        !consume_copy(&mut replay_copies, &fp)
+                    })
+                    .map(|e| originals.for_insert(e))
+                    .collect();
+                events_sent += to_insert.len();
+                destination_count += to_insert.len() as i64;
+                for batch in to_insert.chunks(BATCH_SIZE) {
+                    ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
+                }
+                // Never remove an old copy before committing its replacement.
+                if !stale.is_empty() {
+                    let mut seen = HashSet::new();
+                    stale.retain(|id| seen.insert(*id));
+                    destination_count -= stale.len() as i64;
+                    ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
+                }
+                if source_max == Some(max_rowid) {
+                    // The last page is committed below with the measured count.
+                    break;
+                }
+                // Persist after dest flush so a crash cannot advance the
+                // cursor past events the dest worker has not committed.
+                // Replay dedup still covers insert-then-crash-before-cursor.
+                persist_rowid_cursor(
+                    ds_to,
+                    cds,
+                    &ck,
+                    max_rowid,
+                    destination_count,
+                    &bucket_from.id,
+                )?;
+                let (next_batch, next_scanned) = read_page(max_rowid)
+                    .unwrap_or_else(|| Ok((vec![], max_rowid)))
+                    .map_err(|e| {
+                        format!(
+                            "get_events_since_rowid (page) failed for '{}': {e}",
+                            bucket_from.id
+                        )
+                    })?;
+                max_rowid = next_scanned;
+                current_batch = next_batch;
+            }
+            let eventcount_to_new = ds_to.get_event_count(bucket_to.id.as_str())?;
+            persist_rowid_cursor(
+                ds_to,
+                cds,
+                &ck,
+                max_rowid,
+                eventcount_to_new,
+                &bucket_from.id,
+            )?;
+            let new_events_count = eventcount_to_new - eventcount_to_old;
+            if new_events_count > 0 {
+                info!("  = Synced {} new events (rowid cursor)", events_sent);
+            } else {
+                info!("  ✓ Already up to date (rowid cursor)!");
+            }
+            return Ok(BucketReport {
+                bucket_id: bucket_to.id,
+                events_new: new_events_count,
+                resumed_at: resume_sync_at,
+            });
+        }
+    }
+    // ── End rowid cursor fast path; fall through to timestamp-based path ────
 
     // Build a fingerprint set of events already at the tail of the destination, to dedup
     // the source fetch against events that overlap the resume boundary. The source fetch
@@ -1805,8 +2712,15 @@ mod peer_isolation_tests {
         let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> =
             vec![(&db_a, &broken), (&db_b, &healthy)];
         let mut report = dummy_report();
-        pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report, false)
-            .expect("partial failure must be Ok");
+        pull_from_remotes(
+            &remotes,
+            &dest,
+            &SyncSpec::default(),
+            &mut report,
+            false,
+            None,
+        )
+        .expect("partial failure must be Ok");
 
         let dest_buckets = dest.get_buckets().unwrap();
         assert!(
@@ -1830,8 +2744,15 @@ mod peer_isolation_tests {
         let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> =
             vec![(&db_a, &broken_a), (&db_b, &broken_b)];
         let mut report = dummy_report();
-        let err = pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report, false)
-            .expect_err("total failure must be Err");
+        let err = pull_from_remotes(
+            &remotes,
+            &dest,
+            &SyncSpec::default(),
+            &mut report,
+            false,
+            None,
+        )
+        .expect_err("total failure must be Err");
         assert!(
             err.contains("all 2 peers failed"),
             "error should report total failure, got: {err}"
@@ -2024,8 +2945,15 @@ mod peer_isolation_tests {
             .iter()
             .map(|(db, ds)| (db, ds as &dyn AccessMethod))
             .collect();
-        pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report, false)
-            .expect("pull from v4 peer must succeed");
+        pull_from_remotes(
+            &remotes,
+            &dest,
+            &SyncSpec::default(),
+            &mut report,
+            false,
+            None,
+        )
+        .expect("pull from v4 peer must succeed");
         let events = dest
             .get_events(
                 "aw-watcher-window_host-v4-synced-from-host-v4",
@@ -2309,3 +3237,2410 @@ mod daemon_peer_discovery_tests {
         let _ = fs::remove_dir_all(&sync_root);
     }
 }
+
+#[cfg(test)]
+mod rowid_cursor_tests {
+    //! Tests for the per-source rowid cursor introduced in #696.
+    //!
+    //! These tests live here (not in `tests/sync.rs`) to access the private
+    //! `sync_datastores_with_cursor` function.  The integration test file uses
+    //! only the public `sync_datastores` API, which does not thread cursor
+    //! state (cursor support is only available on the `sync_run` pull path).
+
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    #[test]
+    fn corrupt_cursor_store_is_rejected_before_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cursors.db");
+        fs::write(&path, b"not a sqlite database").unwrap();
+        match open_or_create_cursor_ds(&path) {
+            Ok(ds) => {
+                ds.close();
+                panic!("a broken cursor store must trigger timestamp fallback");
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[test]
+    fn get_stored_event_missing_event_is_none_not_error() {
+        // Regression: a missing event must come back as Ok(None) per the
+        // AccessMethod contract, not Err(NoSuchEvent) — reconcile callers use
+        // `?` and an error would abort the whole bucket pull.
+        let ds = Datastore::new_in_memory(false);
+        ds.create_bucket(&make_bucket("missing-event", "dev"))
+            .unwrap();
+        let stored = AccessMethod::get_stored_event(&ds, "missing-event", 12345).unwrap();
+        assert!(stored.is_none());
+    }
+
+    fn make_bucket(id: &str, hostname: &str) -> Bucket {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "type": "test",
+            "hostname": hostname,
+            "client": "test"
+        }))
+        .unwrap()
+    }
+
+    fn make_event(ts_offset_secs: i64) -> Event {
+        let ts = Utc::now() - Duration::seconds(3600) + Duration::seconds(ts_offset_secs);
+        serde_json::from_value(serde_json::json!({
+            "timestamp": ts.to_rfc3339(),
+            "duration": 1,
+            "data": {"seq": ts_offset_secs}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn different_destination_servers_do_not_share_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let first = AwClient::new("localhost", 5600, "test").unwrap();
+        let second = AwClient::new("localhost", 5667, "test").unwrap();
+        let path_for = |client: &AwClient| {
+            // Mirror the production path selection, relocating only the local state dir.
+            let path =
+                cursor_store_path_for_destination(root.path(), client, "same-device").unwrap();
+            local.path().join(path.file_name().unwrap())
+        };
+        let first_path = path_for(&first);
+        let second_path = path_for(&second);
+        let source = Datastore::new_in_memory(false);
+        let destination_a = Datastore::new_in_memory(false);
+        let destination_b = Datastore::new_in_memory(false);
+        let bucket = "destination-scope";
+        let device = "peer";
+        let dest_id = "destination-scope-synced-from-peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        // Both destinations have the same count and newest event, but B lacks
+        // an old backfill outside reconciliation. A's checkpoint cannot prove
+        // anything about B, even when both servers report the same device id.
+        let old = make_event(-30 * 24 * 3600);
+        let newest = make_event(200);
+        source
+            .insert_events(bucket, &[old, newest.clone()])
+            .unwrap();
+        destination_b
+            .create_bucket(&make_bucket(dest_id, device))
+            .unwrap();
+        destination_b
+            .insert_events(dest_id, &[make_event(-29 * 24 * 3600), newest])
+            .unwrap();
+        for (destination, path) in [
+            (&destination_a, &first_path),
+            (&destination_b, &second_path),
+        ] {
+            let cursors = open_or_create_cursor_ds(path).unwrap();
+            sync_datastores_with_cursor(
+                &source,
+                destination,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap();
+            cursors.close();
+        }
+        let events = destination_b.get_events(dest_id, None, None, None).unwrap();
+        assert!(
+            events.iter().any(|e| e.data["seq"] == -30 * 24 * 3600),
+            "a second destination must replay the old source row: {events:?}"
+        );
+        assert_ne!(first_path, second_path);
+        assert_eq!(path_for(&first), first_path);
+        assert_eq!(
+            cursor_store_path_for_destination(&root.path().join("."), &first, "same-device")
+                .unwrap(),
+            cursor_store_path_for_destination(root.path(), &first, "same-device").unwrap()
+        );
+        let other_host = AwClient::new("127.0.0.2", 5600, "test").unwrap();
+        assert_ne!(path_for(&other_host), first_path);
+        assert_ne!(
+            cursor_store_path_for_destination(root.path(), &first, "other-device").unwrap(),
+            cursor_store_path_for_destination(root.path(), &first, "same-device").unwrap()
+        );
+        source.close();
+        destination_a.close();
+        destination_b.close();
+    }
+
+    #[test]
+    fn broadening_start_date_replays_previously_excluded_history() {
+        let source = Datastore::new_in_memory(false);
+        let destination = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        let bucket = "start-scope";
+        let device = "peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        let old = make_event(-30 * 24 * 3600);
+        let newest = make_event(200);
+        source
+            .insert_events(bucket, &[old.clone(), newest.clone()])
+            .unwrap();
+        for start in [Some(newest.timestamp), None] {
+            sync_datastores_with_cursor(
+                &source,
+                &destination,
+                false,
+                None,
+                &SyncSpec {
+                    start,
+                    ..SyncSpec::default()
+                },
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap();
+        }
+        let dest_id = "start-scope-synced-from-peer";
+        let events = destination.get_events(dest_id, None, None, None).unwrap();
+        assert_eq!(
+            events.len(),
+            2,
+            "broadening the range must recover old rows: {events:?}"
+        );
+        assert!(events.iter().any(|e| e.timestamp == old.timestamp));
+        source.close();
+        destination.close();
+        cursors.close();
+    }
+
+    #[test]
+    fn restored_nonempty_destination_recovers_backfill_without_duplicates() {
+        let source = Datastore::new_in_memory(false);
+        let dest = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        let bucket = "restore";
+        let device = "peer";
+        let dest_id = "restore-synced-from-peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        let initial = [make_event(100), make_event(200)];
+        source.insert_events(bucket, &initial).unwrap();
+        let pull = |to: &Datastore| {
+            sync_datastores_with_cursor(
+                &source,
+                to,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap()
+        };
+        pull(&dest);
+
+        // The backup predates a page of late arrivals and a newer event.
+        // Merely resuming from the backup's newest timestamp would lose the former.
+        let mut more: Vec<_> = (0..BATCH_SIZE).map(|i| make_event(i as i64)).collect();
+        more.push(make_event(300));
+        source.insert_events(bucket, &more).unwrap();
+        pull(&dest);
+        let expected = dest.get_events(dest_id, None, None, None).unwrap();
+        assert_eq!(expected.len(), initial.len() + more.len());
+
+        // Restore only the destination, keeping the newer local cursor file.
+        let ck = cursor_key(device, bucket);
+        for legacy in [false, true] {
+            if legacy {
+                // Older builds stored the rowid alone, without the count.
+                let max_id = source.get_max_event_rowid(bucket).unwrap();
+                cursors
+                    .set_key_value_and_commit(&ck, &max_id.to_string())
+                    .unwrap();
+            }
+            let backup = Datastore::new_in_memory(false);
+            backup.create_bucket(&make_bucket(dest_id, device)).unwrap();
+            backup.insert_events(dest_id, &initial).unwrap();
+            for _ in 0..2 {
+                pull(&backup);
+                let restored = backup.get_events(dest_id, None, None, None).unwrap();
+                assert_eq!(restored, expected);
+                let saved = load_rowid_cursor(&cursors, &ck).unwrap().unwrap();
+                assert_eq!(saved.destination_count, expected.len() as i64);
+            }
+            backup.close();
+        }
+        source.close();
+        dest.close();
+        cursors.close();
+    }
+
+    #[test]
+    fn in_place_heartbeat_extension_reaches_destination() {
+        check_heartbeat_extension(5);
+    }
+
+    #[test]
+    fn zero_duration_heartbeat_at_resume_extends_in_place() {
+        check_heartbeat_extension(0);
+    }
+
+    fn check_heartbeat_extension(initial: i64) {
+        let source = Datastore::new_in_memory(false);
+        let dest = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        let bucket_id = "heartbeat";
+        let device = "heartbeat-device";
+        let dest_id = format!("{bucket_id}-synced-from-{device}");
+        source
+            .create_bucket(&make_bucket(bucket_id, device))
+            .unwrap();
+        let base = Utc::now() - Duration::seconds(3600);
+        let event = make_event_full(base, 0, initial, serde_json::json!({"app": "firefox"}));
+        source.insert_events(bucket_id, &[event.clone()]).unwrap();
+        let spec = SyncSpec::default();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &spec,
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap()
+        };
+        pull();
+        let before = source.get_events(bucket_id, None, None, None).unwrap()[0].id;
+        let heartbeat = make_event_full(
+            base,
+            initial,
+            60 - initial,
+            serde_json::json!({"app": "firefox"}),
+        );
+        source.heartbeat(bucket_id, heartbeat, 60.0).unwrap();
+        source.force_commit().unwrap();
+        let updated = source.get_events(bucket_id, None, None, None).unwrap();
+        assert_eq!(updated[0].id, before, "heartbeat must update in place");
+        assert_eq!(updated[0].duration, Duration::seconds(60));
+        pull();
+        let copied = dest.get_events(&dest_id, None, None, None).unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].duration, Duration::seconds(60));
+        pull();
+        assert_eq!(dest.get_event_count(&dest_id, None, None).unwrap(), 1);
+        source.close();
+        dest.close();
+        cursors.close();
+    }
+
+    #[test]
+    fn heartbeat_extension_preserves_same_timestamp_data_sibling() {
+        for sibling_duration in [5, 10] {
+            let source = Datastore::new_in_memory(false);
+            let dest = Datastore::new_in_memory(false);
+            let cursors = Datastore::new_in_memory(false);
+            let bucket = "heartbeat-siblings";
+            let device = "peer";
+            let dest_id = "heartbeat-siblings-synced-from-peer";
+            source.create_bucket(&make_bucket(bucket, device)).unwrap();
+            let base = Utc::now() - Duration::hours(1);
+            let data = serde_json::json!({"app": "firefox"});
+            source
+                .insert_events(
+                    bucket,
+                    &[
+                        make_event_full(base, 0, sibling_duration, data.clone()),
+                        make_event_full(base, 0, 10, data.clone()),
+                    ],
+                )
+                .unwrap();
+            let pull = || {
+                sync_datastores_with_cursor(
+                    &source,
+                    &dest,
+                    false,
+                    None,
+                    &SyncSpec::default(),
+                    Some(&cursors),
+                    Some(device),
+                )
+                .unwrap();
+            };
+            pull();
+            let before = source.get_max_event_rowid(bucket).unwrap();
+            source
+                .heartbeat(bucket, make_event_full(base, 10, 10, data), 60.0)
+                .unwrap();
+            assert_eq!(source.get_max_event_rowid(bucket).unwrap(), before);
+            let mut expected: Vec<_> = source
+                .get_events(bucket, None, None, None)
+                .unwrap()
+                .iter()
+                .map(|e| e.duration.num_seconds())
+                .collect();
+            expected.sort_unstable();
+            assert!(
+                expected.contains(&20),
+                "heartbeat must extend one source row"
+            );
+            for _ in 0..2 {
+                pull();
+                let mut durations: Vec<_> = dest
+                    .get_events(dest_id, None, None, None)
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.duration.num_seconds())
+                    .collect();
+                durations.sort_unstable();
+                assert_eq!(durations, expected);
+            }
+            source.close();
+            dest.close();
+            cursors.close();
+        }
+    }
+
+    #[test]
+    fn reconciled_replacement_still_retires_different_duration_copy() {
+        let source = Datastore::new_in_memory(false);
+        let dest = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        let bucket = "edited-siblings";
+        let device = "peer";
+        let dest_id = "edited-siblings-synced-from-peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        let base = Utc::now() - Duration::hours(1);
+        source
+            .insert_events(
+                bucket,
+                &[
+                    make_event_full(base, 0, 5, serde_json::json!({"title": "A"})),
+                    make_event_full(base, 0, 10, serde_json::json!({"title": "B"})),
+                ],
+            )
+            .unwrap();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap()
+        };
+        pull();
+        let old = source
+            .get_events(bucket, None, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.data["title"] == "A")
+            .unwrap();
+        source
+            .delete_events_by_id(bucket, vec![old.id.unwrap()])
+            .unwrap();
+        source
+            .insert_events(
+                bucket,
+                &[make_event_full(
+                    base,
+                    0,
+                    10,
+                    serde_json::json!({"title": "C"}),
+                )],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            pull();
+            let events = dest.get_events(dest_id, None, None, None).unwrap();
+            let mut titles: Vec<_> = events
+                .iter()
+                .map(|e| e.data["title"].as_str().unwrap())
+                .collect();
+            titles.sort_unstable();
+            assert_eq!(titles, vec!["B", "C"]);
+        }
+        source.close();
+        dest.close();
+        cursors.close();
+    }
+
+    #[test]
+    fn identical_zero_duration_occurrences_survive_incremental_pulls_and_replay() {
+        let source = Datastore::new_in_memory(false);
+        let dest = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        let bucket = "clicks";
+        let device = "peer";
+        let dest_id = "clicks-synced-from-peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        let event = make_event_full(Utc::now(), 0, 0, serde_json::json!({"key": "enter"}));
+        let pull = || {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap();
+            dest.get_event_count(dest_id, None, None).unwrap()
+        };
+        for expected in [1, 2] {
+            source
+                .insert_events(bucket, std::slice::from_ref(&event))
+                .unwrap();
+            assert_eq!(pull(), expected);
+        }
+        source
+            .insert_events(bucket, &vec![event; BATCH_SIZE + 1])
+            .unwrap();
+        let total = BATCH_SIZE as i64 + 3;
+        assert_eq!(pull(), total);
+        // Roll the local cursor back behind two pages of identical rows.
+        // A replay must account for prior pages, without inserting extras.
+        persist_rowid_cursor(&dest, &cursors, &cursor_key(device, bucket), 1, 1, bucket).unwrap();
+        assert_eq!(pull(), total);
+        assert_eq!(pull(), total);
+        source.close();
+        dest.close();
+        cursors.close();
+    }
+
+    #[derive(Debug)]
+    struct ClippingDestination(Datastore);
+
+    impl AccessMethod for ClippingDestination {
+        fn get_buckets(&self) -> Result<HashMap<String, Bucket>, String> {
+            AccessMethod::get_buckets(&self.0)
+        }
+        fn get_bucket(&self, id: &str) -> Result<Bucket, aw_datastore::DatastoreError> {
+            self.0.get_bucket(id)
+        }
+        fn create_bucket(&self, bucket: &Bucket) -> Result<(), aw_datastore::DatastoreError> {
+            AccessMethod::create_bucket(&self.0, bucket)
+        }
+        fn get_events(
+            &self,
+            id: &str,
+            start: Option<DateTime<Utc>>,
+            end: Option<DateTime<Utc>>,
+            limit: Option<u64>,
+        ) -> Result<Vec<Event>, String> {
+            if let (Some(start), Some(end)) = (start, end) {
+                assert!(end - start <= EDIT_RECONCILE_LOOKBACK, "unbounded probe");
+            }
+            AccessMethod::get_events(&self.0, id, start, end, limit)
+        }
+        fn insert_events(&self, id: &str, events: Vec<Event>) -> Result<(), String> {
+            AccessMethod::insert_events(&self.0, id, events)
+        }
+        fn get_event_count(&self, id: &str) -> Result<i64, String> {
+            AccessMethod::get_event_count(&self.0, id)
+        }
+        fn heartbeat(&self, id: &str, event: Event, duration: f64) -> Result<(), String> {
+            AccessMethod::heartbeat(&self.0, id, event, duration)
+        }
+        fn delete_events_by_id(&self, id: &str, ids: Vec<i64>) -> Result<(), String> {
+            AccessMethod::delete_events_by_id(&self.0, id, ids)
+        }
+        fn get_stored_event(&self, id: &str, event_id: i64) -> Result<Option<Event>, String> {
+            AccessMethod::get_stored_event(&self.0, id, event_id)
+        }
+        // Deliberately inherit get_events_unclipped: old HTTP servers ignore it.
+    }
+
+    #[test]
+    fn rowid_probes_batch_dense_starts_but_skip_distant_gaps() {
+        let now = Utc::now();
+        let old = now - Duration::days(30);
+        let mut starts: HashSet<_> = (0..=3600).map(|s| now + Duration::seconds(s)).collect();
+        starts.insert(old);
+        assert_eq!(
+            rowid_probe_windows(&starts),
+            vec![(old, old), (now, now + Duration::hours(1))]
+        );
+    }
+
+    #[test]
+    fn mixed_backfill_page_bounds_probes_and_replays_overlapping_events() {
+        let source = Datastore::new_in_memory(false);
+        let dest = ClippingDestination(Datastore::new_in_memory(false));
+        let cursors = Datastore::new_in_memory(false);
+        let bucket = "mixed";
+        let device = "peer";
+        let dest_id = "mixed-synced-from-peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        let base = Utc::now() - Duration::days(31);
+        let day = 86_400;
+        // The middle event crosses two probes. On replay, a clipping backend
+        // returns a fragment at each, neither of which is the stored event.
+        let events = [
+            make_event_full(base, 30 * day, 2, serde_json::json!({"n": 3})),
+            make_event_full(base, 0, 16 * day, serde_json::json!({"n": 1})),
+            make_event_full(base, 15 * day, 2, serde_json::json!({"n": 2})),
+        ];
+        source.insert_events(bucket, &events).unwrap();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap();
+        };
+        pull();
+        persist_rowid_cursor(&dest, &cursors, &cursor_key(device, bucket), 0, 0, bucket).unwrap();
+        pull();
+        assert_eq!(
+            dest.0.get_events(dest_id, None, None, None).unwrap(),
+            source.get_events(bucket, None, None, None).unwrap()
+        );
+        source.close();
+        dest.0.close();
+        cursors.close();
+    }
+
+    #[test]
+    fn clipping_destination_does_not_delete_overlapping_source_event() {
+        let source = Datastore::new_in_memory(false);
+        let dest = ClippingDestination(Datastore::new_in_memory(false));
+        let cursors = Datastore::new_in_memory(false);
+        let bucket_id = "clipping";
+        let device = "clip-device";
+        let dest_id = format!("{bucket_id}-synced-from-{device}");
+        source
+            .create_bucket(&make_bucket(bucket_id, device))
+            .unwrap();
+        let base = Utc::now() - Duration::seconds(3600);
+        source
+            .insert_events(
+                bucket_id,
+                &[
+                    make_event_full(base, 0, 100, serde_json::json!({"kind": "long"})),
+                    make_event_full(base, 200, 1, serde_json::json!({"kind": "tail"})),
+                ],
+            )
+            .unwrap();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap()
+        };
+        pull();
+        source
+            .insert_events(
+                bucket_id,
+                &[make_event_full(
+                    base,
+                    50,
+                    1,
+                    serde_json::json!({"kind": "backfill"}),
+                )],
+            )
+            .unwrap();
+        pull();
+        let copied = dest.0.get_events(&dest_id, None, None, None).unwrap();
+        assert!(
+            copied.iter().any(|e| e.data["kind"] == "long"
+                && e.timestamp == base
+                && e.duration == Duration::seconds(100)),
+            "clipped query results must not authorize deletion of a live row: {copied:?}"
+        );
+        assert_eq!(copied.len(), 3);
+        source.close();
+        dest.0.close();
+        cursors.close();
+    }
+
+    fn pull_past_corrupt_page(corrupt_count: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        let bucket_id = "corrupt-page";
+        let device = "corrupt-device";
+        let source = Datastore::new(path.to_string_lossy().into_owned(), false);
+        source
+            .create_bucket(&make_bucket(bucket_id, device))
+            .unwrap();
+        let events: Vec<_> = (0..=BATCH_SIZE)
+            .map(|i| make_event(i as i64 * 10))
+            .collect();
+        source.insert_events(bucket_id, &events).unwrap();
+        source.force_commit().unwrap();
+        source.close();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE events SET data = 'invalid json' WHERE id <= ?1",
+            [corrupt_count as i64],
+        )
+        .unwrap();
+        drop(conn);
+        let source = Datastore::new(path.to_string_lossy().into_owned(), false);
+        let dest = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        sync_datastores_with_cursor(
+            &source,
+            &dest,
+            false,
+            None,
+            &SyncSpec::default(),
+            Some(&cursors),
+            Some(device),
+        )
+        .unwrap();
+        let dest_id = format!("{bucket_id}-synced-from-{device}");
+        assert_eq!(
+            dest.get_event_count(&dest_id, None, None).unwrap(),
+            (BATCH_SIZE + 1 - corrupt_count) as i64,
+            "a corrupt page must not prevent later valid rows syncing in this pass"
+        );
+        assert_eq!(
+            load_rowid_cursor(&cursors, &cursor_key(device, bucket_id))
+                .unwrap()
+                .unwrap()
+                .source_rowid,
+            (BATCH_SIZE + 1) as i64
+        );
+        source.close();
+        dest.close();
+        cursors.close();
+    }
+
+    #[test]
+    fn partially_corrupt_page_does_not_end_pull() {
+        pull_past_corrupt_page(1);
+    }
+
+    #[test]
+    fn fully_corrupt_page_does_not_end_pull() {
+        pull_past_corrupt_page(BATCH_SIZE);
+    }
+
+    /// Core invariant: late-arriving events (old timestamps, new insertion order)
+    /// must reach the destination on the second pull.
+    ///
+    /// Timeline:
+    ///   1. Insert events T10, T20, T30 into source.
+    ///   2. Pull with cursor — establishes cursor at rowid 3 (3 events seen).
+    ///   3. Insert BACKFILL event T5 (timestamp OLDER than everything already
+    ///      synced) plus new event T40 into source.
+    ///   4. Pull again with the same cursor — cursor was at rowid 3, so both
+    ///      the backfill (rowid 4) and T40 (rowid 5) must be fetched.
+    ///
+    /// Without the rowid cursor, step 4 would use `resume_sync_at = T30+1s`
+    /// (dest newest end-time), and T5 would be permanently invisible.
+    #[test]
+    fn late_arriving_backfill_syncs_on_second_pull() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        // Cursor database lives in a temporary directory.
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-test-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        // Source bucket hostname must match what sync builds the dest bucket id from.
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+        ds_src.force_commit().unwrap();
+
+        // ── First batch: three events with well-separated timestamps ──────────
+        let batch1: Vec<Event> = [10i64, 20, 30].iter().map(|&s| make_event(s)).collect();
+        ds_src.insert_events(bucket_id, &batch1).unwrap();
+        ds_src.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+        let src_did = src_hostname;
+        sync_datastores_with_cursor(
+            &ds_src,
+            &ds_dest,
+            false,
+            None,
+            &spec,
+            Some(&cursor_ds),
+            Some(src_did),
+        )
+        .expect("first pull must succeed");
+
+        let after_first = ds_dest
+            .get_event_count(&dest_bucket_id, None, None)
+            .unwrap();
+        assert_eq!(
+            after_first, 3,
+            "first pull must import the 3 initial events"
+        );
+
+        // ── Backfill: insert T5 (OLDER timestamp) AND T40 (newer timestamp) ──
+        // T5 has an insertion-order rowid > 3, so the cursor catches it.
+        // Without cursor, `resume_sync_at = T30+1s` would miss T5 forever.
+        let backfill = make_event(5); // timestamp older than already-synced T10
+        let new_event = make_event(40); // timestamp newer than everything
+        ds_src
+            .insert_events(bucket_id, &[backfill, new_event])
+            .unwrap();
+        ds_src.force_commit().unwrap();
+
+        sync_datastores_with_cursor(
+            &ds_src,
+            &ds_dest,
+            false,
+            None,
+            &spec,
+            Some(&cursor_ds),
+            Some(src_did),
+        )
+        .expect("second pull must succeed");
+
+        let after_second = ds_dest
+            .get_event_count(&dest_bucket_id, None, None)
+            .unwrap();
+        assert_eq!(
+            after_second, 5,
+            "second pull must import both the backfill (T5) and the new event (T40); \
+             count was {after_second} (expected 5 = 3 initial + 2 new)"
+        );
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// Crash-replay safety: a pull that dies between inserting a page and
+    /// persisting the cursor leaves the cursor behind what was already
+    /// inserted. The next pull re-fetches those rows; the (end_time, data)
+    /// replay dedup must skip them instead of duplicating the destination.
+    ///
+    /// The replayed row here is a zero-duration event AT the resume boundary:
+    /// its timestamp >= resume_sync_at, so reconcile_updated_events (whose
+    /// window ends exclusively at resume) never matches it, and the stale-row
+    /// delete only fires on differing data. Without the (end_time, data) dedup
+    /// this pull re-inserts the row and the destination grows on every replay.
+    #[test]
+    fn replayed_rows_after_cursor_rollback_are_not_duplicated() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-replay-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+        ds_src.force_commit().unwrap();
+
+        let mut batch: Vec<Event> = [10i64, 20].iter().map(|&s| make_event(s)).collect();
+        // Zero-duration instant event at the newest position: its end-time is
+        // its timestamp, so it defines resume_sync_at exactly.
+        let ts = Utc::now() - Duration::seconds(3600) + Duration::seconds(30);
+        batch.push(
+            serde_json::from_value(serde_json::json!({
+                "timestamp": ts.to_rfc3339(),
+                "duration": 0,
+                "data": {"seq": 30}
+            }))
+            .unwrap(),
+        );
+        ds_src.insert_events(bucket_id, &batch).unwrap();
+        ds_src.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+        sync_datastores_with_cursor(
+            &ds_src,
+            &ds_dest,
+            false,
+            None,
+            &spec,
+            Some(&cursor_ds),
+            Some(src_hostname),
+        )
+        .expect("first pull must succeed");
+        assert_eq!(
+            ds_dest
+                .get_event_count(&dest_bucket_id, None, None)
+                .unwrap(),
+            3
+        );
+
+        // Simulate the crash window: rows were inserted at the destination but
+        // the cursor persist never happened — roll the cursor back to rowid 2
+        // so the next pull re-fetches row 3, which already exists at dest.
+        let ck = cursor_key(src_hostname, bucket_id);
+        persist_rowid_cursor(&ds_dest, &cursor_ds, &ck, 2, 2, bucket_id).unwrap();
+
+        sync_datastores_with_cursor(
+            &ds_src,
+            &ds_dest,
+            false,
+            None,
+            &spec,
+            Some(&cursor_ds),
+            Some(src_hostname),
+        )
+        .expect("replay pull must succeed");
+
+        assert_eq!(
+            ds_dest
+                .get_event_count(&dest_bucket_id, None, None)
+                .unwrap(),
+            3,
+            "replayed rows must be deduplicated, not re-inserted"
+        );
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// A source-side edit (delete + insert at the same timestamp and duration)
+    /// is a new source row above the cursor. reconcile_updated_events already
+    /// copies the replacement, so the rowid loop must not insert it again.
+    #[test]
+    fn edited_event_is_not_copied_twice() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-edit-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+        let initial: Vec<Event> = [10i64, 20, 30].iter().map(|&s| make_event(s)).collect();
+        ds_src.insert_events(bucket_id, &initial).unwrap();
+        ds_src.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &ds_src,
+                &ds_dest,
+                false,
+                None,
+                &spec,
+                Some(&cursor_ds),
+                Some(src_hostname),
+            )
+            .expect("pull must succeed")
+        };
+        pull();
+
+        // Edit the middle event: delete it and insert a replacement with the
+        // same timestamp and duration but different data.
+        let original = ds_src
+            .get_events(bucket_id, None, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.data["seq"] == 20)
+            .unwrap();
+        let mut edited = original.clone();
+        edited.id = None;
+        edited.data =
+            serde_json::from_value(serde_json::json!({"seq": 20, "edited": true})).unwrap();
+        ds_src
+            .delete_events_by_id(bucket_id, vec![original.id.unwrap()])
+            .unwrap();
+        ds_src.insert_events(bucket_id, &[edited]).unwrap();
+        ds_src.force_commit().unwrap();
+
+        pull();
+
+        let dest = ds_dest
+            .get_events(&dest_bucket_id, None, None, None)
+            .unwrap();
+        let seq20: Vec<&Event> = dest.iter().filter(|e| e.data["seq"] == 20).collect();
+        assert_eq!(dest.len(), 3, "edit must not duplicate rows: {dest:?}");
+        assert_eq!(seq20.len(), 1);
+        assert_eq!(seq20[0].data.get("edited"), Some(&serde_json::json!(true)));
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// A device ID that contains a literal `%1F` must not collide with a device
+    /// ID that contains the unit-separator character `\u{1f}`, even though
+    /// `\u{1f}` is escaped to `%1F`.  The fix encodes `%` → `%25` first so that
+    /// `"A%1F"` → `"A%251F"` while `"A\u{1f}"` → `"A%1F"`, keeping the keys distinct.
+    #[test]
+    fn cursor_key_no_collision_between_percent_escape_and_unit_separator() {
+        // "A\u{1f}" with bucket "B" must differ from "A%1F" with bucket "B".
+        let key_with_sep = cursor_key("A\u{1f}", "B");
+        let key_with_literal = cursor_key("A%1F", "B");
+        assert_ne!(
+            key_with_sep, key_with_literal,
+            "literal %1F and escaped \\u{{1f}} must not collide"
+        );
+        // Symmetrically for bucket_id.
+        let bkey_with_sep = cursor_key("device", "bucket\u{1f}suffix");
+        let bkey_with_literal = cursor_key("device", "bucket%1Fsuffix");
+        assert_ne!(
+            bkey_with_sep, bkey_with_literal,
+            "literal %1F and escaped \\u{{1f}} in bucket_id must not collide"
+        );
+    }
+
+    /// Cursor is stored per (device_id, bucket_id) so two different source
+    /// devices do not share a cursor.
+    #[test]
+    fn cursors_are_device_scoped() {
+        let ds_a = Datastore::new_in_memory(false);
+        let ds_b = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-scope-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let bucket_id = "aw-watcher-test";
+        ds_a.create_bucket(&make_bucket(bucket_id, "device-a"))
+            .unwrap();
+        ds_b.create_bucket(&make_bucket(bucket_id, "device-b"))
+            .unwrap();
+        ds_a.force_commit().unwrap();
+        ds_b.force_commit().unwrap();
+
+        let ev_a: Vec<Event> = [10i64, 20].iter().map(|&s| make_event(s)).collect();
+        let ev_b: Vec<Event> = [15i64, 25].iter().map(|&s| make_event(s)).collect();
+        ds_a.insert_events(bucket_id, &ev_a).unwrap();
+        ds_b.insert_events(bucket_id, &ev_b).unwrap();
+        ds_a.force_commit().unwrap();
+        ds_b.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+
+        sync_datastores_with_cursor(
+            &ds_a,
+            &ds_dest,
+            false,
+            None,
+            &spec,
+            Some(&cursor_ds),
+            Some("device-a"),
+        )
+        .expect("pull from device-a must succeed");
+        sync_datastores_with_cursor(
+            &ds_b,
+            &ds_dest,
+            false,
+            None,
+            &spec,
+            Some(&cursor_ds),
+            Some("device-b"),
+        )
+        .expect("pull from device-b must succeed");
+
+        // Each device's bucket gets its own cursor key; synced event counts are independent.
+        let count_a = ds_dest
+            .get_event_count("aw-watcher-test-synced-from-device-a", None, None)
+            .unwrap();
+        let count_b = ds_dest
+            .get_event_count("aw-watcher-test-synced-from-device-b", None, None)
+            .unwrap();
+        assert_eq!(count_a, 2, "device-a bucket must have 2 events");
+        assert_eq!(count_b, 2, "device-b bucket must have 2 events");
+
+        cursor_ds.close();
+        ds_a.close();
+        ds_b.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// Flexible event builder: explicit base time, duration, and data, for
+    /// tests that need events outside the reconcile lookback window or with
+    /// a changed duration.
+    fn make_event_full(
+        base: DateTime<Utc>,
+        offset_secs: i64,
+        duration_secs: i64,
+        data: serde_json::Value,
+    ) -> Event {
+        serde_json::from_value(serde_json::json!({
+            "timestamp": (base + Duration::seconds(offset_secs)).to_rfc3339(),
+            "duration": duration_secs,
+            "data": data,
+        }))
+        .unwrap()
+    }
+
+    /// An edit of an event OLDER than the EDIT_RECONCILE_LOOKBACK window is
+    /// invisible to reconcile_updated_events, so the rowid path must remove
+    /// the stale dest row itself or the replacement is inserted next to it.
+    #[test]
+    fn edit_older_than_lookback_is_not_duplicated() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-oldedit-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+
+        // Two events 20 days old, plus one fresh event. The dest resume marker
+        // ends up at ~now, so the EDIT_RECONCILE_LOOKBACK window covers only
+        // the last 7 days — the old pair is outside it.
+        let old_base = Utc::now() - Duration::days(20);
+        let initial: Vec<Event> = vec![
+            make_event_full(old_base, 10, 1, serde_json::json!({"seq": 10})),
+            make_event_full(old_base, 20, 1, serde_json::json!({"seq": 20})),
+            make_event_full(Utc::now(), 0, 1, serde_json::json!({"seq": 30})),
+        ];
+        ds_src.insert_events(bucket_id, &initial).unwrap();
+        ds_src.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &ds_src,
+                &ds_dest,
+                false,
+                None,
+                &spec,
+                Some(&cursor_ds),
+                Some(src_hostname),
+            )
+            .expect("pull must succeed")
+        };
+        pull();
+
+        // Edit the middle event (delete + insert, same timestamp, new data).
+        let original = ds_src
+            .get_events(bucket_id, None, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.data["seq"] == 20)
+            .unwrap();
+        let mut edited = original.clone();
+        edited.id = None;
+        edited.data =
+            serde_json::from_value(serde_json::json!({"seq": 20, "edited": true})).unwrap();
+        ds_src
+            .delete_events_by_id(bucket_id, vec![original.id.unwrap()])
+            .unwrap();
+        ds_src.insert_events(bucket_id, &[edited]).unwrap();
+        ds_src.force_commit().unwrap();
+
+        pull();
+
+        let dest = ds_dest
+            .get_events(&dest_bucket_id, None, None, None)
+            .unwrap();
+        let seq20: Vec<&Event> = dest.iter().filter(|e| e.data["seq"] == 20).collect();
+        assert_eq!(
+            dest.len(),
+            3,
+            "out-of-window edit must not duplicate rows: {dest:?}"
+        );
+        assert_eq!(seq20.len(), 1, "exactly one seq-20 row expected: {dest:?}");
+        assert_eq!(seq20[0].data.get("edited"), Some(&serde_json::json!(true)));
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// An in-window edit that CHANGES THE DURATION breaks the (timestamp,
+    /// duration) identity reconcile_updated_events matches on, so reconcile
+    /// never sees the replacement as an edit. The rowid path must still
+    /// remove the stale dest row.
+    #[test]
+    fn longer_replacement_is_not_duplicated() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-longrepl-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+
+        let initial: Vec<Event> = [10i64, 20, 30]
+            .iter()
+            .map(|&s| {
+                make_event_full(
+                    Utc::now() - Duration::seconds(3600),
+                    s,
+                    1,
+                    serde_json::json!({"seq": s}),
+                )
+            })
+            .collect();
+        ds_src.insert_events(bucket_id, &initial).unwrap();
+        ds_src.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &ds_src,
+                &ds_dest,
+                false,
+                None,
+                &spec,
+                Some(&cursor_ds),
+                Some(src_hostname),
+            )
+            .expect("pull must succeed")
+        };
+        pull();
+
+        // Replace the middle event with a LONGER row: same timestamp, longer
+        // duration, different data. Its identity does not match the dest row.
+        let original = ds_src
+            .get_events(bucket_id, None, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.data["seq"] == 20)
+            .unwrap();
+        let ts = original.timestamp;
+        ds_src
+            .delete_events_by_id(bucket_id, vec![original.id.unwrap()])
+            .unwrap();
+        ds_src
+            .insert_events(
+                bucket_id,
+                &[make_event_full(
+                    ts,
+                    0,
+                    60,
+                    serde_json::json!({"seq": 20, "extended": true}),
+                )],
+            )
+            .unwrap();
+        ds_src.force_commit().unwrap();
+
+        pull();
+
+        let dest = ds_dest
+            .get_events(&dest_bucket_id, None, None, None)
+            .unwrap();
+        let seq20: Vec<&Event> = dest.iter().filter(|e| e.data["seq"] == 20).collect();
+        assert_eq!(
+            dest.len(),
+            3,
+            "longer replacement must not duplicate rows: {dest:?}"
+        );
+        assert_eq!(seq20.len(), 1, "exactly one seq-20 row expected: {dest:?}");
+        assert_eq!(
+            seq20[0].data.get("extended"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(seq20[0].duration, Duration::seconds(60));
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// An edit that changes only duration (same timestamp, same data) must
+    /// replace the old destination row rather than accumulating a duplicate.
+    /// Regression for the SourceFingerprint omitting end_time: the old
+    /// (timestamp, data) key matched the source's updated row, so the stale
+    /// check did not mark the old destination copy for deletion, and the rowid
+    /// path then inserted the new row alongside the old one.
+    #[test]
+    fn duration_only_edit_is_not_duplicated() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-duronly-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+
+        // Insert an initial event and sync it.
+        let data = serde_json::json!({"app": "firefox"});
+        let initial = vec![make_event_full(
+            Utc::now() - Duration::seconds(3600),
+            0,
+            5,
+            data.clone(),
+        )];
+        ds_src.insert_events(bucket_id, &initial).unwrap();
+        ds_src.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &ds_src,
+                &ds_dest,
+                false,
+                None,
+                &spec,
+                Some(&cursor_ds),
+                Some(src_hostname),
+            )
+            .expect("pull must succeed")
+        };
+        pull();
+
+        // Replace the event with a longer one at the same timestamp, same data.
+        let original = ds_src
+            .get_events(bucket_id, None, None, None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let ts = original.timestamp;
+        ds_src
+            .delete_events_by_id(bucket_id, vec![original.id.unwrap()])
+            .unwrap();
+        ds_src
+            .insert_events(bucket_id, &[make_event_full(ts, 0, 60, data.clone())])
+            .unwrap();
+        ds_src.force_commit().unwrap();
+
+        pull();
+
+        let dest = ds_dest
+            .get_events(&dest_bucket_id, None, None, None)
+            .unwrap();
+        assert_eq!(
+            dest.len(),
+            1,
+            "duration-only edit must not duplicate: {dest:?}"
+        );
+        assert_eq!(
+            dest[0].duration,
+            Duration::seconds(60),
+            "destination must hold the updated duration: {dest:?}"
+        );
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// Two distinct events legitimately sharing a timestamp must both survive:
+    /// a new chunk event at the same timestamp must not evict the destination
+    /// copy of the older coexisting event. Regression for the review finding
+    /// that the stale-row deletion keyed on "some chunk event at this
+    /// timestamp differs" deleted legitimate same-timestamp neighbours.
+    #[test]
+    fn distinct_same_timestamp_events_are_not_deleted() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-coexist-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+
+        let spec = SyncSpec::default();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &ds_src,
+                &ds_dest,
+                false,
+                None,
+                &spec,
+                Some(&cursor_ds),
+                Some(src_hostname),
+            )
+            .expect("pull must succeed")
+        };
+
+        // Event Y at timestamp T, synced first (cursor advances past its row).
+        let ts_y = Utc::now() - Duration::seconds(1800);
+        let ev_y: Event = serde_json::from_value(serde_json::json!({
+            "timestamp": ts_y.to_rfc3339(),
+            "duration": 1,
+            "data": {"seq": 40, "kind": "y"}
+        }))
+        .unwrap();
+        ds_src.insert_events(bucket_id, &[ev_y.clone()]).unwrap();
+        ds_src.force_commit().unwrap();
+        pull();
+        assert_eq!(
+            ds_dest
+                .get_events(&dest_bucket_id, None, None, None)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Event X at the SAME timestamp T with different data and a duration
+        // that ends before `resume` (so reconcile_updated_events' clipped
+        // read does not collapse it onto Y's identity). X then reaches the
+        // rowid chunk and exercises the stale-row deletion against Y.
+        let ev_x: Event = serde_json::from_value(serde_json::json!({
+            "timestamp": ts_y.to_rfc3339(),
+            "duration": 0.5,
+            "data": {"seq": 40, "kind": "x"}
+        }))
+        .unwrap();
+        ds_src.insert_events(bucket_id, &[ev_x.clone()]).unwrap();
+        ds_src.force_commit().unwrap();
+        pull();
+
+        let dest = ds_dest
+            .get_events(&dest_bucket_id, None, None, None)
+            .unwrap();
+        let kinds: Vec<String> = dest
+            .iter()
+            .filter_map(|e| e.data["kind"].as_str().map(String::from))
+            .collect();
+        assert_eq!(
+            dest.len(),
+            2,
+            "both coexisting events must survive: {dest:?}"
+        );
+        assert!(
+            kinds.contains(&"y".to_string()),
+            "dest copy of Y was deleted: {dest:?}"
+        );
+        assert!(
+            kinds.contains(&"x".to_string()),
+            "new coexisting event missing: {dest:?}"
+        );
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// A dest copy whose end_time was stored shorter than the source (e.g.
+    /// clipped by a previous timestamp-path sync) must NOT be deleted when a
+    /// new chunk event arrives at the same timestamp.  The stale-row key is
+    /// (timestamp, data); end_time is excluded so a clipped copy with the
+    /// same data survives.
+    #[test]
+    fn clipped_dest_row_not_deleted_by_new_same_timestamp_chunk_event() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-clipped-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+
+        let base = Utc::now() - Duration::seconds(3600);
+        // E1: a long event at T that will later have a "clipped" dest copy.
+        let ev_e1_long = make_event_full(base, 0, 3600, serde_json::json!({"kind": "long"}));
+        ds_src
+            .insert_events(bucket_id, &[ev_e1_long.clone()])
+            .unwrap();
+        ds_src.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &ds_src,
+                &ds_dest,
+                false,
+                None,
+                &spec,
+                Some(&cursor_ds),
+                Some(src_hostname),
+            )
+            .expect("pull must succeed")
+        };
+        // First pull: dest gets E1 with full 3600s duration; cursor advances to rowid 1.
+        pull();
+
+        // Simulate a previous timestamp-path sync that stored a CLIPPED copy:
+        // delete the synced row and re-insert with a shorter duration (1s) but
+        // the same data.  This mimics what the old cursor path would have left
+        // in dest.
+        let dest_ev = ds_dest
+            .get_events(&dest_bucket_id, None, None, None)
+            .unwrap();
+        assert_eq!(dest_ev.len(), 1);
+        ds_dest
+            .delete_events_by_id(&dest_bucket_id, vec![dest_ev[0].id.unwrap()])
+            .unwrap();
+        let ev_e1_clipped = make_event_full(base, 0, 1, serde_json::json!({"kind": "long"}));
+        ds_dest
+            .insert_events(&dest_bucket_id, &[ev_e1_clipped])
+            .unwrap();
+
+        // E2: a new late-arriving event at the SAME timestamp T with different data.
+        // Its rowid is above the cursor, so it enters the rowid chunk on the next pull.
+        let ev_e2 = make_event_full(base, 0, 1, serde_json::json!({"kind": "backfill"}));
+        ds_src.insert_events(bucket_id, &[ev_e2.clone()]).unwrap();
+        ds_src.force_commit().unwrap();
+
+        // Second pull: chunk = [E2].  The stale-row check must NOT delete dest's
+        // clipped E1 copy — source still has an event with (timestamp, data) =
+        // (T, {"kind": "long"}), only the end_time differs.
+        pull();
+
+        let dest = ds_dest
+            .get_events(&dest_bucket_id, None, None, None)
+            .unwrap();
+        let kinds: Vec<&str> = dest
+            .iter()
+            .filter_map(|e| e.data["kind"].as_str())
+            .collect();
+        assert!(
+            kinds.contains(&"long"),
+            "clipped E1 copy must not be deleted: {dest:?}"
+        );
+        assert!(
+            kinds.contains(&"backfill"),
+            "new E2 must be inserted: {dest:?}"
+        );
+        assert_eq!(dest.len(), 2, "both events must be present: {dest:?}");
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// A new source event that shares (timestamp, data) with an existing one
+    /// but has a different duration is a sibling, not a duration-only edit,
+    /// as long as the original is still in the source. The dest copy of the
+    /// original must survive (ActivityWatch/aw-server-rust#798).
+    #[test]
+    fn same_timestamp_and_data_sibling_does_not_delete_live_dest_copy() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-sibling-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+
+        let spec = SyncSpec::default();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &ds_src,
+                &ds_dest,
+                false,
+                None,
+                &spec,
+                Some(&cursor_ds),
+                Some(src_hostname),
+            )
+            .expect("pull must succeed")
+        };
+
+        let base = Utc::now() - Duration::seconds(3600);
+        let data = serde_json::json!({"kind": "same"});
+        let ev_a = make_event_full(base, 0, 5, data.clone());
+        ds_src.insert_events(bucket_id, &[ev_a]).unwrap();
+        ds_src.force_commit().unwrap();
+        pull();
+
+        // B: distinct row at the same timestamp with the same data and a
+        // longer duration. A stays in the source.
+        let ev_b = make_event_full(base, 0, 10, data);
+        ds_src.insert_events(bucket_id, &[ev_b]).unwrap();
+        ds_src.force_commit().unwrap();
+        pull();
+
+        let mut durations: Vec<i64> = ds_dest
+            .get_events(&dest_bucket_id, None, None, None)
+            .unwrap()
+            .iter()
+            .map(|e| e.duration.num_seconds())
+            .collect();
+        durations.sort();
+        assert_eq!(
+            durations,
+            vec![5, 10],
+            "dest must hold both siblings, A's copy must not be deleted"
+        );
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// Existing timestamps are not a high-water mark for older arrivals.
+    #[test]
+    fn upgrade_imports_older_backfill_and_newer_tail_exactly_once() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-bootstrap-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+        let initial = [make_event(30), make_event(5), make_event(40)];
+        ds_src.insert_events(bucket_id, &initial).unwrap();
+        ds_src.force_commit().unwrap();
+
+        // Simulate the pre-upgrade state: destination has events (copied by
+        // the timestamp path) but no stored rowid cursor.
+        ds_dest
+            .create_bucket(&make_bucket(&dest_bucket_id, "dest-host"))
+            .unwrap();
+        ds_dest
+            .insert_events(&dest_bucket_id, &initial[..1])
+            .unwrap();
+        ds_dest.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+        for _ in 0..2 {
+            sync_datastores_with_cursor(
+                &ds_src,
+                &ds_dest,
+                false,
+                None,
+                &spec,
+                Some(&cursor_ds),
+                Some(src_hostname),
+            )
+            .expect("bootstrap pull must succeed");
+
+            let copied = ds_dest
+                .get_events(&dest_bucket_id, None, None, None)
+                .unwrap();
+            assert_eq!(copied.len(), initial.len());
+            for event in &initial {
+                assert!(copied.contains(event));
+            }
+        }
+        let src_max = ds_src.get_max_event_rowid(bucket_id).unwrap();
+        let stored = load_rowid_cursor(&cursor_ds, &cursor_key(src_hostname, bucket_id))
+            .unwrap()
+            .unwrap()
+            .source_rowid;
+        assert_eq!(
+            stored, src_max,
+            "cursor must equal source max rowid after bootstrap"
+        );
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    /// Failed upgrades must not certify rows they failed to write.
+    #[test]
+    fn failed_upgrade_does_not_checkpoint_unwritten_rows() {
+        #[derive(Debug)]
+        struct FailWrites(Datastore);
+        impl AccessMethod for FailWrites {
+            fn get_buckets(&self) -> Result<HashMap<String, Bucket>, String> {
+                AccessMethod::get_buckets(&self.0)
+            }
+            fn get_bucket(&self, id: &str) -> Result<Bucket, aw_datastore::DatastoreError> {
+                self.0.get_bucket(id)
+            }
+            fn create_bucket(&self, bucket: &Bucket) -> Result<(), aw_datastore::DatastoreError> {
+                AccessMethod::create_bucket(&self.0, bucket)
+            }
+            fn get_events(
+                &self,
+                id: &str,
+                start: Option<DateTime<Utc>>,
+                end: Option<DateTime<Utc>>,
+                limit: Option<u64>,
+            ) -> Result<Vec<Event>, String> {
+                AccessMethod::get_events(&self.0, id, start, end, limit)
+            }
+            fn insert_events(&self, _id: &str, _events: Vec<Event>) -> Result<(), String> {
+                Err("injected upgrade write failure".into())
+            }
+            fn get_event_count(&self, id: &str) -> Result<i64, String> {
+                AccessMethod::get_event_count(&self.0, id)
+            }
+            fn heartbeat(&self, _id: &str, _event: Event, _duration: f64) -> Result<(), String> {
+                Err("injected upgrade write failure".into())
+            }
+            fn delete_events_by_id(&self, id: &str, ids: Vec<i64>) -> Result<(), String> {
+                AccessMethod::delete_events_by_id(&self.0, id, ids)
+            }
+            fn get_stored_event(&self, id: &str, event_id: i64) -> Result<Option<Event>, String> {
+                AccessMethod::get_stored_event(&self.0, id, event_id)
+            }
+        }
+
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = FailWrites(Datastore::new_in_memory(false));
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-bootstrap-fail-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+        let initial: Vec<Event> = [10i64, 20, 30].iter().map(|&s| make_event(s)).collect();
+        ds_src.insert_events(bucket_id, &initial).unwrap();
+        ds_src.force_commit().unwrap();
+        ds_dest
+            .0
+            .create_bucket(&make_bucket(&dest_bucket_id, "dest-host"))
+            .unwrap();
+        ds_dest
+            .0
+            .insert_events(&dest_bucket_id, &[make_event(10)])
+            .unwrap();
+        ds_dest.0.force_commit().unwrap();
+
+        let err = sync_datastores_with_cursor(
+            &ds_src,
+            &ds_dest,
+            false,
+            None,
+            &SyncSpec::default(),
+            Some(&cursor_ds),
+            Some(src_hostname),
+        )
+        .expect_err("upgrade write must fail");
+        assert!(
+            err.contains("injected upgrade write failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            cursor_ds
+                .get_key_value(&cursor_key(src_hostname, bucket_id))
+                .is_err(),
+            "bootstrap cursor must not be persisted when the upgrade write fails"
+        );
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.0.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    #[test]
+    fn failed_first_page_flush_retries_from_zero_not_timestamp() {
+        const DEST_ID: &str = "aw-watcher-test-synced-from-test-device";
+        #[derive(Debug)]
+        struct FlushFailDest(Datastore, bool);
+        impl AccessMethod for FlushFailDest {
+            fn get_buckets(&self) -> Result<HashMap<String, Bucket>, String> {
+                AccessMethod::get_buckets(&self.0)
+            }
+            fn get_bucket(&self, id: &str) -> Result<Bucket, aw_datastore::DatastoreError> {
+                self.0.get_bucket(id)
+            }
+            fn create_bucket(&self, bucket: &Bucket) -> Result<(), aw_datastore::DatastoreError> {
+                AccessMethod::create_bucket(&self.0, bucket)
+            }
+            fn get_events(
+                &self,
+                id: &str,
+                start: Option<DateTime<Utc>>,
+                end: Option<DateTime<Utc>>,
+                limit: Option<u64>,
+            ) -> Result<Vec<Event>, String> {
+                AccessMethod::get_events(&self.0, id, start, end, limit)
+            }
+            fn insert_events(&self, id: &str, events: Vec<Event>) -> Result<(), String> {
+                AccessMethod::insert_events(&self.0, id, events)
+            }
+            fn get_event_count(&self, id: &str) -> Result<i64, String> {
+                AccessMethod::get_event_count(&self.0, id)
+            }
+            fn heartbeat(&self, id: &str, event: Event, duration: f64) -> Result<(), String> {
+                AccessMethod::heartbeat(&self.0, id, event, duration)
+            }
+            fn delete_events_by_id(&self, id: &str, ids: Vec<i64>) -> Result<(), String> {
+                AccessMethod::delete_events_by_id(&self.0, id, ids)
+            }
+            fn get_stored_event(&self, id: &str, event_id: i64) -> Result<Option<Event>, String> {
+                AccessMethod::get_stored_event(&self.0, id, event_id)
+            }
+            fn supports_durable_cursors(&self) -> Result<bool, String> {
+                Ok(!self.1)
+            }
+            fn flush(&self) -> Result<(), String> {
+                if self.0.get_event_count(DEST_ID, None, None).unwrap() == 0 {
+                    return Ok(());
+                }
+                Err("injected dest crash before commit".into())
+            }
+        }
+
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = FlushFailDest(Datastore::new_in_memory(false), false);
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-flush-fail-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+        // The second page is older than everything on the first. A retry
+        // via timestamp bootstrap would silently skip this backfill.
+        let mut events: Vec<_> = (0..BATCH_SIZE)
+            .map(|i| make_event(100 + i as i64))
+            .collect();
+        events.push(make_event(1));
+        ds_src.insert_events(bucket_id, &events).unwrap();
+        ds_src.force_commit().unwrap();
+
+        let err = sync_datastores_with_cursor(
+            &ds_src,
+            &ds_dest,
+            false,
+            None,
+            &SyncSpec::default(),
+            Some(&cursor_ds),
+            Some(src_hostname),
+        )
+        .expect_err("flush failure must abort the pull");
+        assert!(
+            err.contains("injected dest crash before commit"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            ds_dest.0.get_event_count(DEST_ID, None, None).unwrap(),
+            BATCH_SIZE as i64
+        );
+        let ck = cursor_key(src_hostname, bucket_id);
+        let before_retry = load_rowid_cursor(&cursor_ds, &ck).unwrap();
+        sync_datastores_with_cursor(
+            &ds_src,
+            &ds_dest.0,
+            false,
+            None,
+            &SyncSpec::default(),
+            Some(&cursor_ds),
+            Some(src_hostname),
+        )
+        .expect("retry must resume the rowid pull");
+        assert_eq!(
+            ds_dest.0.get_event_count(DEST_ID, None, None).unwrap(),
+            events.len() as i64
+        );
+        assert_eq!(before_retry.unwrap().source_rowid, 0);
+
+        // A legacy destination with no durability barrier must still pull via
+        // the timestamp path, never call flush, and never save a rowid cursor.
+        let legacy_cursors = Datastore::new_in_memory(false);
+        let legacy_dest = FlushFailDest(Datastore::new_in_memory(false), true);
+        sync_datastores_with_cursor(
+            &ds_src,
+            &legacy_dest,
+            false,
+            None,
+            &SyncSpec::default(),
+            Some(&legacy_cursors),
+            Some(src_hostname),
+        )
+        .expect("legacy destination must retain timestamp-path compatibility");
+        assert_eq!(
+            legacy_dest.0.get_event_count(DEST_ID, None, None).unwrap(),
+            events.len() as i64
+        );
+        assert!(legacy_cursors
+            .get_key_value(&cursor_key(src_hostname, bucket_id))
+            .is_err());
+        legacy_dest.0.close();
+        legacy_cursors.close();
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.0.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    #[test]
+    fn long_afk_heartbeat_extension_reaches_destination() {
+        let source = Datastore::new_in_memory(false);
+        let dest = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        let bucket_id = "aw-watcher-afk";
+        let device = "afk-device";
+        let dest_id = format!("{bucket_id}-synced-from-{device}");
+        source
+            .create_bucket(&make_bucket(bucket_id, device))
+            .unwrap();
+        let start = Utc::now() - Duration::days(10);
+        let event = make_event_full(start, 0, 10 * 86400, serde_json::json!({"status": "afk"}));
+        source.insert_events(bucket_id, &[event]).unwrap();
+        source.force_commit().unwrap();
+        let spec = SyncSpec::default();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &spec,
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap()
+        };
+        pull();
+        let before = source.get_events(bucket_id, None, None, None).unwrap()[0].id;
+        let heartbeat =
+            make_event_full(start, 10 * 86400, 60, serde_json::json!({"status": "afk"}));
+        source.heartbeat(bucket_id, heartbeat, 120.0).unwrap();
+        source.force_commit().unwrap();
+        let updated = source.get_events(bucket_id, None, None, None).unwrap();
+        assert_eq!(updated[0].id, before, "heartbeat must update in place");
+        assert_eq!(updated[0].duration, Duration::seconds(10 * 86400 + 60));
+        pull();
+        let copied = dest.get_events(&dest_id, None, None, None).unwrap();
+        assert_eq!(
+            copied.len(),
+            1,
+            "dest must keep a single AFK row: {copied:?}"
+        );
+        assert_eq!(
+            copied[0].duration,
+            Duration::seconds(10 * 86400 + 60),
+            "heartbeat extension past lookback_start must reach dest"
+        );
+        source.close();
+        dest.close();
+        cursors.close();
+    }
+
+    #[test]
+    fn restored_source_is_not_treated_as_upgrade_bootstrap() {
+        let dest = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        let bucket_id = "aw-watcher-test";
+        let device = "restore-device";
+        let dest_id = format!("{bucket_id}-synced-from-{device}");
+        let spec = SyncSpec::default();
+
+        let src_old = Datastore::new_in_memory(false);
+        src_old
+            .create_bucket(&make_bucket(bucket_id, device))
+            .unwrap();
+        let recent: Vec<Event> = (0..20).map(|i| make_event(100 + i * 10)).collect();
+        src_old.insert_events(bucket_id, &recent).unwrap();
+        src_old.force_commit().unwrap();
+        sync_datastores_with_cursor(
+            &src_old,
+            &dest,
+            false,
+            None,
+            &spec,
+            Some(&cursors),
+            Some(device),
+        )
+        .unwrap();
+        assert_eq!(dest.get_event_count(&dest_id, None, None).unwrap(), 20);
+        src_old.close();
+
+        let src_restored = Datastore::new_in_memory(false);
+        src_restored
+            .create_bucket(&make_bucket(bucket_id, device))
+            .unwrap();
+        let ancient_base = Utc::now() - Duration::days(20);
+        let restored: Vec<Event> = (0..10)
+            .map(|i| {
+                make_event_full(
+                    ancient_base,
+                    i * 60,
+                    1,
+                    serde_json::json!({"seq": format!("old-{i}")}),
+                )
+            })
+            .collect();
+        src_restored.insert_events(bucket_id, &restored).unwrap();
+        src_restored.force_commit().unwrap();
+        sync_datastores_with_cursor(
+            &src_restored,
+            &dest,
+            false,
+            None,
+            &spec,
+            Some(&cursors),
+            Some(device),
+        )
+        .unwrap();
+        let dest_events = dest.get_events(&dest_id, None, None, None).unwrap();
+        let restored_copied = dest_events
+            .iter()
+            .filter(|e| {
+                e.data
+                    .get("seq")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.starts_with("old-"))
+            })
+            .count();
+        assert_eq!(
+            restored_copied, 10,
+            "restored historical source rows must be copied, not skipped by upgrade bootstrap: {dest_events:?}"
+        );
+        src_restored.close();
+        dest.close();
+        cursors.close();
+    }
+
+    /// A timestamp-path sync (no rowid cursor) must replace an event whose
+    /// BOTH duration AND data changed, not leave the old data in the head
+    /// portion. Regression for the `use_unclipped_source=true` behavior where
+    /// the unclipped source identity (timestamp, 60s) differed from the dest
+    /// identity (timestamp, 5s), causing reconcile to skip the replacement and
+    /// leaving the stale data in the head (ActivityWatch/aw-server-rust#789).
+    #[test]
+    fn timestamp_path_replaces_event_with_changed_duration_and_data() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+
+        let ts = Utc::now() - Duration::seconds(3600);
+        let initial = vec![make_event_full(
+            ts,
+            0,
+            5,
+            serde_json::json!({"stage": "orig"}),
+        )];
+        ds_src.insert_events(bucket_id, &initial).unwrap();
+        ds_src.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+        // Timestamp path: no cursor_ds
+        let pull = || {
+            sync_datastores_with_cursor(
+                &ds_src,
+                &ds_dest,
+                false,
+                None,
+                &spec,
+                None,
+                Some(src_hostname),
+            )
+            .expect("pull must succeed")
+        };
+        pull();
+
+        // Replace with an event that has a LONGER duration AND different data.
+        let original = ds_src
+            .get_events(bucket_id, None, None, None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        ds_src
+            .delete_events_by_id(bucket_id, vec![original.id.unwrap()])
+            .unwrap();
+        ds_src
+            .insert_events(
+                bucket_id,
+                &[make_event_full(
+                    ts,
+                    0,
+                    60,
+                    serde_json::json!({"stage": "edited"}),
+                )],
+            )
+            .unwrap();
+        ds_src.force_commit().unwrap();
+
+        pull();
+
+        let dest = ds_dest
+            .get_events(&dest_bucket_id, None, None, None)
+            .unwrap();
+        // The stale head (old data) must be gone; new data must be present.
+        // The timestamp path may split the 60s event into a head + tail, so
+        // dest.len() may be 2 — but no event with old data may survive.
+        assert!(
+            !dest.iter().any(|e| e.data["stage"] == "orig"),
+            "stale event with old data must not survive: {dest:?}"
+        );
+        assert!(
+            dest.iter().any(|e| e.data["stage"] == "edited"),
+            "event with new data must be present: {dest:?}"
+        );
+        assert!(dest.len() <= 2, "no extra duplicates expected: {dest:?}");
+
+        ds_src.close();
+        ds_dest.close();
+    }
+
+    /// Replaying from zero must still replace a stale pre-upgrade edit.
+    #[test]
+    fn upgrade_replaces_event_with_changed_duration_and_data() {
+        let ds_src = Datastore::new_in_memory(false);
+        let ds_dest = Datastore::new_in_memory(false);
+
+        let cursor_root = std::env::temp_dir().join(format!(
+            "aw-sync-cursor-bootstrap-edit-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&cursor_root).unwrap();
+        let cursor_ds =
+            open_or_create_cursor_ds(&cursor_root.join("cursors.db")).expect("cursor_ds must open");
+
+        let src_hostname = "test-device";
+        let bucket_id = "aw-watcher-test";
+        let dest_bucket_id = format!("{}-synced-from-{}", bucket_id, src_hostname);
+        ds_src
+            .create_bucket(&make_bucket(bucket_id, src_hostname))
+            .unwrap();
+
+        let ts = Utc::now() - Duration::seconds(3600);
+        ds_src
+            .insert_events(
+                bucket_id,
+                &[make_event_full(
+                    ts,
+                    0,
+                    5,
+                    serde_json::json!({"stage": "orig"}),
+                )],
+            )
+            .unwrap();
+        ds_src.force_commit().unwrap();
+
+        let spec = SyncSpec::default();
+        // Pre-upgrade: timestamp path copies the original event.
+        sync_datastores_with_cursor(
+            &ds_src,
+            &ds_dest,
+            false,
+            None,
+            &spec,
+            None,
+            Some(src_hostname),
+        )
+        .expect("pre-upgrade pull must succeed");
+
+        let original = ds_src
+            .get_events(bucket_id, None, None, None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        ds_src
+            .delete_events_by_id(bucket_id, vec![original.id.unwrap()])
+            .unwrap();
+        ds_src
+            .insert_events(
+                bucket_id,
+                &[make_event_full(
+                    ts,
+                    0,
+                    60,
+                    serde_json::json!({"stage": "edited"}),
+                )],
+            )
+            .unwrap();
+        ds_src.force_commit().unwrap();
+
+        // Upgrade bootstrap: dest has events, cursor_ds is present, no stored
+        // rowid. This is the production first-pull-after-upgrade path.
+        sync_datastores_with_cursor(
+            &ds_src,
+            &ds_dest,
+            false,
+            None,
+            &spec,
+            Some(&cursor_ds),
+            Some(src_hostname),
+        )
+        .expect("bootstrap pull must succeed");
+
+        let dest = ds_dest
+            .get_events(&dest_bucket_id, None, None, None)
+            .unwrap();
+        assert!(
+            !dest.iter().any(|e| e.data["stage"] == "orig"),
+            "stale event with old data must not survive upgrade replay: {dest:?}"
+        );
+        assert!(
+            dest.iter().any(|e| e.data["stage"] == "edited"),
+            "event with new data must be present after bootstrap: {dest:?}"
+        );
+
+        cursor_ds.close();
+        ds_src.close();
+        ds_dest.close();
+        let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    #[test]
+    fn cursor_store_unifies_root_aliases() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("Sync");
+        fs::create_dir(&root).unwrap();
+        let expected = cursor_store_path(&root).unwrap();
+        assert_eq!(cursor_store_path(&root.join("")).unwrap(), expected);
+        assert_eq!(cursor_store_path(&root.join("../Sync")).unwrap(), expected);
+        #[cfg(unix)]
+        {
+            let link = parent.path().join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert_eq!(cursor_store_path(&link).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn reconcile_removes_only_surplus_exact_duplicates() {
+        let source = Datastore::new_in_memory(false);
+        let dest = Datastore::new_in_memory(false);
+        let bucket = make_bucket("duplicates", "peer");
+        source.create_bucket(&bucket).unwrap();
+        dest.create_bucket(&bucket).unwrap();
+        let row = make_event(1);
+        let mut sibling = row.clone();
+        sibling
+            .data
+            .insert("seq".to_string(), serde_json::json!(42));
+        let original = [row.clone(), sibling];
+        source.insert_events(&bucket.id, &original).unwrap();
+        dest.insert_events(&bucket.id, &original).unwrap();
+        let resume = row.timestamp + Duration::seconds(2);
+        for use_rowid in [false, true] {
+            dest.insert_events(&bucket.id, std::slice::from_ref(&row))
+                .unwrap();
+            let (_, delta) = reconcile_updated_events(
+                &source,
+                &dest,
+                &bucket,
+                &bucket,
+                Some(resume),
+                use_rowid,
+                None,
+            )
+            .unwrap();
+            assert_eq!(delta, -1);
+            let rows = dest.get_events(&bucket.id, None, None, None).unwrap();
+            assert_eq!(rows.len(), 2);
+            for event in &original {
+                assert!(rows.iter().any(|e| e.data == event.data));
+            }
+        }
+        source.close();
+        dest.close();
+    }
+
+    /// Exercise the production directory resolver, not just the path builder.
+    /// Read the environment without changing it so parallel tests remain safe.
+    #[test]
+    fn production_cursor_store_uses_local_state_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let expected_dir = std::env::var("AW_SYNC_CURSORS_DIR")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| aw_server::dirs::data_dir_path().unwrap().join("aw-sync"));
+        let path = cursor_store_path(root.path()).unwrap();
+        assert_eq!(path.parent(), Some(expected_dir.as_path()));
+        assert!(!path.starts_with(root.path()));
+    }
+
+    /// The path builder must preserve its explicitly supplied local directory
+    /// and root-scoped filename; production directory selection is tested above.
+    #[test]
+    fn cursor_store_path_builder_preserves_local_directory() {
+        let local_state = std::env::temp_dir().join(format!(
+            "aw-sync-local-state-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        let sync_root = std::env::temp_dir().join(format!(
+            "aw-sync-shared-root-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        fs::create_dir_all(&sync_root).unwrap();
+
+        let path = cursor_store_path_in(&local_state, &sync_root);
+
+        assert!(
+            path.starts_with(&local_state),
+            "cursor store must live in the local state dir; got {}",
+            path.display()
+        );
+        assert!(
+            !path.starts_with(&sync_root),
+            "cursor store must not live in the shared sync root; got {}",
+            path.display()
+        );
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(format!("cursors-{}.db", sync_root_tag(&sync_root)).as_str()),
+            "the filename carries the root tag"
+        );
+
+        let _ = fs::remove_dir_all(&sync_root);
+    }
+
+    /// #789: two configured sync roots must not share one peer's progress, and
+    /// the same root must always resolve the same file.
+    #[test]
+    fn cursor_store_is_root_scoped() {
+        let dir = std::env::temp_dir().join(format!(
+            "aw-sync-root-scope-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        let root_a = Path::new("/srv/a/Sync");
+        let root_b = Path::new("/srv/b/Sync");
+
+        let a1 = cursor_store_path_in(&dir, root_a);
+        let a2 = cursor_store_path_in(&dir, root_a);
+        let b1 = cursor_store_path_in(&dir, root_b);
+
+        assert_eq!(a1, a2, "same sync root must resolve the same store");
+        assert_ne!(a1, b1, "different sync roots must not share a cursor store");
+    }
+
+    /// #789: no per-device subdirectory. `cursor_key` already carries the
+    /// source device id, so the local device id must not select a directory.
+    #[test]
+    fn cursor_store_has_no_per_device_subdirectory() {
+        let dir = std::env::temp_dir().join(format!(
+            "aw-sync-single-file-{}",
+            crate::util::unique_test_suffix(),
+        ));
+        let root = Path::new("/srv/Sync");
+
+        let path = cursor_store_path_in(&dir, root);
+
+        assert_eq!(
+            path.parent(),
+            Some(dir.as_path()),
+            "the store must sit directly in the state dir, with no per-device nesting"
+        );
+        assert!(
+            !path.to_string_lossy().contains(".cursors"),
+            "the old `.cursors/<device>/` layout must be gone; got {}",
+            path.display()
+        );
+    }
+
+    /// The tag must be stable across processes: an unstable hash would reset
+    /// every user's cursors on upgrade. Pin one value.
+    #[test]
+    fn sync_root_tag_is_stable() {
+        assert_eq!(sync_root_tag(Path::new("/srv/Sync")), "7b03cc74817fff4f");
+        assert_eq!(sync_root_tag(Path::new("/srv/a/Sync")), "075e95dff4e52683");
+    }
+}
+
+#[cfg(test)]
+mod cursor_conformance;

@@ -107,6 +107,11 @@ pub(crate) fn events_source(db_version: i32, prefer_endtime: bool) -> &'static s
     }
 }
 
+// A timestamp index forces a full bucket scan and sort on every page.
+// NOT INDEXED still permits the INTEGER PRIMARY KEY seek, across all schemas.
+const ROWID_PAGE_SQL: &str = "SELECT id, starttime, endtime, data FROM events NOT INDEXED \
+     WHERE bucketrow = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3";
+
 fn _create_tables(conn: &Connection, version: i32) -> bool {
     let mut first_init = false;
 
@@ -1435,6 +1440,92 @@ impl DatastoreInstance {
         )
     }
 
+    /// Fetch up to `limit` events with `id > since_rowid`, ordered ASC by rowid.
+    /// This is the cursor used by aw-sync to detect late-arriving backfill events
+    /// that would be invisible to timestamp-based resume logic.
+    ///
+    /// Returns `(events, max_scanned_rowid)` where `max_scanned_rowid` is the
+    /// highest rowid inspected, including rows whose data could not be parsed.
+    /// Using `max_scanned_rowid` as the next cursor ensures corrupt rows never
+    /// permanently block later valid events.
+    pub fn get_events_since_rowid(
+        &mut self,
+        conn: &Connection,
+        bucket_id: &str,
+        since_rowid: i64,
+        limit_opt: Option<u64>,
+    ) -> Result<(Vec<Event>, i64), DatastoreError> {
+        let bucket = self.get_bucket(bucket_id)?;
+        let bucket_bid = match bucket.bid {
+            Some(bid) => bid,
+            None => {
+                return Err(DatastoreError::InternalError(format!(
+                    "Bucket '{bucket_id}' has no internal rowid"
+                )))
+            }
+        };
+        let limit: i64 = limit_opt.map(|l| l as i64).unwrap_or(-1);
+        let mut stmt = conn.prepare_cached(ROWID_PAGE_SQL).map_err(|e| {
+            DatastoreError::InternalError(format!("Failed to prepare get_events_since_rowid: {e}"))
+        })?;
+        // Extract the id from every row before attempting full parse so that
+        // corrupt rows still advance the cursor (preventing a permanent stall).
+        let rows = stmt
+            .query_map([&bucket_bid, &since_rowid, &limit], |row| {
+                let id: i64 = row.get(0)?;
+                Ok((id, parse_event_row(row, None)))
+            })
+            .map_err(|e| {
+                DatastoreError::InternalError(format!(
+                    "Failed to query get_events_since_rowid: {e}"
+                ))
+            })?;
+        let mut list = Vec::new();
+        let mut max_scanned_rowid = since_rowid;
+        for row in rows {
+            // A failed SQLite step is not a malformed event. Returning a
+            // partial page here could be mistaken for a successful end of data.
+            let (id, event_result) = row.map_err(|err| {
+                DatastoreError::InternalError(format!(
+                    "Failed to read rowid page in bucket {bucket_id}: {err}"
+                ))
+            })?;
+            max_scanned_rowid = max_scanned_rowid.max(id);
+            match event_result {
+                Ok(event) => list.push(event),
+                Err(err) => {
+                    warn!("Corrupt event id={id} in bucket {bucket_id} (rowid scan): {err}")
+                }
+            }
+        }
+        Ok((list, max_scanned_rowid))
+    }
+
+    /// Return the highest rowid currently stored for `bucket_id`, or 0 if the
+    /// bucket is empty. Used to detect rollbacks and avoid a trailing page read.
+    pub fn get_max_event_rowid(
+        &mut self,
+        conn: &Connection,
+        bucket_id: &str,
+    ) -> Result<i64, DatastoreError> {
+        let bucket = self.get_bucket(bucket_id)?;
+        let bucket_bid = match bucket.bid {
+            Some(bid) => bid,
+            None => return Ok(0),
+        };
+        let source = events_source(self.db_version, false);
+        let sql = format!("SELECT COALESCE(MAX(id), 0) FROM {source} WHERE bucketrow = ?1");
+        let mut stmt = conn.prepare_cached(&sql).map_err(|e| {
+            DatastoreError::InternalError(format!("Failed to prepare get_max_event_rowid: {e}"))
+        })?;
+        let max_rowid: i64 = stmt
+            .query_row([&bucket_bid], |row| row.get(0))
+            .map_err(|e| {
+                DatastoreError::InternalError(format!("Failed to query max event rowid: {e}"))
+            })?;
+        Ok(max_rowid)
+    }
+
     pub fn get_event_count(
         &self,
         conn: &Connection,
@@ -1786,6 +1877,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rowid_page_seeks_after_cursor_without_sorting() {
+        let conn = Connection::open_in_memory().unwrap();
+        let _ds = DatastoreInstance::new(&conn, true).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {ROWID_PAGE_SQL}");
+        let plan = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map([1, 100, 5], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" ");
+        assert!(
+            plan.contains("rowid>?") && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
+    }
+
+    #[test]
     fn strict_event_read_propagates_sqlite_step_errors() {
         let conn = Connection::open_in_memory().unwrap();
         let mut ds = DatastoreInstance::new(&conn, true).unwrap();
@@ -1818,6 +1928,13 @@ mod tests {
         assert!(
             matches!(&err, DatastoreError::InternalError(message) if message.contains("integer overflow")),
             "SQLite execution errors must not be deferred as corrupt content: {err:?}"
+        );
+        let err = ds
+            .get_events_since_rowid(&conn, "test", 0, Some(5))
+            .unwrap_err();
+        assert!(
+            matches!(&err, DatastoreError::InternalError(message) if message.contains("integer overflow")),
+            "a failed rowid page must not be reported as a successful partial pull: {err:?}"
         );
     }
 

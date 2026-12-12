@@ -29,6 +29,60 @@ mod api_tests {
     }
 
     #[test]
+    fn sync_event_writes_commit_before_http_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db").to_string_lossy().into_owned();
+        let ds = aw_datastore::Datastore::new(path.clone(), false);
+        ds.create_bucket(
+            &serde_json::from_value(json!({
+                "id": "test", "client": "test", "type": "test", "hostname": "test"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let state = endpoints::ServerState::new(
+            ds.clone(),
+            endpoints::AssetResolver::new(None),
+            "test_id".to_string(),
+        );
+        let client =
+            Client::untracked(endpoints::build_rocket(state, config::AWConfig::default())).unwrap();
+        // A separate connection sees only committed rows. Do not flush.
+        let reader = rusqlite::Connection::open(path).unwrap();
+        let count = || {
+            reader
+                .query_row("SELECT count(*) FROM events", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let host = Header::new("Host", "127.0.0.1:5600");
+        let response = client
+            .post("/api/0/buckets/test/events?commit=true")
+            .header(host.clone())
+            .header(ContentType::JSON)
+            .body(r#"[{"timestamp":"2026-01-01T10:00:00Z","data":{}}]"#)
+            .dispatch();
+        assert_eq!(response.status(), Status::Ok);
+        assert_eq!(count(), 1);
+        let response = client
+            .post("/api/0/buckets/test/heartbeat?pulsetime=5&commit=true")
+            .header(host.clone())
+            .header(ContentType::JSON)
+            .body(r#"{"timestamp":"2026-01-01T11:00:00Z","data":{}}"#)
+            .dispatch();
+        assert_eq!(response.status(), Status::Ok);
+        assert_eq!(count(), 2);
+        let response = client
+            .delete("/api/0/buckets/test/events/1?commit=true")
+            .header(host)
+            .dispatch();
+        assert!(response.status().class().is_success());
+        assert_eq!(count(), 1);
+        ds.close();
+    }
+
+    #[test]
     fn concurrent_identical_heartbeats_do_not_duplicate_stored_events() {
         use std::sync::mpsc;
         use std::time::Duration;

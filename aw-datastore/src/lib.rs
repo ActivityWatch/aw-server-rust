@@ -29,6 +29,7 @@ pub use self::datastore::DatastoreInstance;
 pub use self::datastore::MIN_READ_COMPAT_DB_VERSION;
 pub use self::datastore::NEWEST_DB_VERSION;
 
+pub use self::privacy_filter::PrivacyFilterEngine;
 pub use self::worker::Datastore;
 pub use self::worker::LegacyImportOptions;
 

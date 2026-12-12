@@ -170,9 +170,8 @@ fn load_rowid_cursor(cds: &Datastore, ck: &str) -> Result<Option<RowidCursor>, S
 
 /// Persist the rowid cursor only after destination writes are durable.
 ///
-/// Production `ds_to` is AwClient: aw-server acks inserts before its worker
-/// commits. Recording the cursor first permanently skips those source rows
-/// if the dest process dies in that window.
+/// Sync writes request commit-before-ack. Keep the final flush as a
+/// barrier: recording progress before durability could skip a lost page.
 fn persist_rowid_cursor(
     ds_to: &dyn AccessMethod,
     cds: &Datastore,
@@ -1264,7 +1263,9 @@ fn reconcile_updated_events(
             // lookback_start; skipping on start time leaves heartbeat
             // extensions stale forever because the rowid path never re-fetches
             // the same id.
-            if src.timestamp >= resume || src.timestamp + src.duration <= lookback_start {
+            // A zero-duration destination heartbeat starts exactly at
+            // resume. Extending it in place does not advance its rowid.
+            if src.timestamp > resume || src.timestamp + src.duration <= lookback_start {
                 continue;
             }
             if source_events
@@ -1436,6 +1437,14 @@ type ReplayFingerprint = (
     DateTime<Utc>,
     serde_json::Map<String, serde_json::Value>,
 );
+
+fn consume_copy(counts: &mut HashMap<ReplayFingerprint, usize>, key: &ReplayFingerprint) -> bool {
+    if let Some(n) = counts.get_mut(key).filter(|n| **n > 0) {
+        *n -= 1;
+        return true;
+    }
+    false
+}
 
 /// Rowid pages follow insertion order: one backfill can be months away
 /// from the rest of the page. Batch nearby starts, never the gap between
@@ -1612,6 +1621,7 @@ fn sync_one(
                 // A short parsed page can still be a full scanned page containing
                 // corrupt rows. Keep fetching while the scanned cursor advances;
                 // one empty query is cheaper than silently delaying valid rows.
+                let page_start = previous_scanned;
                 previous_scanned = max_rowid;
                 // P4: Honour sync_spec.start: skip events that end before the
                 // requested start date.  Overlap semantics match the timestamp
@@ -1646,16 +1656,10 @@ fn sync_one(
                 // elsewhere), and heartbeat fragments never share a timestamp,
                 // so distinct same-timestamp events are not affected in practice.
                 // Replay dedup: a crash between insert_events and the cursor
-                // persist replays this page on the next pull. The rowid path has
-                // no source-id identity at the destination, so skip incoming
-                // events whose full (timestamp, end_time, data) fingerprint
-                // already exists here. A replayed row is byte-identical to the
-                // dest copy (get_events_unclipped returns true stored values),
-                // so the full triple identifies it; a distinct source event that
-                // merely shares end_time and data (e.g. 10:05-10:10 inserted
-                // after 10:00-10:10 was copied) differs in timestamp and must
-                // not be dropped, or the advancing cursor would lose it for good.
-                let mut existing: HashSet<ReplayFingerprint> = HashSet::new();
+                // persist replays this page on the next pull. A destination
+                // occurrence can suppress only one incoming copy, and only
+                // if it isn't already accounted for by an earlier page.
+                let mut replay_copies: HashMap<ReplayFingerprint, usize> = HashMap::new();
                 if !chunk.is_empty() {
                     let ts_set: HashSet<DateTime<Utc>> =
                         chunk.iter().map(|e| e.timestamp).collect();
@@ -1695,16 +1699,21 @@ fn sync_one(
                             Some(end),
                             None,
                         )?;
-                        // (timestamp, data) — protects clipped dest copies; see
-                        // SourceFingerprint comment.
-                        let source_full: HashSet<ReplayFingerprint> = source_near
-                            .iter()
-                            .map(|e| (e.timestamp, e.timestamp + e.duration, e.data.clone()))
-                            .collect();
-                        let source_fps: HashSet<SourceFingerprint> = source_near
-                            .into_iter()
-                            .map(|e| (e.timestamp, e.data))
-                            .collect();
+                        // Keep every live fingerprint for duration checks, but
+                        // count only copies already covered by the cursor.
+                        let mut source_prefix: HashMap<ReplayFingerprint, usize> = HashMap::new();
+                        let mut source_fps: HashSet<SourceFingerprint> = HashSet::new();
+                        for e in source_near {
+                            if !ts_set.contains(&e.timestamp) {
+                                continue;
+                            }
+                            let fp = (e.timestamp, e.timestamp + e.duration, e.data.clone());
+                            let n = source_prefix.entry(fp).or_default();
+                            if e.id.is_some_and(|id| id <= page_start) {
+                                *n += 1;
+                            }
+                            source_fps.insert((e.timestamp, e.data));
+                        }
                         // Duration-only replacement detection: if the chunk has an
                         // event at (timestamp, data) but a different end_time than a
                         // dest row, that dest row is a stale copy of the old duration.
@@ -1736,7 +1745,10 @@ fn sync_one(
                             }
                             let dest_fp = (d.timestamp, d.timestamp + d.duration, d.data.clone());
                             if chunk_fps.contains(&dest_fp) {
-                                existing.insert(dest_fp.clone());
+                                if !consume_copy(&mut source_prefix, &dest_fp) {
+                                    *replay_copies.entry(dest_fp).or_default() += 1;
+                                }
+                                continue;
                             }
                             let Some(id) = d.id else { continue };
                             let in_source = source_fps.contains(&(d.timestamp, d.data.clone()));
@@ -1747,8 +1759,7 @@ fn sync_one(
                             // only shares (timestamp, data), and the dest copy is live.
                             let chunk_replaces = chunk_ts_data
                                 .contains(&(d.timestamp, d.data.clone()))
-                                && !chunk_fps.contains(&dest_fp)
-                                && !source_full.contains(&dest_fp);
+                                && !source_prefix.contains_key(&dest_fp);
                             if !in_source || chunk_replaces {
                                 // Older HTTP servers ignore unclipped=true. A
                                 // range-clipped row must never authorize deletion
@@ -1770,11 +1781,11 @@ fn sync_one(
                     }
                 }
                 let to_insert: Vec<Event> = chunk
-                    .iter()
+                    .into_iter()
                     .filter(|e| {
-                        !existing.contains(&(e.timestamp, e.timestamp + e.duration, e.data.clone()))
+                        let fp = (e.timestamp, e.timestamp + e.duration, e.data.clone());
+                        !consume_copy(&mut replay_copies, &fp)
                     })
-                    .cloned()
                     .collect();
                 events_sent += to_insert.len();
                 destination_count += to_insert.len() as i64;
@@ -3202,6 +3213,15 @@ mod rowid_cursor_tests {
 
     #[test]
     fn in_place_heartbeat_extension_reaches_destination() {
+        check_heartbeat_extension(5);
+    }
+
+    #[test]
+    fn zero_duration_heartbeat_at_resume_extends_in_place() {
+        check_heartbeat_extension(0);
+    }
+
+    fn check_heartbeat_extension(initial: i64) {
         let source = Datastore::new_in_memory(false);
         let dest = Datastore::new_in_memory(false);
         let cursors = Datastore::new_in_memory(false);
@@ -3212,7 +3232,7 @@ mod rowid_cursor_tests {
             .create_bucket(&make_bucket(bucket_id, device))
             .unwrap();
         let base = Utc::now() - Duration::seconds(3600);
-        let event = make_event_full(base, 0, 5, serde_json::json!({"app": "firefox"}));
+        let event = make_event_full(base, 0, initial, serde_json::json!({"app": "firefox"}));
         source.insert_events(bucket_id, &[event.clone()]).unwrap();
         let spec = SyncSpec::default();
         let pull = || {
@@ -3229,7 +3249,12 @@ mod rowid_cursor_tests {
         };
         pull();
         let before = source.get_events(bucket_id, None, None, None).unwrap()[0].id;
-        let heartbeat = make_event_full(base, 5, 55, serde_json::json!({"app": "firefox"}));
+        let heartbeat = make_event_full(
+            base,
+            initial,
+            60 - initial,
+            serde_json::json!({"app": "firefox"}),
+        );
         source.heartbeat(bucket_id, heartbeat, 60.0).unwrap();
         source.force_commit().unwrap();
         let updated = source.get_events(bucket_id, None, None, None).unwrap();
@@ -3241,6 +3266,50 @@ mod rowid_cursor_tests {
         assert_eq!(copied[0].duration, Duration::seconds(60));
         pull();
         assert_eq!(dest.get_event_count(&dest_id, None, None).unwrap(), 1);
+        source.close();
+        dest.close();
+        cursors.close();
+    }
+
+    #[test]
+    fn identical_zero_duration_occurrences_survive_incremental_pulls_and_replay() {
+        let source = Datastore::new_in_memory(false);
+        let dest = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        let bucket = "clicks";
+        let device = "peer";
+        let dest_id = "clicks-synced-from-peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        let event = make_event_full(Utc::now(), 0, 0, serde_json::json!({"key": "enter"}));
+        let pull = || {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap();
+            dest.get_event_count(dest_id, None, None).unwrap()
+        };
+        for expected in [1, 2] {
+            source
+                .insert_events(bucket, std::slice::from_ref(&event))
+                .unwrap();
+            assert_eq!(pull(), expected);
+        }
+        source
+            .insert_events(bucket, &vec![event; BATCH_SIZE + 1])
+            .unwrap();
+        let total = BATCH_SIZE as i64 + 3;
+        assert_eq!(pull(), total);
+        // Roll the local cursor back behind two pages of identical rows.
+        // A replay must account for prior pages, without inserting extras.
+        persist_rowid_cursor(&dest, &cursors, &cursor_key(device, bucket), 1, 1, bucket).unwrap();
+        assert_eq!(pull(), total);
+        assert_eq!(pull(), total);
         source.close();
         dest.close();
         cursors.close();

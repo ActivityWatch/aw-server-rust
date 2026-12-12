@@ -1629,7 +1629,14 @@ fn sync_one(
     let cursor_ctx = if let (Some(ck_did), Some(cds), Some(max_rowid)) =
         (src_device_id, cursor_ds, source_max)
     {
-        let ck = cursor_key(ck_did, &bucket_from.id);
+        let base_key = cursor_key(ck_did, &bucket_from.id);
+        // A checkpoint for a restricted range cannot certify older history.
+        // Encode the pair rather than concatenating an unescaped suffix onto
+        // a user-controlled bucket id. Unrestricted keys remain compatible.
+        let ck = match sync_spec.start {
+            Some(start) => serde_json::to_string(&(base_key, start)).map_err(|e| e.to_string())?,
+            None => base_key,
+        };
         let cursor = load_rowid_cursor(cds, &ck)?;
         let mut stored_rowid = 0;
         if let Some(saved) = cursor {
@@ -3322,6 +3329,47 @@ mod rowid_cursor_tests {
         source.close();
         destination_a.close();
         destination_b.close();
+    }
+
+    #[test]
+    fn broadening_start_date_replays_previously_excluded_history() {
+        let source = Datastore::new_in_memory(false);
+        let destination = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        let bucket = "start-scope";
+        let device = "peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        let old = make_event(-30 * 24 * 3600);
+        let newest = make_event(200);
+        source
+            .insert_events(bucket, &[old.clone(), newest.clone()])
+            .unwrap();
+        for start in [Some(newest.timestamp), None] {
+            sync_datastores_with_cursor(
+                &source,
+                &destination,
+                false,
+                None,
+                &SyncSpec {
+                    start,
+                    ..SyncSpec::default()
+                },
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap();
+        }
+        let dest_id = "start-scope-synced-from-peer";
+        let events = destination.get_events(dest_id, None, None, None).unwrap();
+        assert_eq!(
+            events.len(),
+            2,
+            "broadening the range must recover old rows: {events:?}"
+        );
+        assert!(events.iter().any(|e| e.timestamp == old.timestamp));
+        source.close();
+        destination.close();
+        cursors.close();
     }
 
     #[test]

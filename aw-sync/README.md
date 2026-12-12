@@ -110,6 +110,8 @@ We also avoid having to implement complex features such as conflict resolution, 
 - It mirrors events to all devices,
   - If you have a lot of devices you'll get a lot of duplicates, taking up a lot of space and potentially impacting performance.
 - Event deletion is not synced. Owner-originated edits (same timestamp, new data) are reconciled within 7 days of the destination resume cursor; older edits are skipped to keep peak memory bounded.
+- Cursor-based pulls treat the peer as authoritative. A destination count smaller than its saved checkpoint triggers replay to recover a restored backup. This also restores events deleted only from the destination; those deletions are not persistent exclusions.
+- Pull checkpoints live in the local aw-sync data directory, scoped to the canonical sync root, destination server URL and destination device id. Different server ports/profiles do not share progress. Changing the endpoint or device id starts a deduplicated replay; replacing a database at the same endpoint with a different history of equal or greater size is not detected by the count checkpoint.
 
 ---
 

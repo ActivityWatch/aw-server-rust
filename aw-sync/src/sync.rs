@@ -110,6 +110,23 @@ fn cursor_store_path(sync_root: &Path) -> Result<PathBuf, String> {
     Ok(cursor_store_path_in(&cursor_store_dir()?, &root))
 }
 
+/// Checkpoints describe writes to one destination, not just reads from a root.
+/// Include the server endpoint and reported device id: named/testing servers
+/// may share a local data directory (and even a device id), but not history.
+fn cursor_store_path_for_destination(
+    sync_root: &Path,
+    client: &AwClient,
+    device_id: &str,
+) -> Result<PathBuf, String> {
+    let root_path = cursor_store_path(sync_root)?;
+    // JSON encodes the pair unambiguously, including user-controlled ids.
+    let destination =
+        serde_json::to_string(&(client.baseurl.as_str(), device_id)).map_err(|e| e.to_string())?;
+    let tag = sync_root_tag(Path::new(&destination));
+    let root_stem = root_path.file_stem().unwrap().to_string_lossy();
+    Ok(root_path.with_file_name(format!("{root_stem}-{tag}.db")))
+}
+
 /// Open (or create) the pull-cursor datastore at `path`.
 fn open_or_create_cursor_ds(path: &Path) -> Result<Datastore, String> {
     if let Some(dir) = path.parent() {
@@ -350,10 +367,11 @@ pub(crate) fn sync_run_with_cursor_root(
         // Open the local cursor store so aw-sync can resume from the last-seen
         // source rowid rather than the destination's newest timestamp — fixing
         // late-arriving backfill blindness (#696). It lives in aw-sync's own
-        // state dir, root-scoped, never in the (shared) sync root (#789).
+        // state dir, scoped to root and destination, never in the (shared)
+        // sync root (#789).
         // Non-fatal: an unavailable cursor store or legacy destination takes
         // the timestamp path. Real flush errors still fail closed.
-        let cursor_ds = cursor_store_path(cursor_root)
+        let cursor_ds = cursor_store_path_for_destination(cursor_root, client, device_id)
             .and_then(|path| open_or_create_cursor_ds(&path))
             .map_err(|e| {
                 warn!("Could not open cursor datastore: {e}; falling back to timestamp-based sync");
@@ -3229,6 +3247,81 @@ mod rowid_cursor_tests {
             "data": {"seq": ts_offset_secs}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn different_destination_servers_do_not_share_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let first = AwClient::new("localhost", 5600, "test").unwrap();
+        let second = AwClient::new("localhost", 5667, "test").unwrap();
+        let path_for = |client: &AwClient| {
+            // Mirror the production path selection, relocating only the local state dir.
+            let path =
+                cursor_store_path_for_destination(root.path(), client, "same-device").unwrap();
+            local.path().join(path.file_name().unwrap())
+        };
+        let first_path = path_for(&first);
+        let second_path = path_for(&second);
+        let source = Datastore::new_in_memory(false);
+        let destination_a = Datastore::new_in_memory(false);
+        let destination_b = Datastore::new_in_memory(false);
+        let bucket = "destination-scope";
+        let device = "peer";
+        let dest_id = "destination-scope-synced-from-peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        // Both destinations have the same count and newest event, but B lacks
+        // an old backfill outside reconciliation. A's checkpoint cannot prove
+        // anything about B, even when both servers report the same device id.
+        let old = make_event(-30 * 24 * 3600);
+        let newest = make_event(200);
+        source
+            .insert_events(bucket, &[old, newest.clone()])
+            .unwrap();
+        destination_b
+            .create_bucket(&make_bucket(dest_id, device))
+            .unwrap();
+        destination_b
+            .insert_events(dest_id, &[make_event(-29 * 24 * 3600), newest])
+            .unwrap();
+        for (destination, path) in [
+            (&destination_a, &first_path),
+            (&destination_b, &second_path),
+        ] {
+            let cursors = open_or_create_cursor_ds(path).unwrap();
+            sync_datastores_with_cursor(
+                &source,
+                destination,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap();
+            cursors.close();
+        }
+        let events = destination_b.get_events(dest_id, None, None, None).unwrap();
+        assert!(
+            events.iter().any(|e| e.data["seq"] == -30 * 24 * 3600),
+            "a second destination must replay the old source row: {events:?}"
+        );
+        assert_ne!(first_path, second_path);
+        assert_eq!(path_for(&first), first_path);
+        assert_eq!(
+            cursor_store_path_for_destination(&root.path().join("."), &first, "same-device")
+                .unwrap(),
+            cursor_store_path_for_destination(root.path(), &first, "same-device").unwrap()
+        );
+        let other_host = AwClient::new("127.0.0.2", 5600, "test").unwrap();
+        assert_ne!(path_for(&other_host), first_path);
+        assert_ne!(
+            cursor_store_path_for_destination(root.path(), &first, "other-device").unwrap(),
+            cursor_store_path_for_destination(root.path(), &first, "same-device").unwrap()
+        );
+        source.close();
+        destination_a.close();
+        destination_b.close();
     }
 
     #[test]

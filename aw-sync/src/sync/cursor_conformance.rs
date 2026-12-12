@@ -207,3 +207,64 @@ fn seeded_cursor_pulls_match_projected_source_multiset() {
         source.close();
     }
 }
+
+#[test]
+fn upgrade_rejoins_legacy_multipage_heartbeat_without_losing_real_siblings() {
+    use super::{sync_datastores, BATCH_SIZE};
+    use aw_datastore::Datastore;
+
+    let month = 30 * 86_400;
+    for (age, live_tail) in [(0, false), (month, false), (0, true), (month, true)] {
+        let source = Datastore::new_in_memory(false);
+        let dest = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        source.create_bucket(&bucket(SRC)).unwrap();
+        let spec = SyncSpec::default();
+        let legacy = || sync_datastores(&source, &dest, false, None, &spec).unwrap();
+        source.insert_events(SRC, &[event(0, 10, "work")]).unwrap();
+        legacy();
+        // Catch up via the real old multi-page path. It cannot heartbeat the
+        // clipped tail onto its head after it has already written newer pages.
+        source.heartbeat(SRC, event(10, 10, "work"), 1.0).unwrap();
+        let newer: Vec<_> = (0..=BATCH_SIZE)
+            .map(|i| event(age + 60 + i as i64, 1, "later"))
+            .collect();
+        source.insert_events(SRC, &newer).unwrap();
+        legacy();
+        let split = dest.get_events(DEST, None, None, None).unwrap();
+        assert!(
+            split.contains(&event(0, 10, "work")) && split.contains(&event(10, 10, "work")),
+            "{split:?}"
+        );
+        // An unrelated overlapping source event must survive too.
+        source.insert_events(SRC, &[event(13, 3, "work")]).unwrap();
+        if live_tail {
+            // The very same interval can now be an independent source event.
+            // Recovering the full heartbeat must not discard this occurrence.
+            source.insert_events(SRC, &[event(10, 10, "work")]).unwrap();
+        }
+        let expected = source.get_events(SRC, None, None, None).unwrap();
+        assert!(expected.contains(&event(0, 20, "work")));
+        for _ in 0..2 {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &spec,
+                Some(&cursors),
+                Some("peer"),
+            )
+            .unwrap();
+            let actual = dest.get_events(DEST, None, None, None).unwrap();
+            assert_eq!(
+                multiset(&actual, false),
+                multiset(&expected, false),
+                "age={age}, live_tail={live_tail}"
+            );
+        }
+        source.close();
+        dest.close();
+        cursors.close();
+    }
+}

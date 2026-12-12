@@ -1188,6 +1188,59 @@ impl Originals {
     }
 }
 
+/// Legacy multi-page pulls could store one extended heartbeat as adjacent
+/// fragments. When replacing the head, also retire the tail, but only for
+/// an exact, unambiguous chain up to the new end. Never delete an independent
+/// row still present on the source. Probe joins, not the whole (possibly
+/// multi-day) interval, and verify stored identities before using row IDs.
+fn legacy_tail_ids(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    bucket_from: &Bucket,
+    bucket_to: &Bucket,
+    filter: Option<&PrivacyFilterEngine>,
+    head: &Event,
+    full: &Event,
+) -> Result<Vec<i64>, String> {
+    let end = full.timestamp + full.duration;
+    let mut at = head.timestamp + head.duration;
+    let mut ids = Vec::new();
+    while at < end {
+        let near = ds_to.get_events_unclipped(&bucket_to.id, Some(at), Some(at), None)?;
+        let mut candidates = near.iter().filter(|e| {
+            e.timestamp == at
+                && e.duration > Duration::zero()
+                && at + e.duration <= end
+                && e.data == full.data
+        });
+        let Some(tail) = candidates.next() else {
+            return Ok(Vec::new());
+        };
+        let Some(id) = tail.id else {
+            return Ok(Vec::new());
+        };
+        if candidates.next().is_some()
+            || ds_to.get_stored_event(&bucket_to.id, id)?.as_ref() != Some(tail)
+        {
+            return Ok(Vec::new());
+        }
+        let source = ds_from.get_events_unclipped(&bucket_from.id, Some(at), Some(at), None)?;
+        let source = match filter {
+            Some(engine) => engine.filter_events(&bucket_to.id, source),
+            None => source,
+        };
+        if source
+            .iter()
+            .any(|e| e.timestamp == at && e.data == tail.data)
+        {
+            return Ok(Vec::new());
+        }
+        ids.push(id);
+        at += tail.duration;
+    }
+    Ok(ids)
+}
+
 /// Replace dest events whose timestamp+duration still exist on the source but
 /// whose data changed.
 ///
@@ -1300,6 +1353,7 @@ fn reconcile_updated_events(
             .iter()
             .map(|e| (e.timestamp, e.duration, e.data.clone()))
             .collect();
+        let mut retired = HashSet::new();
         // Heartbeats update in place, so their rowids are already below the
         // cursor. Refresh a uniquely identified duration edit here rather
         // than expecting the incremental rowid query to return it again.
@@ -1327,6 +1381,9 @@ fn reconcile_updated_events(
                     && dst.duration != src.duration
                 {
                     let Some(id) = dst.id else { continue };
+                    if retired.contains(&id) {
+                        continue;
+                    }
                     let stored = ds_to.get_stored_event(bucket_to.id.as_str(), id)?;
                     if !stored.is_some_and(|e| {
                         e.timestamp == dst.timestamp
@@ -1342,12 +1399,20 @@ fn reconcile_updated_events(
                         count_delta += 1;
                         existing.insert(fingerprint);
                     }
-                    ds_to.delete_events_by_id(bucket_to.id.as_str(), vec![id])?;
-                    count_delta -= 1;
+                    let mut remove = if dst.timestamp + dst.duration < resume {
+                        legacy_tail_ids(ds_from, ds_to, bucket_from, bucket_to, filter, dst, src)?
+                    } else {
+                        Vec::new()
+                    };
+                    retired.extend(remove.iter().copied());
+                    remove.push(id);
+                    count_delta -= remove.len() as i64;
+                    ds_to.delete_events_by_id(bucket_to.id.as_str(), remove)?;
                     dst.duration = src.duration;
                 }
             }
         }
+        dest_events.retain(|e| !e.id.is_some_and(|id| retired.contains(&id)));
     }
 
     let mut dest_by_identity: HashMap<(DateTime<Utc>, i64), Vec<Event>> = HashMap::new();
@@ -1777,6 +1842,23 @@ fn sync_one(
                                 if stored.is_some_and(|e| {
                                     (e.timestamp, e.timestamp + e.duration, e.data) == dest_fp
                                 }) {
+                                    if chunk_replaces {
+                                        if let Some(full) = chunk.iter().find(|e| {
+                                            e.timestamp == d.timestamp
+                                                && e.data == d.data
+                                                && e.duration > d.duration
+                                        }) {
+                                            stale.extend(legacy_tail_ids(
+                                                ds_from,
+                                                ds_to,
+                                                &bucket_from,
+                                                &bucket_to,
+                                                filter,
+                                                &d,
+                                                full,
+                                            )?);
+                                        }
+                                    }
                                     stale.push(id);
                                 } else {
                                     warn!("Skipping stale deletion of event {id}: unclipped identity not verified");
@@ -1800,6 +1882,8 @@ fn sync_one(
                 }
                 // Never remove an old copy before committing its replacement.
                 if !stale.is_empty() {
+                    let mut seen = HashSet::new();
+                    stale.retain(|id| seen.insert(*id));
                     destination_count -= stale.len() as i64;
                     ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
                 }

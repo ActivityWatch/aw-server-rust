@@ -1372,10 +1372,54 @@ fn reconcile_updated_events(
             .map(|e| (e.timestamp, e.duration, e.data.clone()))
             .collect();
         let mut retired = HashSet::new();
-        // Heartbeats update in place, so their rowids are already below the
-        // cursor. Refresh a uniquely identified duration edit here rather
-        // than expecting the incremental rowid query to return it again.
+        let mut source_groups: HashMap<SourceFingerprint, Vec<&Event>> = HashMap::new();
         for src in &source_events {
+            source_groups
+                .entry((src.timestamp, src.data.clone()))
+                .or_default()
+                .push(src);
+        }
+        let mut dest_groups: HashMap<SourceFingerprint, Vec<usize>> = HashMap::new();
+        for (index, dst) in dest_events.iter().enumerate() {
+            dest_groups
+                .entry((dst.timestamp, dst.data.clone()))
+                .or_default()
+                .push(index);
+        }
+        // Heartbeats keep their rowids. Match unchanged siblings first; only
+        // one remaining source row can identify a duration edit unambiguously.
+        // Index both sides once instead of rescanning the entire window per row.
+        for (key, srcs) in source_groups {
+            let mut remaining = HashMap::new();
+            for src in &srcs {
+                *remaining.entry(src.duration).or_insert(0usize) += 1;
+            }
+            let mut unmatched = Vec::new();
+            for &index in dest_groups.get(&key).into_iter().flatten() {
+                let count = remaining.entry(dest_events[index].duration).or_default();
+                if *count > 0 {
+                    *count -= 1;
+                } else {
+                    unmatched.push(index);
+                }
+            }
+            let mut missing = Vec::new();
+            for src in &srcs {
+                let count = remaining.get_mut(&src.duration).unwrap();
+                if *count > 0 {
+                    *count -= 1;
+                    missing.push(src);
+                }
+            }
+            let src = if srcs.len() == 1 {
+                srcs[0]
+            } else if missing.len() == 1 {
+                *missing[0]
+            } else {
+                continue;
+            };
+
+            let mut replacement_needed = !missing.is_empty();
             // Overlap the lookback window. A ten-day AFK event starts before
             // lookback_start; skipping on start time leaves heartbeat
             // extensions stale forever because the rowid path never re-fetches
@@ -1385,19 +1429,9 @@ fn reconcile_updated_events(
             if src.timestamp > resume || src.timestamp + src.duration <= lookback_start {
                 continue;
             }
-            if source_events
-                .iter()
-                .filter(|e| e.timestamp == src.timestamp && e.data == src.data)
-                .count()
-                != 1
-            {
-                continue;
-            }
-            for dst in &mut dest_events {
-                if dst.timestamp == src.timestamp
-                    && dst.data == src.data
-                    && dst.duration != src.duration
-                {
+            for index in unmatched {
+                let dst = &mut dest_events[index];
+                if dst.duration != src.duration {
                     let Some(id) = dst.id else { continue };
                     if retired.contains(&id) {
                         continue;
@@ -1411,11 +1445,12 @@ fn reconcile_updated_events(
                         continue;
                     }
                     let fingerprint = (src.timestamp, src.duration, src.data.clone());
-                    if !existing.contains(&fingerprint) {
+                    if replacement_needed || !existing.contains(&fingerprint) {
                         let replacement = originals.for_insert(src.clone());
                         ds_to.insert_events(bucket_to.id.as_str(), vec![replacement])?;
                         count_delta += 1;
                         existing.insert(fingerprint);
+                        replacement_needed = false;
                     }
                     let mut remove = if dst.timestamp + dst.duration < resume {
                         legacy_tail_ids(ds_from, ds_to, bucket_from, bucket_to, filter, dst, src)?
@@ -3493,6 +3528,73 @@ mod rowid_cursor_tests {
         source.close();
         dest.close();
         cursors.close();
+    }
+
+    #[test]
+    fn heartbeat_extension_preserves_same_timestamp_data_sibling() {
+        for sibling_duration in [5, 10] {
+            let source = Datastore::new_in_memory(false);
+            let dest = Datastore::new_in_memory(false);
+            let cursors = Datastore::new_in_memory(false);
+            let bucket = "heartbeat-siblings";
+            let device = "peer";
+            let dest_id = "heartbeat-siblings-synced-from-peer";
+            source.create_bucket(&make_bucket(bucket, device)).unwrap();
+            let base = Utc::now() - Duration::hours(1);
+            let data = serde_json::json!({"app": "firefox"});
+            source
+                .insert_events(
+                    bucket,
+                    &[
+                        make_event_full(base, 0, sibling_duration, data.clone()),
+                        make_event_full(base, 0, 10, data.clone()),
+                    ],
+                )
+                .unwrap();
+            let pull = || {
+                sync_datastores_with_cursor(
+                    &source,
+                    &dest,
+                    false,
+                    None,
+                    &SyncSpec::default(),
+                    Some(&cursors),
+                    Some(device),
+                )
+                .unwrap();
+            };
+            pull();
+            let before = source.get_max_event_rowid(bucket).unwrap();
+            source
+                .heartbeat(bucket, make_event_full(base, 10, 10, data), 60.0)
+                .unwrap();
+            assert_eq!(source.get_max_event_rowid(bucket).unwrap(), before);
+            let mut expected: Vec<_> = source
+                .get_events(bucket, None, None, None)
+                .unwrap()
+                .iter()
+                .map(|e| e.duration.num_seconds())
+                .collect();
+            expected.sort_unstable();
+            assert!(
+                expected.contains(&20),
+                "heartbeat must extend one source row"
+            );
+            for _ in 0..2 {
+                pull();
+                let mut durations: Vec<_> = dest
+                    .get_events(dest_id, None, None, None)
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.duration.num_seconds())
+                    .collect();
+                durations.sort_unstable();
+                assert_eq!(durations, expected);
+            }
+            source.close();
+            dest.close();
+            cursors.close();
+        }
     }
 
     #[test]

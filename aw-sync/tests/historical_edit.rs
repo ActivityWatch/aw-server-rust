@@ -122,7 +122,18 @@ fn historical_title_edit_reaches_staging() {
     );
 
     edit_title(&src, &bucket, t0, "Real Video Title");
-    sync_push(&src, &dest);
+    let reports = aw_sync::sync_datastores(
+        &src,
+        &dest,
+        true,
+        Some("device-phone"),
+        &SyncSpec::default(),
+    )
+    .expect("sync_push failed");
+    // The edit replaces one row with one row: net zero, but one gross removal.
+    // Clients that only see the net would report nothing happened.
+    assert_eq!(reports[0].events_new, 0);
+    assert_eq!(reports[0].events_removed, 1);
 
     assert_eq!(
         titles(&dest, &bucket),

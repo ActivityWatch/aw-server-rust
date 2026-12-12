@@ -71,8 +71,23 @@ pub enum PeerOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BucketReport {
     pub bucket_id: String,
+    /// Net event-count change (additions minus reconciled deletions), not a
+    /// gross insertion count. Keep the serialized name for existing clients.
     pub events_new: i64,
+    /// Rows removed by owner-deletion reconciliation. Gross insertions are
+    /// `events_new + events_removed`. Absent in reports written before this
+    /// field existed, which read as zero removals.
+    #[serde(default)]
+    pub events_removed: i64,
     pub resumed_at: Option<DateTime<Utc>>,
+}
+
+impl BucketReport {
+    /// Gross insertions: the net change with reconciled removals added back.
+    #[cfg(any(target_os = "android", test))]
+    pub fn events_added(&self) -> i64 {
+        self.events_new + self.events_removed
+    }
 }
 
 impl SyncReport {
@@ -142,6 +157,26 @@ impl SyncReport {
             + self.pushed.iter().map(|b| b.events_new).sum::<i64>()
     }
 
+    /// Gross insertions across pulled and pushed buckets.
+    #[cfg(any(target_os = "android", test))]
+    pub fn events_added(&self) -> i64 {
+        self.all_buckets().map(BucketReport::events_added).sum()
+    }
+
+    /// Reconciled removals across pulled and pushed buckets.
+    #[cfg(any(target_os = "android", test))]
+    pub fn events_removed(&self) -> i64 {
+        self.all_buckets().map(|b| b.events_removed).sum()
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn all_buckets(&self) -> impl Iterator<Item = &BucketReport> {
+        self.peers
+            .iter()
+            .flat_map(|p| p.buckets.iter())
+            .chain(self.pushed.iter())
+    }
+
     pub fn events_pulled(&self) -> i64 {
         self.peers
             .iter()
@@ -184,16 +219,16 @@ impl SyncReport {
         let peer_n = self.peers.len();
         let mut msg = match self.mode {
             SyncMode::Pull => format!(
-                "Pulled {pulled} new events from {imported}/{peer_n} peers \
+                "Pulled {pulled} events (net change) from {imported}/{peer_n} peers \
                  ({skipped} skipped, {failed} failed)"
             ),
             SyncMode::Push => format!(
-                "Pushed {pushed} new events across {} bucket(s)",
+                "Pushed {pushed} events (net change) across {} bucket(s)",
                 self.pushed.len()
             ),
             SyncMode::Both => format!(
-                "Synced {pulled} events in from {imported}/{peer_n} peers \
-                 ({skipped} skipped, {failed} failed); pushed {pushed} events"
+                "Synced {pulled} events (net change) in from {imported}/{peer_n} peers \
+                 ({skipped} skipped, {failed} failed); pushed {pushed} events (net change)"
             ),
         };
         // Daemon and JNI log this string. Warnings (push abort, empty-dir
@@ -217,6 +252,8 @@ impl SyncReport {
             "finished": self.finished.to_rfc3339(),
             "mode": self.mode,
             "events_new": self.events_new(),
+            "events_added": self.events_added(),
+            "events_removed": self.events_removed(),
             "events_pulled": self.events_pulled(),
             "events_pushed": self.events_pushed(),
             "peers_imported": self.peers_imported(),
@@ -283,7 +320,7 @@ impl fmt::Display for SyncReport {
         )?;
         writeln!(
             f,
-            "events:   {} pulled, {} pushed ({} total)",
+            "events (net change): {} pulled, {} pushed ({} total)",
             self.events_pulled(),
             self.events_pushed(),
             self.events_new()
@@ -307,9 +344,9 @@ impl fmt::Display for SyncReport {
             for bucket in &self.pushed {
                 writeln!(
                     f,
-                    "  {}  +{} events{}",
+                    "  {}  {} events (net change){}",
                     bucket.bucket_id,
-                    bucket.events_new,
+                    format_event_delta(bucket.events_new),
                     match bucket.resumed_at {
                         Some(t) => format!("  resumed {}", t.to_rfc3339()),
                         None => String::new(),
@@ -318,6 +355,17 @@ impl fmt::Display for SyncReport {
             }
         }
         Ok(())
+    }
+}
+
+/// `events_new` is a net delta: the reconcile pass can remove rows the owner
+/// deleted, so a bucket can legitimately report a negative value. Render the
+/// sign instead of a bare `+` so the summary does not print `+-1 events`.
+fn format_event_delta(events: i64) -> String {
+    if events < 0 {
+        events.to_string()
+    } else {
+        format!("+{events}")
     }
 }
 
@@ -334,7 +382,10 @@ fn format_peer_line(peer: &PeerReport) -> String {
     };
     let events: i64 = peer.buckets.iter().map(|b| b.events_new).sum();
     match &peer.outcome {
-        PeerOutcome::Imported => format!("{host} / {did}  imported  +{events} events"),
+        PeerOutcome::Imported => format!(
+            "{host} / {did}  imported  {} events (net change)",
+            format_event_delta(events)
+        ),
         PeerOutcome::Skipped { reason } => {
             format!("{host} / {did}  skipped  {reason}")
         }
@@ -419,6 +470,70 @@ mod tests {
     }
 
     #[test]
+    fn deletion_reports_describe_net_changes() {
+        for mode in [SyncMode::Pull, SyncMode::Push, SyncMode::Both] {
+            let mut report = SyncReport::new(mode);
+            let bucket = BucketReport {
+                bucket_id: "test".into(),
+                events_new: -1,
+                events_removed: 0,
+                resumed_at: None,
+            };
+            report.peers.push(PeerReport::imported(
+                "device".into(),
+                "phone".into(),
+                PathBuf::from("/sync/test.db"),
+                vec![bucket.clone()],
+            ));
+            report.pushed.push(bucket);
+            let summary = report.summary_message();
+            assert!(summary.contains("net"), "{summary}");
+            assert!(!summary.contains("new events"), "{summary}");
+            assert!(summary.contains("-1"), "{summary}");
+            let display = report.to_string();
+            assert!(display.contains("net"), "{display}");
+            assert!(!display.contains("+-1"), "{display}");
+        }
+    }
+
+    #[test]
+    fn jni_json_reports_gross_added_and_removed_beside_net() {
+        let mut report = SyncReport::new(SyncMode::Pull);
+        report.peers.push(PeerReport::imported(
+            "device".into(),
+            "phone".into(),
+            PathBuf::from("/sync/test.db"),
+            vec![
+                // 2 inserted, 5 removed: net -3, which Android clamps to zero.
+                BucketReport {
+                    bucket_id: "a".into(),
+                    events_new: -3,
+                    events_removed: 5,
+                    resumed_at: None,
+                },
+                BucketReport {
+                    bucket_id: "b".into(),
+                    events_new: 4,
+                    events_removed: 0,
+                    resumed_at: None,
+                },
+            ],
+        ));
+        let json: serde_json::Value = serde_json::from_str(&report.to_jni_json()).unwrap();
+        assert_eq!(json["events_new"], 1, "net contract is unchanged");
+        assert_eq!(json["events_added"], 6);
+        assert_eq!(json["events_removed"], 5);
+    }
+
+    #[test]
+    fn reports_written_before_removals_were_counted_still_load() {
+        let bucket: BucketReport =
+            serde_json::from_str(r#"{"bucket_id":"x","events_new":7,"resumed_at":null}"#).unwrap();
+        assert_eq!(bucket.events_removed, 0);
+        assert_eq!(bucket.events_added(), 7);
+    }
+
+    #[test]
     fn roundtrip_json_and_counts() {
         let mut report = SyncReport::new(SyncMode::Both);
         report.peers.push(PeerReport::imported(
@@ -428,6 +543,7 @@ mod tests {
             vec![BucketReport {
                 bucket_id: "aw-watcher-window".into(),
                 events_new: 10,
+                events_removed: 0,
                 resumed_at: None,
             }],
         ));
@@ -443,6 +559,7 @@ mod tests {
         report.pushed.push(BucketReport {
             bucket_id: "aw-watcher-afk".into(),
             events_new: 3,
+            events_removed: 0,
             resumed_at: None,
         });
         report.finish();
@@ -625,6 +742,7 @@ mod tests {
             vec![BucketReport {
                 bucket_id: "aw-watcher-window".into(),
                 events_new: 7,
+                events_removed: 0,
                 resumed_at: None,
             }],
         ));

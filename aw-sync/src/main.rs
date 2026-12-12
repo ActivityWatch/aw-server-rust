@@ -100,6 +100,13 @@ enum Commands {
         /// Must be a valid absolute path to a file in the sync directory.
         #[clap(long)]
         sync_db: Option<PathBuf>,
+
+        /// Also delete destination events the source no longer has within the
+        /// edit-lookback window. Off by default: a source restored from an
+        /// older backup is indistinguishable from deliberate deletions, so
+        /// pruning can drop activity the destination holds the only copy of.
+        #[clap(long)]
+        prune_deletions: bool,
     },
 
     /// Sync subcommand
@@ -134,6 +141,13 @@ enum Commands {
         /// Must be a valid absolute path to a file in the sync directory.
         #[clap(long)]
         sync_db: Option<PathBuf>,
+
+        /// Also delete destination events the source no longer has within the
+        /// edit-lookback window. Off by default: a source restored from an
+        /// older backup is indistinguishable from deliberate deletions, so
+        /// pruning can drop activity the destination holds the only copy of.
+        #[clap(long)]
+        prune_deletions: bool,
     },
     /// List buckets and their sync status.
     List {},
@@ -262,6 +276,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         buckets: None,
         mode: None,
         sync_db: None,
+        prune_deletions: false,
     }) {
         // Start daemon
         Commands::Daemon {
@@ -269,6 +284,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             buckets,
             mode,
             sync_db,
+            prune_deletions,
         } => {
             info!("Starting daemon...");
 
@@ -303,6 +319,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 effective_buckets,
                 sync_db,
                 effective_mode,
+                prune_deletions,
             )?;
         }
         // Perform sync
@@ -312,6 +329,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             buckets,
             mode,
             sync_db,
+            prune_deletions,
         } => {
             let effective_buckets = buckets;
 
@@ -338,6 +356,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     path_db: sync_db,
                     buckets: effective_buckets,
                     start: start_date,
+                    prune_deletions,
                 };
 
                 let report =
@@ -422,6 +441,7 @@ fn daemon(
     buckets: Option<Vec<String>>,
     sync_db: Option<PathBuf>,
     mode: sync::SyncMode,
+    prune_deletions: bool,
 ) -> Result<(), Box<dyn Error>> {
     let (tx, rx) = channel();
 
@@ -446,6 +466,7 @@ fn daemon(
         buckets,
         path_db: sync_db,
         start: start_date,
+        prune_deletions,
     };
 
     loop {

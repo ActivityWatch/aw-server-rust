@@ -145,6 +145,7 @@ fn pull_db(client: &AwClient, host: &str, db_path: &Path) -> Result<SyncReport, 
         path_db: Some(db_path.to_path_buf()),
         buckets: None, // Sync all buckets by default
         start: None,
+        prune_deletions: false,
     };
     sync_run(client, &sync_spec, SyncMode::Pull)
 }
@@ -163,6 +164,7 @@ pub fn push_with_hostname(client: &AwClient, hostname: &str) -> Result<SyncRepor
         path_db: None,
         buckets: None, // Sync all buckets by default
         start: None,
+        prune_deletions: false,
     };
     sync_run(client, &sync_spec, SyncMode::Push)
 }

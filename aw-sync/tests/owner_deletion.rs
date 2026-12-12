@@ -11,6 +11,14 @@ use aw_datastore::Datastore;
 use aw_models::{Bucket, Event};
 use aw_sync::SyncSpec;
 
+/// Deletion pruning is opt-in; these tests exercise the opted-in behaviour.
+fn pruning_spec() -> SyncSpec {
+    SyncSpec {
+        prune_deletions: true,
+        ..SyncSpec::default()
+    }
+}
+
 fn memory_pair() -> (Datastore, Datastore) {
     (
         Datastore::new_in_memory(false),
@@ -63,18 +71,17 @@ fn titles(ds: &Datastore, bucket_id: &str) -> Vec<(DateTime<Utc>, String)> {
 }
 
 fn sync_push(src: &Datastore, dest: &Datastore) {
-    aw_sync::sync_datastores(src, dest, true, Some("device-phone"), &SyncSpec::default())
+    aw_sync::sync_datastores(src, dest, true, Some("device-phone"), &pruning_spec())
         .expect("sync_push failed");
 }
 
 fn sync_pull(src: &Datastore, dest: &Datastore) {
-    aw_sync::sync_datastores(src, dest, false, None, &SyncSpec::default())
-        .expect("sync_pull failed");
+    aw_sync::sync_datastores(src, dest, false, None, &pruning_spec()).expect("sync_pull failed");
 }
 
 /// Like `sync_push`, returning the per-bucket reports.
 fn sync_push_reports(src: &Datastore, dest: &Datastore) -> Vec<aw_sync::BucketReport> {
-    aw_sync::sync_datastores(src, dest, true, Some("device-phone"), &SyncSpec::default())
+    aw_sync::sync_datastores(src, dest, true, Some("device-phone"), &pruning_spec())
         .expect("sync_push failed")
 }
 
@@ -153,8 +160,8 @@ fn reused_hostname_bucket_does_not_prune_another_sources_history() {
     let dest_bucket = "window-synced-from-phone";
     for _ in 0..2 {
         let before = titles(&dest, dest_bucket);
-        let error = aw_sync::sync_datastores(&second, &dest, false, None, &SyncSpec::default())
-            .unwrap_err();
+        let error =
+            aw_sync::sync_datastores(&second, &dest, false, None, &pruning_spec()).unwrap_err();
         assert!(error.contains("creation provenance"));
         assert_eq!(
             titles(&dest, dest_bucket),
@@ -454,7 +461,7 @@ fn edited_start_clipped_event_is_not_deleted() {
     src.force_commit().unwrap();
     let spec = SyncSpec {
         start: Some(t0 + Duration::seconds(30)),
-        ..SyncSpec::default()
+        ..pruning_spec()
     };
     aw_sync::sync_datastores(&src, &dest, true, Some("device-phone"), &spec).unwrap();
     assert_eq!(titles(&dest, &bucket).len(), 2);
@@ -490,7 +497,7 @@ fn shortened_start_clipped_event_is_not_deleted() {
         src.force_commit().unwrap();
         let spec = SyncSpec {
             start: Some(t0 + Duration::seconds(30)),
-            ..SyncSpec::default()
+            ..pruning_spec()
         };
         aw_sync::sync_datastores(&src, &dest, true, Some("device-phone"), &spec).unwrap();
         assert_eq!(titles(&dest, &bucket).len(), 2);
@@ -705,7 +712,7 @@ fn historical_repair_respects_start_date_and_clipped_copies() {
     src.force_commit().unwrap();
     let spec = SyncSpec {
         start: Some(t0 + Duration::minutes(11)),
-        ..SyncSpec::default()
+        ..pruning_spec()
     };
     aw_sync::sync_datastores(&src, &dest, true, Some("device-phone"), &spec).unwrap();
     let before = titles(&dest, &bucket);
@@ -839,7 +846,7 @@ fn endpoint_zero_duration_clipped_copy_survives_source_title_edit() {
     src.force_commit().unwrap();
     let spec = SyncSpec {
         start: Some(end),
-        ..SyncSpec::default()
+        ..pruning_spec()
     };
     aw_sync::sync_datastores(&src, &dest, true, Some("device-phone"), &spec).unwrap();
     let before = dest.get_events(&bucket, None, None, None).unwrap();
@@ -1320,7 +1327,7 @@ fn import_floor_clipped_straddler_shortening_preserves_live_suffix() {
     src.force_commit().unwrap();
     let spec = SyncSpec {
         start: Some(t0 + Duration::days(1)),
-        ..SyncSpec::default()
+        ..pruning_spec()
     };
     aw_sync::sync_datastores(&src, &dest, true, Some("device-phone"), &spec).unwrap();
     delete_event_at(&src, &bucket, t0);
@@ -1338,4 +1345,40 @@ fn import_floor_clipped_straddler_shortening_preserves_live_suffix() {
         assert_eq!(row.duration, Duration::days(1));
         assert_eq!(rows.len(), 2);
     }
+}
+
+/// A source restored from an older nonempty backup keeps its bucket creation
+/// provenance and still has events in the window, so absence cannot tell it
+/// from deliberate deletions. By default the destination keeps its rows.
+#[test]
+fn default_sync_keeps_rows_a_rolled_back_source_lacks() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-android-rollback", "phone");
+    let t0 = Utc::now() - Duration::hours(2);
+    let old = [
+        event_at(t0, Duration::minutes(1), "before-backup"),
+        event_at(t0 + Duration::minutes(10), Duration::minutes(1), "newer-1"),
+        event_at(t0 + Duration::minutes(20), Duration::minutes(1), "newer-2"),
+    ];
+    src.insert_events(&bucket, &old).unwrap();
+    src.force_commit().unwrap();
+    let default_spec = SyncSpec::default();
+    aw_sync::sync_datastores(&src, &dest, true, Some("device-phone"), &default_spec).unwrap();
+    assert_eq!(titles(&dest, &bucket).len(), 3);
+
+    // Roll the source back: the newer activity is gone from it, not deleted.
+    delete_event_at(&src, &bucket, t0 + Duration::minutes(10));
+    delete_event_at(&src, &bucket, t0 + Duration::minutes(20));
+    for _ in 0..2 {
+        aw_sync::sync_datastores(&src, &dest, true, Some("device-phone"), &default_spec).unwrap();
+        assert_eq!(
+            titles(&dest, &bucket).len(),
+            3,
+            "default sync must not prune on absence alone"
+        );
+    }
+
+    // Opting in accepts that limitation and mirrors the deletions.
+    aw_sync::sync_datastores(&src, &dest, true, Some("device-phone"), &pruning_spec()).unwrap();
+    assert_eq!(titles(&dest, &bucket).len(), 1);
 }

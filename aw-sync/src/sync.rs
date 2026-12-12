@@ -39,6 +39,12 @@ pub struct SyncSpec {
     pub buckets: Option<Vec<String>>,
     /// Start of time range to sync
     pub start: Option<DateTime<Utc>>,
+    /// Delete destination rows the source no longer has (owner-originated
+    /// deletions). Off by default: absence inside the lookback window cannot
+    /// distinguish a deliberate deletion from a source restored from an older
+    /// backup, and pruning then drops activity the destination may hold the
+    /// only copy of. Edits and historical repair do not depend on this.
+    pub prune_deletions: bool,
 }
 
 impl Default for SyncSpec {
@@ -50,6 +56,7 @@ impl Default for SyncSpec {
             path_db: None,
             buckets: None,
             start: None,
+            prune_deletions: false,
         }
     }
 }
@@ -996,6 +1003,7 @@ fn reconcile_updated_events(
     bucket_to: &Bucket,
     resume_sync_at: Option<DateTime<Utc>>,
     repair_start: Option<DateTime<Utc>>,
+    prune_deletions: bool,
 ) -> Result<ReconcileCounts, String> {
     let Some(resume) = resume_sync_at else {
         return Ok(ReconcileCounts::default());
@@ -1317,7 +1325,14 @@ fn reconcile_updated_events(
     // An empty source window means the source's state cannot be distinguished
     // from a reset datastore, so it must not be read as "the owner deleted
     // everything".
-    if src_timestamps.is_empty() {
+    //
+    // Pruning is opt-in. A source restored from an older nonempty backup keeps
+    // its bucket creation provenance and has events in the window, so absence
+    // cannot tell it from a deliberate deletion; the destination would drop
+    // newer imported activity it may hold the only copy of. Without a
+    // tombstone or watermark there is no cheap signal beyond absence, so
+    // callers that accept that limitation must ask for it.
+    if !prune_deletions || src_timestamps.is_empty() {
         return Ok(counts);
     }
     for (identity, dsts) in dest_by_identity {
@@ -1492,7 +1507,11 @@ fn sync_one(
         _ => false,
     };
     let eventcount_to_old = ds_to.get_event_count(bucket_to.id.as_str())?;
-    if !can_reconcile && eventcount_to_old > 0 {
+    // Only opted-in pruning can destroy a colliding device's rows, so only it
+    // refuses. By default a provenance mismatch (a recreated bucket, an older
+    // import) degrades to the append-only behaviour sync had before
+    // reconciliation existed, with a warning below.
+    if !can_reconcile && eventcount_to_old > 0 && sync_spec.prune_deletions {
         return Err(format!(
             "Refusing to sync '{}' into nonempty '{}': bucket creation provenance is missing or differs; repair provenance or import into a fresh destination",
             bucket_from.id, bucket_to.id
@@ -1529,6 +1548,7 @@ fn sync_one(
             &bucket_to,
             resume_sync_at,
             sync_spec.start,
+            sync_spec.prune_deletions,
         )?
     } else {
         warn!("   ! Skipping edit/deletion reconciliation for '{}': creation provenance is missing or differs", bucket_to.id);

@@ -142,12 +142,17 @@ fn microsecond_creation_roundtrip_can_resume_sync() {
     different_source.create_bucket(&different_bucket).unwrap();
     different_source.force_commit().unwrap();
     let before = destination.get_events("window", None, None, None).unwrap();
+    // Opted-in pruning refuses before any write: a colliding source could
+    // otherwise have its additions pruned by the original owner.
     let error = aw_sync::sync_datastores(
         &different_source,
         &destination,
         true,
         Some("phone"),
-        &SyncSpec::default(),
+        &SyncSpec {
+            prune_deletions: true,
+            ..SyncSpec::default()
+        },
     )
     .unwrap_err();
     assert!(error.contains("creation provenance"));
@@ -155,4 +160,14 @@ fn microsecond_creation_roundtrip_can_resume_sync() {
         destination.get_events("window", None, None, None).unwrap(),
         before
     );
+    // By default a provenance mismatch degrades to append-only: a recreated
+    // source bucket must keep syncing, never fail permanently.
+    aw_sync::sync_datastores(
+        &different_source,
+        &destination,
+        true,
+        Some("phone"),
+        &SyncSpec::default(),
+    )
+    .unwrap();
 }

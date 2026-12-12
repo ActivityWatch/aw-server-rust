@@ -161,7 +161,10 @@ fn shortened_straddler_survives_microsecond_destination_rounding() {
             &destination,
             true,
             Some("phone"),
-            &SyncSpec::default(),
+            &SyncSpec {
+                prune_deletions: true,
+                ..SyncSpec::default()
+            },
         )
     };
     sync().unwrap();

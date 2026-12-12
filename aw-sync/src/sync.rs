@@ -1763,8 +1763,8 @@ fn sync_one(
                 // path, so an event crossing the start boundary is kept.  The
                 // cursor still advances past skipped rows (max_rowid already set
                 // above) so they are not re-fetched on subsequent passes.
-                // Rows reconcile_updated_events already placed on dest (edits
-                // are new source rows above the cursor) are skipped too.
+                // Reconciled rows still need stale-copy probes at their starts;
+                // only their insertion is skipped below.
                 let chunk: Vec<Event> = current_batch
                     .into_iter()
                     .filter(|e| {
@@ -1772,12 +1772,15 @@ fn sync_one(
                             .start
                             .is_none_or(|start| e.timestamp + e.duration >= start)
                     })
-                    .filter(|e| e.id.is_none_or(|id| !reconciled.contains(&id)))
                     .collect();
                 // A dropped replacement still invalidates its old destination
                 // copy. Keep its timestamp for stale-row probes even though
                 // the row itself must never be inserted or used for replay dedup.
                 let ts_set: HashSet<DateTime<Utc>> = chunk.iter().map(|e| e.timestamp).collect();
+                let chunk = chunk
+                    .into_iter()
+                    .filter(|e| e.id.is_none_or(|id| !reconciled.contains(&id)))
+                    .collect();
                 let mut originals = Originals::default();
                 let chunk = originals.project(filter, &bucket_to.id, chunk)?;
                 // Edits are delete+insert in the source: the replacement row
@@ -3595,6 +3598,73 @@ mod rowid_cursor_tests {
             dest.close();
             cursors.close();
         }
+    }
+
+    #[test]
+    fn reconciled_replacement_still_retires_different_duration_copy() {
+        let source = Datastore::new_in_memory(false);
+        let dest = Datastore::new_in_memory(false);
+        let cursors = Datastore::new_in_memory(false);
+        let bucket = "edited-siblings";
+        let device = "peer";
+        let dest_id = "edited-siblings-synced-from-peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        let base = Utc::now() - Duration::hours(1);
+        source
+            .insert_events(
+                bucket,
+                &[
+                    make_event_full(base, 0, 5, serde_json::json!({"title": "A"})),
+                    make_event_full(base, 0, 10, serde_json::json!({"title": "B"})),
+                ],
+            )
+            .unwrap();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap()
+        };
+        pull();
+        let old = source
+            .get_events(bucket, None, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.data["title"] == "A")
+            .unwrap();
+        source
+            .delete_events_by_id(bucket, vec![old.id.unwrap()])
+            .unwrap();
+        source
+            .insert_events(
+                bucket,
+                &[make_event_full(
+                    base,
+                    0,
+                    10,
+                    serde_json::json!({"title": "C"}),
+                )],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            pull();
+            let events = dest.get_events(dest_id, None, None, None).unwrap();
+            let mut titles: Vec<_> = events
+                .iter()
+                .map(|e| e.data["title"].as_str().unwrap())
+                .collect();
+            titles.sort_unstable();
+            assert_eq!(titles, vec!["B", "C"]);
+        }
+        source.close();
+        dest.close();
+        cursors.close();
     }
 
     #[test]

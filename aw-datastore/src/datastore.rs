@@ -1452,9 +1452,7 @@ impl DatastoreInstance {
     }
 
     /// Return the highest rowid currently stored for `bucket_id`, or 0 if the
-    /// bucket is empty.  Used by aw-sync to bootstrap the rowid cursor the first
-    /// time it encounters a bucket that was previously synced via the legacy
-    /// timestamp path.
+    /// bucket is empty. Used to detect rollbacks and avoid a trailing page read.
     pub fn get_max_event_rowid(
         &mut self,
         conn: &Connection,

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use aw_client_rust::blocking::AwClient;
 use chrono::{DateTime, Duration, Utc};
 
-use aw_datastore::{Datastore, DatastoreError};
+use aw_datastore::{Datastore, DatastoreError, PrivacyFilterEngine};
 use aw_models::{Bucket, Event};
 
 use crate::accessmethod::AccessMethod;
@@ -1146,6 +1146,48 @@ fn event_identity(event: &Event) -> (DateTime<Utc>, i64) {
     )
 }
 
+/// Compare in the destination's representation, but always insert the
+/// original. Running chained rules twice can turn a redaction into a drop.
+/// Retain only changed rows, scoped to one page or reconciliation window.
+#[derive(Default)]
+struct Originals(HashMap<i64, Event>);
+
+impl Originals {
+    fn project(
+        &mut self,
+        filter: Option<&PrivacyFilterEngine>,
+        bucket: &str,
+        events: Vec<Event>,
+    ) -> Result<Vec<Event>, String> {
+        let Some(filter) = filter else {
+            return Ok(events);
+        };
+        let mut visible = Vec::with_capacity(events.len());
+        for raw in events {
+            if let Some(stored) = filter.filter_event(bucket, raw.clone()) {
+                if stored.data != raw.data {
+                    let id = raw
+                        .id
+                        .ok_or("Cannot reconcile a redacted row without a source id")?;
+                    self.0.insert(id, raw);
+                }
+                visible.push(stored);
+            }
+        }
+        Ok(visible)
+    }
+
+    fn for_insert(&self, event: Event) -> Event {
+        let mut raw = event
+            .id
+            .and_then(|id| self.0.get(&id))
+            .cloned()
+            .unwrap_or(event);
+        raw.id = None;
+        raw
+    }
+}
+
 /// Replace dest events whose timestamp+duration still exist on the source but
 /// whose data changed.
 ///
@@ -1176,6 +1218,7 @@ fn reconcile_updated_events(
     bucket_to: &Bucket,
     resume_sync_at: Option<DateTime<Utc>>,
     use_unclipped_source: bool,
+    filter: Option<&PrivacyFilterEngine>,
 ) -> Result<(HashSet<i64>, i64), String> {
     let mut count_delta = 0;
     let mut on_dest: HashSet<i64> = HashSet::new();
@@ -1230,6 +1273,8 @@ fn reconcile_updated_events(
             None,
         )?
     };
+    let mut originals = Originals::default();
+    let source_events = originals.project(filter, &bucket_to.id, source_events)?;
     // Unclipped dest matches unclipped source for in-place heartbeat
     // refresh: a long AFK/window event that started before lookback_start
     // still has its original timestamp. Clipping would shift dest to
@@ -1292,8 +1337,7 @@ fn reconcile_updated_events(
                     }
                     let fingerprint = (src.timestamp, src.duration, src.data.clone());
                     if !existing.contains(&fingerprint) {
-                        let mut replacement = src.clone();
-                        replacement.id = None;
+                        let replacement = originals.for_insert(src.clone());
                         ds_to.insert_events(bucket_to.id.as_str(), vec![replacement])?;
                         count_delta += 1;
                         existing.insert(fingerprint);
@@ -1394,10 +1438,7 @@ fn reconcile_updated_events(
         if !to_insert.is_empty() {
             let replacements: Vec<Event> = to_insert
                 .into_iter()
-                .map(|mut src| {
-                    src.id = None;
-                    src
-                })
+                .map(|src| originals.for_insert(src))
                 .collect();
             count_delta += replacements.len() as i64;
             ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
@@ -1494,16 +1535,9 @@ fn sync_one(
         info!("   + Starting from beginning");
     }
 
-    // Upgrade bootstrap defers its cursor persist until the timestamp path it
-    // prefaces completes successfully (set inside the cursor block below,
-    // consumed at the end of this function).
-    let mut deferred_bootstrap_cursor: Option<(&Datastore, String, i64)> = None;
-
-    // Decide whether THIS pass will actually take the rowid fast path BEFORE
-    // calling reconcile. `cursor_ds.is_some()` is not enough: upgrade bootstrap
-    // and HTTP peers (`get_events_since_rowid` = None) both fall through to the
-    // timestamp path. Unclipped source on those passes leaves a duration+data
-    // edit's stale dest head in place (ActivityWatch/aw-server-rust#789).
+    // A nonempty destination without a checkpoint may predate the cursor.
+    // Its newest timestamp proves nothing about older backfills. Replay from
+    // zero with the same bounded pages and multiplicity checks as a retry.
     let source_max = if cursor_ds.is_some() && src_device_id.is_some() {
         ds_from.get_max_event_rowid(&bucket_from.id).transpose()?
     } else {
@@ -1514,9 +1548,6 @@ fn sync_one(
     {
         let ck = cursor_key(ck_did, &bucket_from.id);
         let cursor = load_rowid_cursor(cds, &ck)?;
-        // Only a missing cursor is a timestamp-path upgrade. For a restored
-        // destination, resuming from the newest timestamp misses backfills.
-        let bootstrap_pass = cursor.is_none() && eventcount_to_old > 0;
         let mut stored_rowid = 0;
         if let Some(saved) = cursor {
             if saved.source_rowid > max_rowid
@@ -1533,24 +1564,22 @@ fn sync_one(
             } else {
                 stored_rowid = saved.source_rowid;
             }
-        } else if !bootstrap_pass && max_rowid > 0 {
-            // Mark a fresh import before writing its first page. If the page
-            // lands but its checkpoint fails, a retry must replay from zero,
-            // not mistake the nonempty destination for a timestamp upgrade.
+        } else if eventcount_to_old == 0 && max_rowid > 0 {
+            // Explicitly mark the start of a fresh import before writing.
             persist_rowid_cursor(ds_to, cds, &ck, 0, 0, &bucket_from.id)?;
         }
-        Some((cds, ck, stored_rowid, bootstrap_pass))
+        Some((cds, ck, stored_rowid))
     } else {
         None
     };
 
-    // Use unclipped source in reconcile only when the rowid fast path will
-    // actually run. The rowid path handles duration-only edits (new source
-    // rowid, identity mismatch keeps it out of `on_dest`). For push/timestamp
-    // paths — including upgrade bootstrap and HTTP peers — clipped source
-    // lets the identity match resolve both data-only and combined
-    // duration+data edits without relying on the rowid path.
-    let use_unclipped_source = matches!(cursor_ctx, Some((_, _, _, false)));
+    let use_unclipped_source = cursor_ctx.is_some();
+    let filter = if use_unclipped_source {
+        ds_to.pull_privacy_filter()?
+    } else {
+        None
+    };
+    let filter = filter.as_ref();
     let (reconciled, count_delta) = reconcile_updated_events(
         ds_from,
         ds_to,
@@ -1558,6 +1587,7 @@ fn sync_one(
         &bucket_to,
         resume_sync_at,
         use_unclipped_source,
+        filter,
     )?;
 
     // ── Rowid cursor fast path ──────────────────────────────────────────────
@@ -1567,11 +1597,7 @@ fn sync_one(
     // edits) that have old timestamps but newer rowids, which the
     // destination-as-marker path permanently misses (#696).
     //
-    // Falls through to the timestamp-based path below when:
-    //   - cursor_ds or src_device_id is None (AwClient source, HTTP-only path), or
-    //   - ds_from.get_events_since_rowid returns None (AwClient impl), or
-    //   - no saved cursor and destination already has events (upgrade bootstrap,
-    //     see below).
+    // HTTP sources and destinations without durable cursors still use timestamps.
     // A rowid range can span newer rows belonging to other buckets. Avoid
     // scanning that suffix on every pull of a quiet bucket, or after the last page.
     let read_page = |since| {
@@ -1581,24 +1607,8 @@ fn sync_one(
             ds_from.get_events_since_rowid(&bucket_from.id, since, Some(BATCH_SIZE as u64))
         }
     };
-    if let Some((cds, ck, stored_rowid, bootstrap_pass)) = cursor_ctx {
-        if bootstrap_pass {
-            if let Some(max_rowid) = source_max {
-                // Do NOT persist the bootstrapped cursor yet: this pass still
-                // runs the timestamp path to copy events that arrived since the
-                // last timestamp-based sync. Persisting first would lose those
-                // events if the timestamp path fails partway (the next pass
-                // would skip everything below the cursor). The cursor is
-                // persisted after the timestamp path succeeds for this bucket.
-                info!(
-                    "  ⤴  Bootstrapping rowid cursor for '{}' to {} after this \
-                     timestamp-path pass (upgrade from timestamp path)",
-                    bucket_from.id, max_rowid
-                );
-                deferred_bootstrap_cursor = Some((cds, ck.clone(), max_rowid));
-            }
-            // Fall through to the timestamp path for this pass.
-        } else if let Some(first_result) = read_page(stored_rowid) {
+    if let Some((cds, ck, stored_rowid)) = cursor_ctx {
+        if let Some(first_result) = read_page(stored_rowid) {
             // Track writes for intermediate checkpoints without counting the
             // entire destination per page. Use its actual final count below.
             let mut destination_count = eventcount_to_old + count_delta;
@@ -1638,11 +1648,9 @@ fn sync_one(
                             .is_none_or(|start| e.timestamp + e.duration >= start)
                     })
                     .filter(|e| e.id.is_none_or(|id| !reconciled.contains(&id)))
-                    .map(|mut e| {
-                        e.id = None;
-                        e
-                    })
                     .collect();
+                let mut originals = Originals::default();
+                let chunk = originals.project(filter, &bucket_to.id, chunk)?;
                 // Edits are delete+insert in the source: the replacement row
                 // usually keeps the original timestamp. reconcile_updated_events
                 // only sees the EDIT_RECONCILE_LOOKBACK window and matches on
@@ -1651,15 +1659,13 @@ fn sync_one(
                 // lookback window, or when the edit changed the duration (the
                 // new row's identity no longer matches the dest row). Probe dest
                 // for rows starting at a chunk timestamp holding different data
-                // and delete them before inserting the replacement. Rows with
-                // equal data are left alone (boundary duplicates are tolerated
-                // elsewhere), and heartbeat fragments never share a timestamp,
-                // so distinct same-timestamp events are not affected in practice.
+                // and delete only verified stale copies after inserting the replacement.
                 // Replay dedup: a crash between insert_events and the cursor
                 // persist replays this page on the next pull. A destination
                 // occurrence can suppress only one incoming copy, and only
                 // if it isn't already accounted for by an earlier page.
                 let mut replay_copies: HashMap<ReplayFingerprint, usize> = HashMap::new();
+                let mut stale: Vec<i64> = Vec::new();
                 if !chunk.is_empty() {
                     let ts_set: HashSet<DateTime<Utc>> =
                         chunk.iter().map(|e| e.timestamp).collect();
@@ -1671,7 +1677,6 @@ fn sync_one(
                         .iter()
                         .map(|e| (e.timestamp, e.timestamp + e.duration, e.data.clone()))
                         .collect();
-                    let mut stale: Vec<i64> = Vec::new();
                     for (min, max) in rowid_probe_windows(&ts_set) {
                         // Pad both edges. A peer ignoring unclipped=true can
                         // otherwise shift an overlapping event onto min.
@@ -1703,6 +1708,10 @@ fn sync_one(
                         // count only copies already covered by the cursor.
                         let mut source_prefix: HashMap<ReplayFingerprint, usize> = HashMap::new();
                         let mut source_fps: HashSet<SourceFingerprint> = HashSet::new();
+                        let source_near = match filter {
+                            Some(engine) => engine.filter_events(&bucket_to.id, source_near),
+                            None => source_near,
+                        };
                         for e in source_near {
                             if !ts_set.contains(&e.timestamp) {
                                 continue;
@@ -1775,10 +1784,6 @@ fn sync_one(
                             }
                         }
                     }
-                    if !stale.is_empty() {
-                        destination_count -= stale.len() as i64;
-                        ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
-                    }
                 }
                 let to_insert: Vec<Event> = chunk
                     .into_iter()
@@ -1786,11 +1791,17 @@ fn sync_one(
                         let fp = (e.timestamp, e.timestamp + e.duration, e.data.clone());
                         !consume_copy(&mut replay_copies, &fp)
                     })
+                    .map(|e| originals.for_insert(e))
                     .collect();
                 events_sent += to_insert.len();
                 destination_count += to_insert.len() as i64;
                 for batch in to_insert.chunks(BATCH_SIZE) {
                     ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
+                }
+                // Never remove an old copy before committing its replacement.
+                if !stale.is_empty() {
+                    destination_count -= stale.len() as i64;
+                    ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
                 }
                 if source_max == Some(max_rowid) {
                     // The last page is committed below with the measured count.
@@ -2081,20 +2092,6 @@ fn sync_one(
                 );
             }
         }
-    }
-
-    // Persist a deferred bootstrap cursor only now that the timestamp path
-    // finished successfully; on any `?` error above it stays unpersisted and
-    // the next pass re-bootstraps (retry-safe).
-    if let Some((cds, ck, max_rowid)) = deferred_bootstrap_cursor {
-        persist_rowid_cursor(
-            ds_to,
-            cds,
-            &ck,
-            max_rowid,
-            eventcount_to_new,
-            &bucket_from.id,
-        )?;
     }
 
     Ok(BucketReport {
@@ -4462,12 +4459,9 @@ mod rowid_cursor_tests {
         let _ = fs::remove_dir_all(&cursor_root);
     }
 
-    /// Upgrade bootstrap: the cursor must be persisted only AFTER the
-    /// timestamp-path pass it prefaces completes successfully. If it were
-    /// persisted before the pass, a partway failure would permanently skip
-    /// the events the timestamp path had not yet copied.
+    /// Existing timestamps are not a high-water mark for older arrivals.
     #[test]
-    fn bootstrap_cursor_persists_after_timestamp_pass() {
+    fn upgrade_imports_older_backfill_and_newer_tail_exactly_once() {
         let ds_src = Datastore::new_in_memory(false);
         let ds_dest = Datastore::new_in_memory(false);
 
@@ -4485,7 +4479,7 @@ mod rowid_cursor_tests {
         ds_src
             .create_bucket(&make_bucket(bucket_id, src_hostname))
             .unwrap();
-        let initial: Vec<Event> = [10i64, 20, 30].iter().map(|&s| make_event(s)).collect();
+        let initial = [make_event(30), make_event(5), make_event(40)];
         ds_src.insert_events(bucket_id, &initial).unwrap();
         ds_src.force_commit().unwrap();
 
@@ -4495,25 +4489,31 @@ mod rowid_cursor_tests {
             .create_bucket(&make_bucket(&dest_bucket_id, "dest-host"))
             .unwrap();
         ds_dest
-            .insert_events(&dest_bucket_id, &[make_event(10)])
+            .insert_events(&dest_bucket_id, &initial[..1])
             .unwrap();
         ds_dest.force_commit().unwrap();
 
         let spec = SyncSpec::default();
-        sync_datastores_with_cursor(
-            &ds_src,
-            &ds_dest,
-            false,
-            None,
-            &spec,
-            Some(&cursor_ds),
-            Some(src_hostname),
-        )
-        .expect("bootstrap pull must succeed");
+        for _ in 0..2 {
+            sync_datastores_with_cursor(
+                &ds_src,
+                &ds_dest,
+                false,
+                None,
+                &spec,
+                Some(&cursor_ds),
+                Some(src_hostname),
+            )
+            .expect("bootstrap pull must succeed");
 
-        // After a successful bootstrap pass the cursor must equal the source
-        // max rowid — and only now, i.e. persisted after the timestamp path
-        // finished rather than before it ran.
+            let copied = ds_dest
+                .get_events(&dest_bucket_id, None, None, None)
+                .unwrap();
+            assert_eq!(copied.len(), initial.len());
+            for event in &initial {
+                assert!(copied.contains(event));
+            }
+        }
         let src_max = ds_src.get_max_event_rowid(bucket_id).unwrap();
         let stored = load_rowid_cursor(&cursor_ds, &cursor_key(src_hostname, bucket_id))
             .unwrap()
@@ -4530,11 +4530,9 @@ mod rowid_cursor_tests {
         let _ = fs::remove_dir_all(&cursor_root);
     }
 
-    /// The success-path test above cannot catch a persist-before-timestamp-path
-    /// regression: both orderings leave the same final cursor. Inject a failure
-    /// into dest writes so a premature persist would still be visible.
+    /// Failed upgrades must not certify rows they failed to write.
     #[test]
-    fn bootstrap_cursor_is_absent_when_timestamp_path_fails() {
+    fn failed_upgrade_does_not_checkpoint_unwritten_rows() {
         #[derive(Debug)]
         struct FailWrites(Datastore);
         impl AccessMethod for FailWrites {
@@ -4557,13 +4555,13 @@ mod rowid_cursor_tests {
                 AccessMethod::get_events(&self.0, id, start, end, limit)
             }
             fn insert_events(&self, _id: &str, _events: Vec<Event>) -> Result<(), String> {
-                Err("injected timestamp-path failure".into())
+                Err("injected upgrade write failure".into())
             }
             fn get_event_count(&self, id: &str) -> Result<i64, String> {
                 AccessMethod::get_event_count(&self.0, id)
             }
             fn heartbeat(&self, _id: &str, _event: Event, _duration: f64) -> Result<(), String> {
-                Err("injected timestamp-path failure".into())
+                Err("injected upgrade write failure".into())
             }
             fn delete_events_by_id(&self, id: &str, ids: Vec<i64>) -> Result<(), String> {
                 AccessMethod::delete_events_by_id(&self.0, id, ids)
@@ -4611,16 +4609,16 @@ mod rowid_cursor_tests {
             Some(&cursor_ds),
             Some(src_hostname),
         )
-        .expect_err("timestamp path must fail");
+        .expect_err("upgrade write must fail");
         assert!(
-            err.contains("injected timestamp-path failure"),
+            err.contains("injected upgrade write failure"),
             "unexpected error: {err}"
         );
         assert!(
             cursor_ds
                 .get_key_value(&cursor_key(src_hostname, bucket_id))
                 .is_err(),
-            "bootstrap cursor must not be persisted when the timestamp path fails"
+            "bootstrap cursor must not be persisted when the upgrade write fails"
         );
 
         cursor_ds.close();
@@ -4986,13 +4984,9 @@ mod rowid_cursor_tests {
         ds_dest.close();
     }
 
-    /// Production upgrade path: dest already has events, cursor_ds is present,
-    /// but no stored rowid yet. That pass falls through to the timestamp path
-    /// even though cursor_ds.is_some(). Reconcile must still use clipped source
-    /// or a duration+data edit leaves the stale dest head in place and the
-    /// deferred max-rowid cursor then hides the replacement forever.
+    /// Replaying from zero must still replace a stale pre-upgrade edit.
     #[test]
-    fn bootstrap_timestamp_path_replaces_event_with_changed_duration_and_data() {
+    fn upgrade_replaces_event_with_changed_duration_and_data() {
         let ds_src = Datastore::new_in_memory(false);
         let ds_dest = Datastore::new_in_memory(false);
 
@@ -5078,7 +5072,7 @@ mod rowid_cursor_tests {
             .unwrap();
         assert!(
             !dest.iter().any(|e| e.data["stage"] == "orig"),
-            "stale event with old data must not survive bootstrap timestamp path: {dest:?}"
+            "stale event with old data must not survive upgrade replay: {dest:?}"
         );
         assert!(
             dest.iter().any(|e| e.data["stage"] == "edited"),
@@ -5126,9 +5120,16 @@ mod rowid_cursor_tests {
         for use_rowid in [false, true] {
             dest.insert_events(&bucket.id, std::slice::from_ref(&row))
                 .unwrap();
-            let (_, delta) =
-                reconcile_updated_events(&source, &dest, &bucket, &bucket, Some(resume), use_rowid)
-                    .unwrap();
+            let (_, delta) = reconcile_updated_events(
+                &source,
+                &dest,
+                &bucket,
+                &bucket,
+                Some(resume),
+                use_rowid,
+                None,
+            )
+            .unwrap();
             assert_eq!(delta, -1);
             let rows = dest.get_events(&bucket.id, None, None, None).unwrap();
             assert_eq!(rows.len(), 2);
@@ -5241,3 +5242,6 @@ mod rowid_cursor_tests {
         assert_eq!(sync_root_tag(Path::new("/srv/a/Sync")), "075e95dff4e52683");
     }
 }
+
+#[cfg(test)]
+mod cursor_conformance;

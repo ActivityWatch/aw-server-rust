@@ -4,7 +4,7 @@ use aw_client_rust::blocking::AwClient;
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 
-use aw_datastore::{Datastore, DatastoreError};
+use aw_datastore::{Datastore, DatastoreError, PrivacyFilterEngine};
 use aw_models::{Bucket, Event};
 
 // This trait should be implemented by both AwClient and Datastore, unifying them under a single API
@@ -63,6 +63,12 @@ pub trait AccessMethod: std::fmt::Debug {
         None
     }
 
+    /// Rules applied on insert, for comparing source rows with stored copies.
+    /// A failed lookup must abort the pull, not assume unfiltered storage.
+    fn pull_privacy_filter(&self) -> Result<Option<PrivacyFilterEngine>, String> {
+        Ok(None)
+    }
+
     /// Whether this destination can durably acknowledge cursor progress.
     /// HTTP implementations probe the flush endpoint before any pull writes.
     fn supports_durable_cursors(&self) -> Result<bool, String> {
@@ -86,6 +92,14 @@ pub trait AccessMethod: std::fmt::Debug {
 /// into a panic that unwinds out of the JNI `extern "C"` frame and aborts the
 /// whole app — see ActivityWatch/aw-android#220.
 impl AccessMethod for Datastore {
+    fn pull_privacy_filter(&self) -> Result<Option<PrivacyFilterEngine>, String> {
+        match self.get_key_value("settings.privacy_filters") {
+            Ok(raw) => PrivacyFilterEngine::from_json(&raw).map(Some),
+            Err(DatastoreError::NoSuchKey(_)) => Ok(None),
+            Err(e) => Err(format!("Cannot read destination privacy filters: {e:?}")),
+        }
+    }
+
     fn get_stored_event(&self, bucket_id: &str, event_id: i64) -> Result<Option<Event>, String> {
         match Datastore::get_event(self, bucket_id, event_id) {
             Ok(event) => Ok(Some(event)),
@@ -167,6 +181,18 @@ impl AccessMethod for Datastore {
 }
 
 impl AccessMethod for AwClient {
+    fn pull_privacy_filter(&self) -> Result<Option<PrivacyFilterEngine>, String> {
+        // aw-server-rust returns JSON null for an unset setting.
+        let rules = self
+            .get_setting("privacy_filters")
+            .map_err(|e| e.to_string())?;
+        if rules.is_null() {
+            Ok(None)
+        } else {
+            PrivacyFilterEngine::from_json(&rules.to_string()).map(Some)
+        }
+    }
+
     fn get_stored_event(&self, bucket_id: &str, event_id: i64) -> Result<Option<Event>, String> {
         AwClient::get_event(self, bucket_id, event_id).map_err(|e| e.to_string())
     }

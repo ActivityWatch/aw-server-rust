@@ -1,0 +1,209 @@
+//! Exercise the real cursor pull, not the public timestamp-only sync helper.
+//! The oracle is the generated insert history, never a read from the source
+//! or a call to the production privacy, reconciliation or fingerprint code.
+use super::{create_datastore, open_or_create_cursor_ds, sync_datastores_with_cursor, SyncSpec};
+use aw_models::{Bucket, Event};
+use chrono::{DateTime, Duration, Utc};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+const SRC: &str = "window";
+const DEST: &str = "window-synced-from-peer";
+// The first rule catches double filtering: redacted rows would disappear.
+const RULES: &str = r#"[
+    {"enabled":true,"field":"title","pattern":"^(omit|hidden)$","action":"drop"},
+    {"enabled":true,"field":"title","pattern":"^secret","action":"redact","replacement":"hidden"}
+]"#;
+
+fn bucket(id: &str) -> Bucket {
+    serde_json::from_value(json!({
+        "id": id, "hostname": "peer", "type": "currentwindow", "client": "test"
+    }))
+    .unwrap()
+}
+
+fn event(seconds: i64, duration: i64, title: &str) -> Event {
+    let epoch = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    Event {
+        timestamp: epoch + Duration::seconds(seconds),
+        duration: Duration::seconds(duration),
+        data: serde_json::from_value(json!({"title": title})).unwrap(),
+        id: None,
+    }
+}
+
+// Compare multiplicities too: two distinct titles can redact to one fingerprint.
+fn multiset(events: &[Event], project: bool) -> BTreeMap<(DateTime<Utc>, i64, String), usize> {
+    let mut counts = BTreeMap::new();
+    for e in events {
+        let mut data = e.data.clone();
+        if project {
+            match data["title"].as_str().unwrap() {
+                "omit" => continue,
+                "secret-a" | "secret-b" => {
+                    data.insert("title".into(), json!("hidden"));
+                }
+                _ => {}
+            }
+        }
+        let key = (
+            e.timestamp,
+            e.duration.num_nanoseconds().unwrap(),
+            serde_json::to_string(&data).unwrap(),
+        );
+        *counts.entry(key).or_default() += 1;
+    }
+    counts
+}
+
+#[test]
+fn old_redacted_event_survives_new_same_timestamp_sibling() {
+    let source = aw_datastore::Datastore::new_in_memory(false);
+    let dest = aw_datastore::Datastore::new_in_memory(false);
+    let cursors = aw_datastore::Datastore::new_in_memory(false);
+    dest.set_key_value_and_commit("settings.privacy_filters", RULES)
+        .unwrap();
+    source.create_bucket(&bucket(SRC)).unwrap();
+    let mut history = vec![event(0, 1, "secret-a"), event(30 * 86_400, 1, "recent")];
+    source.insert_events(SRC, &history).unwrap();
+    let pull = |expected: &[Event]| {
+        sync_datastores_with_cursor(
+            &source,
+            &dest,
+            false,
+            None,
+            &SyncSpec::default(),
+            Some(&cursors),
+            Some("peer"),
+        )
+        .unwrap();
+        let actual = dest.get_events(DEST, None, None, None).unwrap();
+        assert_eq!(multiset(&actual, false), multiset(expected, true));
+    };
+    pull(&history);
+    // Only the sibling is above the cursor. The redacted row is too old
+    // for the lookback pass to repair an erroneous deletion.
+    let sibling = event(0, 2, "public");
+    source
+        .insert_events(SRC, std::slice::from_ref(&sibling))
+        .unwrap();
+    history.push(sibling);
+    pull(&history);
+    pull(&history);
+    source.close();
+    dest.close();
+    cursors.close();
+}
+
+#[test]
+fn seeded_cursor_pulls_match_projected_source_multiset() {
+    for seed in 1_u64..=16 {
+        let mut state = seed;
+        let mut draw = |n: u64| {
+            // Fixed xorshift64 sequence so the failing seed reproduces on every target.
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = |name: &str| dir.path().join(name);
+        let source = create_datastore(&db("peer.db")).unwrap();
+        source.create_bucket(&bucket(SRC)).unwrap();
+        let checkpoint = db("cursors.db");
+        let mut destination = db("local.db");
+        let mut history = Vec::new();
+        const MONTH: i64 = 30 * 86_400;
+        for round in 0..6 {
+            // Close and reopen the cursor and destination between passes. In
+            // round 4 only the destination reverts to its round-0 snapshot.
+            if round == 4 {
+                destination = db("backup.db");
+            }
+            let dest = create_datastore(&destination).unwrap();
+            if round == 4 {
+                assert!(dest.get_event_count(DEST, None, None).unwrap() > 0);
+            }
+            let latest = event(MONTH + 60 * round, 1, "recent");
+            if round == 0 {
+                dest.set_key_value_and_commit("settings.privacy_filters", RULES)
+                    .unwrap();
+                // Upgrade: the newest row is already here, but no cursor exists.
+                dest.create_bucket(&bucket(DEST)).unwrap();
+                dest.insert_events(DEST, std::slice::from_ref(&latest))
+                    .unwrap();
+                dest.force_commit().unwrap();
+            }
+            let mut rows = vec![
+                latest.clone(),
+                event(0, 2, "secret-a"),
+                event(0, 2, "secret-b"),
+                event(1, 0, "omit"),
+            ];
+            for _ in 0..(2 + draw(7)) {
+                if draw(4) == 0 {
+                    rows.push(rows[draw(rows.len() as u64) as usize].clone());
+                } else {
+                    // Ties both inside and well outside the edit lookback.
+                    let start = if draw(2) == 0 { 0 } else { MONTH - 60 };
+                    let title = ["omit", "secret-a", "secret-b", "public"][draw(4) as usize];
+                    rows.push(event(start + draw(6) as i64, draw(4) as i64, title));
+                }
+            }
+            source.insert_events(SRC, &rows).unwrap();
+            source.force_commit().unwrap();
+            history.extend(rows);
+
+            let pull = || {
+                let cursors = open_or_create_cursor_ds(&checkpoint).unwrap();
+                let result = sync_datastores_with_cursor(
+                    &source,
+                    &dest,
+                    false,
+                    None,
+                    &SyncSpec::default(),
+                    Some(&cursors),
+                    Some("peer"),
+                );
+                cursors.close();
+                result
+            };
+            // Reject the first page checkpoint after the destination write.
+            // Retrying must not multiply identical or redacted copies.
+            #[cfg(feature = "cli")]
+            if round == 2 {
+                let conn = rusqlite::Connection::open(&checkpoint).unwrap();
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_progress BEFORE INSERT ON key_value
+                     WHEN NEW.key LIKE 'sync.cursor.%'
+                     BEGIN SELECT RAISE(ABORT, 'checkpoint fault'); END;",
+                )
+                .unwrap();
+                let err = pull().unwrap_err();
+                assert!(err.contains("checkpoint fault"), "seed={seed}: {err}");
+                let partial = dest.get_events(DEST, None, None, None).unwrap();
+                assert!(
+                    partial.contains(&latest),
+                    "seed={seed}: expected a durable first page"
+                );
+                conn.execute_batch("DROP TRIGGER reject_progress").unwrap();
+            }
+            for pass in 0..2 {
+                pull()
+                    .unwrap_or_else(|err| panic!("seed={seed}, round={round}, pass={pass}: {err}"));
+                let actual = dest.get_events(DEST, None, None, None).unwrap();
+                assert_eq!(
+                    multiset(&actual, false),
+                    multiset(&history, true),
+                    "seed={seed}, round={round}, pass={pass}"
+                );
+            }
+            dest.close();
+            if round == 0 {
+                // close() checkpoints the WAL before acknowledging.
+                std::fs::copy(&destination, db("backup.db")).unwrap();
+            }
+        }
+        source.close();
+    }
+}

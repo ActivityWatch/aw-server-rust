@@ -1433,17 +1433,19 @@ impl DatastoreInstance {
         let mut list = Vec::new();
         let mut max_scanned_rowid = since_rowid;
         for row in rows {
-            match row {
-                Ok((id, event_result)) => {
-                    max_scanned_rowid = max_scanned_rowid.max(id);
-                    match event_result {
-                        Ok(event) => list.push(event),
-                        Err(err) => {
-                            warn!("Corrupt event id={id} in bucket {bucket_id} (rowid scan): {err}")
-                        }
-                    }
+            // A failed SQLite step is not a malformed event. Returning a
+            // partial page here could be mistaken for a successful end of data.
+            let (id, event_result) = row.map_err(|err| {
+                DatastoreError::InternalError(format!(
+                    "Failed to read rowid page in bucket {bucket_id}: {err}"
+                ))
+            })?;
+            max_scanned_rowid = max_scanned_rowid.max(id);
+            match event_result {
+                Ok(event) => list.push(event),
+                Err(err) => {
+                    warn!("Corrupt event id={id} in bucket {bucket_id} (rowid scan): {err}")
                 }
-                Err(err) => warn!("Failed to read row in bucket {bucket_id}: {err}"),
             }
         }
         Ok((list, max_scanned_rowid))
@@ -1878,6 +1880,13 @@ mod tests {
         assert!(
             matches!(&err, DatastoreError::InternalError(message) if message.contains("integer overflow")),
             "SQLite execution errors must not be deferred as corrupt content: {err:?}"
+        );
+        let err = ds
+            .get_events_since_rowid(&conn, "test", 0, Some(5))
+            .unwrap_err();
+        assert!(
+            matches!(&err, DatastoreError::InternalError(message) if message.contains("integer overflow")),
+            "a failed rowid page must not be reported as a successful partial pull: {err:?}"
         );
     }
 

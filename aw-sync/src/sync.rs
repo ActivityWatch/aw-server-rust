@@ -1482,6 +1482,11 @@ fn sync_one(
             } else {
                 stored_rowid = saved.source_rowid;
             }
+        } else if !bootstrap_pass && max_rowid > 0 {
+            // Mark a fresh import before writing its first page. If the page
+            // lands but its checkpoint fails, a retry must replay from zero,
+            // not mistake the nonempty destination for a timestamp upgrade.
+            persist_rowid_cursor(ds_to, cds, &ck, 0, 0, &bucket_from.id)?;
         }
         Some((cds, ck, stored_rowid, bootstrap_pass))
     } else {
@@ -4443,7 +4448,8 @@ mod rowid_cursor_tests {
     }
 
     #[test]
-    fn cursor_is_not_persisted_when_destination_flush_fails() {
+    fn failed_first_page_flush_retries_from_zero_not_timestamp() {
+        const DEST_ID: &str = "aw-watcher-test-synced-from-test-device";
         #[derive(Debug)]
         struct FlushFailDest(Datastore, bool);
         impl AccessMethod for FlushFailDest {
@@ -4484,6 +4490,9 @@ mod rowid_cursor_tests {
                 Ok(!self.1)
             }
             fn flush(&self) -> Result<(), String> {
+                if self.0.get_event_count(DEST_ID, None, None).unwrap() == 0 {
+                    return Ok(());
+                }
                 Err("injected dest crash before commit".into())
             }
         }
@@ -4502,9 +4511,13 @@ mod rowid_cursor_tests {
         ds_src
             .create_bucket(&make_bucket(bucket_id, src_hostname))
             .unwrap();
-        ds_src
-            .insert_events(bucket_id, &[make_event(10), make_event(20)])
-            .unwrap();
+        // The second page is older than everything on the first. A retry
+        // via timestamp bootstrap would silently skip this backfill.
+        let mut events: Vec<_> = (0..BATCH_SIZE)
+            .map(|i| make_event(100 + i as i64))
+            .collect();
+        events.push(make_event(1));
+        ds_src.insert_events(bucket_id, &events).unwrap();
         ds_src.force_commit().unwrap();
 
         let err = sync_datastores_with_cursor(
@@ -4521,15 +4534,31 @@ mod rowid_cursor_tests {
             err.contains("injected dest crash before commit"),
             "unexpected error: {err}"
         );
-        assert!(
-            cursor_ds
-                .get_key_value(&cursor_key(src_hostname, bucket_id))
-                .is_err(),
-            "cursor must not advance past dest writes that were never flushed"
+        assert_eq!(
+            ds_dest.0.get_event_count(DEST_ID, None, None).unwrap(),
+            BATCH_SIZE as i64
         );
+        let ck = cursor_key(src_hostname, bucket_id);
+        let before_retry = load_rowid_cursor(&cursor_ds, &ck).unwrap();
+        sync_datastores_with_cursor(
+            &ds_src,
+            &ds_dest.0,
+            false,
+            None,
+            &SyncSpec::default(),
+            Some(&cursor_ds),
+            Some(src_hostname),
+        )
+        .expect("retry must resume the rowid pull");
+        assert_eq!(
+            ds_dest.0.get_event_count(DEST_ID, None, None).unwrap(),
+            events.len() as i64
+        );
+        assert_eq!(before_retry.unwrap().source_rowid, 0);
 
         // A legacy destination with no durability barrier must still pull via
         // the timestamp path, never call flush, and never save a rowid cursor.
+        let legacy_cursors = Datastore::new_in_memory(false);
         let legacy_dest = FlushFailDest(Datastore::new_in_memory(false), true);
         sync_datastores_with_cursor(
             &ds_src,
@@ -4537,19 +4566,19 @@ mod rowid_cursor_tests {
             false,
             None,
             &SyncSpec::default(),
-            Some(&cursor_ds),
+            Some(&legacy_cursors),
             Some(src_hostname),
         )
         .expect("legacy destination must retain timestamp-path compatibility");
-        let dest_id = format!("{bucket_id}-synced-from-{src_hostname}");
         assert_eq!(
-            legacy_dest.0.get_event_count(&dest_id, None, None).unwrap(),
-            2
+            legacy_dest.0.get_event_count(DEST_ID, None, None).unwrap(),
+            events.len() as i64
         );
-        assert!(cursor_ds
+        assert!(legacy_cursors
             .get_key_value(&cursor_key(src_hostname, bucket_id))
             .is_err());
         legacy_dest.0.close();
+        legacy_cursors.close();
 
         cursor_ds.close();
         ds_src.close();

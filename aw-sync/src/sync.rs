@@ -102,7 +102,12 @@ fn cursor_store_path_in(dir: &Path, sync_root: &Path) -> PathBuf {
 /// source device id, so no per-device subdirectory is needed
 /// (ActivityWatch/aw-server-rust#789).
 fn cursor_store_path(sync_root: &Path) -> Result<PathBuf, String> {
-    Ok(cursor_store_path_in(&cursor_store_dir()?, sync_root))
+    // Both daemon and one-shot pulls must use the same local checkpoints,
+    // even if one uses a relative path, a trailing slash or a symlink.
+    let root = sync_root
+        .canonicalize()
+        .map_err(|e| format!("Cannot resolve sync root '{}': {e}", sync_root.display()))?;
+    Ok(cursor_store_path_in(&cursor_store_dir()?, &root))
 }
 
 /// Open (or create) the pull-cursor datastore at `path`.
@@ -1340,19 +1345,49 @@ fn reconcile_updated_events(
         // either it already matches or it is inserted below.
         on_dest.extend(srcs.iter().filter_map(|src| src.id));
         let mut to_insert = Vec::new();
+        let mut matched = Vec::new();
         for src in srcs {
             if let Some(idx) = dsts.iter().position(|dst| dst.data == src.data) {
                 // Still present on dest — keep it, including same-identity
                 // siblings a later source row must not treat as stale.
-                dsts.remove(idx);
+                let keep = dsts.remove(idx);
+                if !dsts.is_empty() {
+                    matched.push(keep);
+                }
             } else {
                 to_insert.push(src);
             }
         }
-        if to_insert.is_empty() && dsts.is_empty() {
+        let ts = identity.0;
+        let mut stale = Vec::new();
+        for dst in dsts {
+            let Some(id) = dst.id else { continue };
+            if !source_ts_data.contains(&(ts, dst.data.clone())) {
+                stale.push(id);
+                continue;
+            }
+            // Same start and data may be a clipped copy of a longer event.
+            // Only remove a surplus copy when both stored rows really match
+            // the full identity. Range results alone can look identical.
+            let Some(kept_id) = matched
+                .iter()
+                .find(|e| e.data == dst.data)
+                .and_then(|e| e.id)
+            else {
+                continue;
+            };
+            let exact = |event_id| -> Result<bool, String> {
+                Ok(ds_to
+                    .get_stored_event(&bucket_to.id, event_id)?
+                    .is_some_and(|e| event_identity(&e) == identity && e.data == dst.data))
+            };
+            if id != kept_id && exact(kept_id)? && exact(id)? {
+                stale.push(id);
+            }
+        }
+        if stale.is_empty() && to_insert.is_empty() {
             continue;
         }
-        let ts = identity.0;
         // Insert before delete so a crash cannot drop the row. A later pass
         // sees matching data, skips insert, and still removes remaining stale ids.
         if !to_insert.is_empty() {
@@ -1366,15 +1401,6 @@ fn reconcile_updated_events(
             count_delta += replacements.len() as i64;
             ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
         }
-        // Protect clipped dest copies: if the source still has an event with
-        // the same (timestamp, data) — even with a different (longer) end_time —
-        // the dest copy is valid and must not be deleted.  Only delete dest events
-        // whose (timestamp, data) has no counterpart in source at all.
-        let stale: Vec<i64> = dsts
-            .into_iter()
-            .filter(|dst| !source_ts_data.contains(&(dst.timestamp, dst.data.clone())))
-            .filter_map(|dst| dst.id)
-            .collect();
         if !stale.is_empty() {
             count_delta -= stale.len() as i64;
             ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
@@ -1410,6 +1436,22 @@ type ReplayFingerprint = (
     DateTime<Utc>,
     serde_json::Map<String, serde_json::Value>,
 );
+
+/// Rowid pages follow insertion order: one backfill can be months away
+/// from the rest of the page. Batch nearby starts, never the gap between
+/// distant groups. Each start belongs to exactly one inclusive window.
+fn rowid_probe_windows(starts: &HashSet<DateTime<Utc>>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut sorted: Vec<_> = starts.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut windows = Vec::new();
+    let mut remaining = sorted.as_slice();
+    while let Some(&first) = remaining.first() {
+        let n = remaining.partition_point(|&ts| ts - first <= Duration::hours(1));
+        windows.push((first, remaining[n - 1]));
+        remaining = &remaining[n..];
+    }
+    windows
+}
 
 /// Syncs a single bucket from one datastore to another
 fn sync_one(
@@ -1617,20 +1659,24 @@ fn sync_one(
                 if !chunk.is_empty() {
                     let ts_set: HashSet<DateTime<Utc>> =
                         chunk.iter().map(|e| e.timestamp).collect();
-                    let min_ts = ts_set.iter().min().copied();
-                    let max_ts = ts_set.iter().max().copied();
+                    let chunk_ts_data: HashSet<_> = chunk
+                        .iter()
+                        .map(|e| (e.timestamp, e.data.clone()))
+                        .collect();
+                    let chunk_fps: HashSet<ReplayFingerprint> = chunk
+                        .iter()
+                        .map(|e| (e.timestamp, e.timestamp + e.duration, e.data.clone()))
+                        .collect();
                     let mut stale: Vec<i64> = Vec::new();
-                    if let (Some(min), Some(max)) = (min_ts, max_ts) {
-                        // get_events end bound is exclusive; one second past
-                        // the newest chunk timestamp covers ns precision.
-                        // Use unclipped to preserve original timestamps: get_events
-                        // clips events to the query window, which can shift a dest
-                        // event's timestamp to match a chunk event at the boundary
-                        // and trigger false deletion.
+                    for (min, max) in rowid_probe_windows(&ts_set) {
+                        // Pad both edges. A peer ignoring unclipped=true can
+                        // otherwise shift an overlapping event onto min.
+                        let start = min - Duration::seconds(1);
+                        let end = max + Duration::seconds(1);
                         let near = ds_to.get_events_unclipped(
                             bucket_to.id.as_str(),
-                            Some(min),
-                            Some(max + Duration::seconds(1)),
+                            Some(start),
+                            Some(end),
                             None,
                         )?;
                         // Reconcile against the SOURCE, not against the chunk:
@@ -1645,8 +1691,8 @@ fn sync_one(
                         // coexisting events are never deleted.
                         let source_near = ds_from.get_events_unclipped(
                             bucket_from.id.as_str(),
-                            Some(min),
-                            Some(max + Duration::seconds(1)),
+                            Some(start),
+                            Some(end),
                             None,
                         )?;
                         // (timestamp, data) — protects clipped dest copies; see
@@ -1665,31 +1711,40 @@ fn sync_one(
                         // The original source row was deleted and re-inserted with the
                         // new duration (new rowid in the chunk), so source_fps still
                         // contains the (timestamp, data) key and cannot detect this.
-                        let chunk_ts_data: HashSet<(DateTime<Utc>, _)> = chunk
-                            .iter()
-                            .map(|e| (e.timestamp, e.data.clone()))
-                            .collect();
-                        let chunk_fps: HashSet<(DateTime<Utc>, DateTime<Utc>, _)> = chunk
-                            .iter()
-                            .map(|e| (e.timestamp, e.timestamp + e.duration, e.data.clone()))
-                            .collect();
-                        for d in near {
-                            existing.insert((
-                                d.timestamp,
-                                d.timestamp + d.duration,
-                                d.data.clone(),
-                            ));
-                            let Some(id) = d.id else { continue };
-                            if !ts_set.contains(&d.timestamp) {
+                        for mut d in near {
+                            // A long event can overlap several windows. Only
+                            // its own window may deduplicate or replace it.
+                            if d.timestamp < min
+                                || d.timestamp > max
+                                || !ts_set.contains(&d.timestamp)
+                            {
                                 continue;
                             }
+                            // A clipped tail would look like a different
+                            // duration and cause a duplicate on replay.
+                            if d.timestamp + d.duration == end {
+                                if let Some(id) = d.id {
+                                    if let Some(stored) =
+                                        ds_to.get_stored_event(&bucket_to.id, id)?
+                                    {
+                                        if stored.timestamp != d.timestamp {
+                                            continue;
+                                        }
+                                        d = stored;
+                                    }
+                                }
+                            }
+                            let dest_fp = (d.timestamp, d.timestamp + d.duration, d.data.clone());
+                            if chunk_fps.contains(&dest_fp) {
+                                existing.insert(dest_fp.clone());
+                            }
+                            let Some(id) = d.id else { continue };
                             let in_source = source_fps.contains(&(d.timestamp, d.data.clone()));
                             // Chunk has same (timestamp, data) but different end_time →
                             // this is a duration-only replacement, not just a coexisting
                             // event. Unless the source still holds the dest row's exact
                             // interval: then the chunk event is a distinct sibling that
                             // only shares (timestamp, data), and the dest copy is live.
-                            let dest_fp = (d.timestamp, d.timestamp + d.duration, d.data.clone());
                             let chunk_replaces = chunk_ts_data
                                 .contains(&(d.timestamp, d.data.clone()))
                                 && !chunk_fps.contains(&dest_fp)
@@ -3211,6 +3266,9 @@ mod rowid_cursor_tests {
             end: Option<DateTime<Utc>>,
             limit: Option<u64>,
         ) -> Result<Vec<Event>, String> {
+            if let (Some(start), Some(end)) = (start, end) {
+                assert!(end - start <= EDIT_RECONCILE_LOOKBACK, "unbounded probe");
+            }
             AccessMethod::get_events(&self.0, id, start, end, limit)
         }
         fn insert_events(&self, id: &str, events: Vec<Event>) -> Result<(), String> {
@@ -3229,6 +3287,61 @@ mod rowid_cursor_tests {
             AccessMethod::get_stored_event(&self.0, id, event_id)
         }
         // Deliberately inherit get_events_unclipped: old HTTP servers ignore it.
+    }
+
+    #[test]
+    fn rowid_probes_batch_dense_starts_but_skip_distant_gaps() {
+        let now = Utc::now();
+        let old = now - Duration::days(30);
+        let mut starts: HashSet<_> = (0..=3600).map(|s| now + Duration::seconds(s)).collect();
+        starts.insert(old);
+        assert_eq!(
+            rowid_probe_windows(&starts),
+            vec![(old, old), (now, now + Duration::hours(1))]
+        );
+    }
+
+    #[test]
+    fn mixed_backfill_page_bounds_probes_and_replays_overlapping_events() {
+        let source = Datastore::new_in_memory(false);
+        let dest = ClippingDestination(Datastore::new_in_memory(false));
+        let cursors = Datastore::new_in_memory(false);
+        let bucket = "mixed";
+        let device = "peer";
+        let dest_id = "mixed-synced-from-peer";
+        source.create_bucket(&make_bucket(bucket, device)).unwrap();
+        let base = Utc::now() - Duration::days(31);
+        let day = 86_400;
+        // The middle event crosses two probes. On replay, a clipping backend
+        // returns a fragment at each, neither of which is the stored event.
+        let events = [
+            make_event_full(base, 30 * day, 2, serde_json::json!({"n": 3})),
+            make_event_full(base, 0, 16 * day, serde_json::json!({"n": 1})),
+            make_event_full(base, 15 * day, 2, serde_json::json!({"n": 2})),
+        ];
+        source.insert_events(bucket, &events).unwrap();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some(device),
+            )
+            .unwrap();
+        };
+        pull();
+        persist_rowid_cursor(&dest, &cursors, &cursor_key(device, bucket), 0, 0, bucket).unwrap();
+        pull();
+        assert_eq!(
+            dest.0.get_events(dest_id, None, None, None).unwrap(),
+            source.get_events(bucket, None, None, None).unwrap()
+        );
+        source.close();
+        dest.0.close();
+        cursors.close();
     }
 
     #[test]
@@ -4907,6 +5020,55 @@ mod rowid_cursor_tests {
         ds_src.close();
         ds_dest.close();
         let _ = fs::remove_dir_all(&cursor_root);
+    }
+
+    #[test]
+    fn cursor_store_unifies_root_aliases() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("Sync");
+        fs::create_dir(&root).unwrap();
+        let expected = cursor_store_path(&root).unwrap();
+        assert_eq!(cursor_store_path(&root.join("")).unwrap(), expected);
+        assert_eq!(cursor_store_path(&root.join("../Sync")).unwrap(), expected);
+        #[cfg(unix)]
+        {
+            let link = parent.path().join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert_eq!(cursor_store_path(&link).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn reconcile_removes_only_surplus_exact_duplicates() {
+        let source = Datastore::new_in_memory(false);
+        let dest = Datastore::new_in_memory(false);
+        let bucket = make_bucket("duplicates", "peer");
+        source.create_bucket(&bucket).unwrap();
+        dest.create_bucket(&bucket).unwrap();
+        let row = make_event(1);
+        let mut sibling = row.clone();
+        sibling
+            .data
+            .insert("seq".to_string(), serde_json::json!(42));
+        let original = [row.clone(), sibling];
+        source.insert_events(&bucket.id, &original).unwrap();
+        dest.insert_events(&bucket.id, &original).unwrap();
+        let resume = row.timestamp + Duration::seconds(2);
+        for use_rowid in [false, true] {
+            dest.insert_events(&bucket.id, std::slice::from_ref(&row))
+                .unwrap();
+            let (_, delta) =
+                reconcile_updated_events(&source, &dest, &bucket, &bucket, Some(resume), use_rowid)
+                    .unwrap();
+            assert_eq!(delta, -1);
+            let rows = dest.get_events(&bucket.id, None, None, None).unwrap();
+            assert_eq!(rows.len(), 2);
+            for event in &original {
+                assert!(rows.iter().any(|e| e.data == event.data));
+            }
+        }
+        source.close();
+        dest.close();
     }
 
     /// Exercise the production directory resolver, not just the path builder.

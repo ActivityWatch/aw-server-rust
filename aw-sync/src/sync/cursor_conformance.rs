@@ -96,6 +96,68 @@ fn old_redacted_event_survives_new_same_timestamp_sibling() {
 }
 
 #[test]
+fn dropped_replacement_retires_old_copy_and_preserves_live_siblings() {
+    for (age, keep_sibling) in [
+        (0, false),
+        (0, true),
+        (30 * 86_400, false),
+        (30 * 86_400, true),
+    ] {
+        let source = aw_datastore::Datastore::new_in_memory(false);
+        let dest = aw_datastore::Datastore::new_in_memory(false);
+        let cursors = aw_datastore::Datastore::new_in_memory(false);
+        dest.set_key_value_and_commit("settings.privacy_filters", RULES)
+            .unwrap();
+        source.create_bucket(&bucket(SRC)).unwrap();
+        let pull = || {
+            sync_datastores_with_cursor(
+                &source,
+                &dest,
+                false,
+                None,
+                &SyncSpec::default(),
+                Some(&cursors),
+                Some("peer"),
+            )
+            .unwrap();
+        };
+        let original = event(0, 1, "public");
+        let sibling = event(0, 1, "secret-a");
+        let latest = event(age + 60, 1, "recent");
+        let mut expected = vec![latest.clone()];
+        if keep_sibling {
+            expected.push(sibling);
+        }
+        let mut initial = expected.clone();
+        initial.push(original);
+        source.insert_events(SRC, &initial).unwrap();
+        pull();
+        let id = source
+            .get_events(SRC, None, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.data["title"] == "public")
+            .unwrap()
+            .id
+            .unwrap();
+        source.delete_events_by_id(SRC, vec![id]).unwrap();
+        source.insert_events(SRC, &[event(0, 1, "omit")]).unwrap();
+        for _ in 0..2 {
+            pull();
+            let actual = dest.get_events(DEST, None, None, None).unwrap();
+            assert_eq!(
+                multiset(&actual, false),
+                multiset(&expected, true),
+                "age={age}, keep_sibling={keep_sibling}"
+            );
+        }
+        source.close();
+        dest.close();
+        cursors.close();
+    }
+}
+
+#[test]
 fn seeded_cursor_pulls_match_projected_source_multiset() {
     for seed in 1_u64..=16 {
         let mut state = seed;

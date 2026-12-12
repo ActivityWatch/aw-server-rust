@@ -273,6 +273,8 @@ impl Command {
             Command::GetBucket(id)
             | Command::GetEvent(id, _)
             | Command::GetEvents(id, ..)
+            | Command::GetEventsSinceRowid(id, ..)
+            | Command::GetMaxEventRowid(id)
             | Command::GetEventCount(id, ..) => Some(id),
             _ => None,
         }

@@ -1739,6 +1739,10 @@ fn sync_one(
                     })
                     .filter(|e| e.id.is_none_or(|id| !reconciled.contains(&id)))
                     .collect();
+                // A dropped replacement still invalidates its old destination
+                // copy. Keep its timestamp for stale-row probes even though
+                // the row itself must never be inserted or used for replay dedup.
+                let ts_set: HashSet<DateTime<Utc>> = chunk.iter().map(|e| e.timestamp).collect();
                 let mut originals = Originals::default();
                 let chunk = originals.project(filter, &bucket_to.id, chunk)?;
                 // Edits are delete+insert in the source: the replacement row
@@ -1756,9 +1760,7 @@ fn sync_one(
                 // if it isn't already accounted for by an earlier page.
                 let mut replay_copies: HashMap<ReplayFingerprint, usize> = HashMap::new();
                 let mut stale: Vec<i64> = Vec::new();
-                if !chunk.is_empty() {
-                    let ts_set: HashSet<DateTime<Utc>> =
-                        chunk.iter().map(|e| e.timestamp).collect();
+                if !ts_set.is_empty() {
                     let chunk_ts_data: HashSet<_> = chunk
                         .iter()
                         .map(|e| (e.timestamp, e.data.clone()))

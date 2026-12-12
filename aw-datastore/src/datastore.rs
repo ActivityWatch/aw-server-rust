@@ -106,6 +106,11 @@ pub(crate) fn events_source(db_version: i32, prefer_endtime: bool) -> &'static s
     }
 }
 
+// A timestamp index forces a full bucket scan and sort on every page.
+// NOT INDEXED still permits the INTEGER PRIMARY KEY seek, across all schemas.
+const ROWID_PAGE_SQL: &str = "SELECT id, starttime, endtime, data FROM events NOT INDEXED \
+     WHERE bucketrow = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3";
+
 fn _create_tables(conn: &Connection, version: i32) -> bool {
     let mut first_init = false;
 
@@ -1410,12 +1415,7 @@ impl DatastoreInstance {
             }
         };
         let limit: i64 = limit_opt.map(|l| l as i64).unwrap_or(-1);
-        let source = events_source(self.db_version, false);
-        let sql = format!(
-            "SELECT id, starttime, endtime, data FROM {source} \
-             WHERE bucketrow = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3"
-        );
-        let mut stmt = conn.prepare_cached(&sql).map_err(|e| {
+        let mut stmt = conn.prepare_cached(ROWID_PAGE_SQL).map_err(|e| {
             DatastoreError::InternalError(format!("Failed to prepare get_events_since_rowid: {e}"))
         })?;
         // Extract the id from every row before attempting full parse so that
@@ -1825,6 +1825,25 @@ impl DatastoreInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rowid_page_seeks_after_cursor_without_sorting() {
+        let conn = Connection::open_in_memory().unwrap();
+        let _ds = DatastoreInstance::new(&conn, true).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {ROWID_PAGE_SQL}");
+        let plan = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map([1, 100, 5], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" ");
+        assert!(
+            plan.contains("rowid>?") && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
+    }
 
     #[test]
     fn strict_event_read_propagates_sqlite_step_errors() {

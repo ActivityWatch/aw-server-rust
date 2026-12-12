@@ -146,12 +146,26 @@ fn open_or_create_cursor_ds(path: &Path) -> Result<Datastore, String> {
     Ok(ds)
 }
 
-/// Key identifying the last-synced source rowid for a given (device, bucket) pair.
+/// Rowids belong to the selected SQLite file, not just its advertised device.
+/// Both daemon and CLI pulls enter through `pull_from_remotes`, so canonical
+/// aliases of the same selected file share progress. Old device-only keys are
+/// intentionally not migrated: their file of origin is unknown, so replay.
+fn source_cursor_identity(db: &RemoteDb) -> Result<String, String> {
+    let path = db.path.canonicalize().map_err(|e| {
+        format!(
+            "Could not identify source database {}: {e}",
+            db.path.display()
+        )
+    })?;
+    serde_json::to_string(&("source-file-v1", &db.device_id, utf8_db_path(&path)?))
+        .map_err(|e| e.to_string())
+}
+
+/// Key identifying the last-synced source rowid for a source identity/bucket pair.
 ///
 /// Components are joined with U+001F (ASCII unit separator). Any U+001F within
 /// a component is percent-encoded as `%1F` so the separator remains unambiguous
 /// even for user-controlled device and bucket IDs that may contain control chars.
-/// For normal watcher-generated IDs the key format is unchanged (replace is no-op).
 fn cursor_key(src_device_id: &str, bucket_id: &str) -> String {
     // Escape `%` before `\u{1f}` so that a literal `%1F` in an input string
     // cannot collide with an escaped unit-separator: "A%1F" → "A%251F" while
@@ -709,10 +723,19 @@ fn pull_from_remotes(
     let mut last_err: Option<String> = None;
     for (db, ds_from) in remotes {
         attempted += 1;
-        let src_did = Some(db.device_id.as_str());
-        match sync_datastores_with_cursor(
-            *ds_from, dest, false, None, sync_spec, cursor_ds, src_did,
-        ) {
+        let identity = cursor_ds.map(|_| source_cursor_identity(db)).transpose();
+        let result = identity.and_then(|identity| {
+            sync_datastores_with_cursor(
+                *ds_from,
+                dest,
+                false,
+                None,
+                sync_spec,
+                cursor_ds,
+                identity.as_deref(),
+            )
+        });
+        match result {
             Ok(buckets) => {
                 succeeded += 1;
                 if record_peers {
@@ -3369,6 +3392,130 @@ mod rowid_cursor_tests {
         source.close();
         destination_a.close();
         destination_b.close();
+    }
+
+    #[test]
+    fn selected_file_identity_is_canonical_across_pull_entrypoints() {
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("peer");
+        let folder = host.join("same-device");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("sync.db");
+        fs::write(&path, []).unwrap();
+        let daemon = RemoteDb {
+            hostname: "peer".into(),
+            device_id: "same-device".into(),
+            path: path.clone(),
+            size: 0,
+        };
+        let cli = RemoteDb {
+            path: host.join(".").join("same-device").join("sync.db"),
+            ..daemon.clone()
+        };
+        assert_eq!(
+            source_cursor_identity(&daemon).unwrap(),
+            source_cursor_identity(&cli).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            let alias = root.path().join("alias.db");
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            let linked = RemoteDb {
+                path: alias,
+                ..daemon.clone()
+            };
+            assert_eq!(
+                source_cursor_identity(&daemon).unwrap(),
+                source_cursor_identity(&linked).unwrap()
+            );
+        }
+        fs::write(folder.join("test.db"), []).unwrap();
+        let other = RemoteDb {
+            path: folder.join("test.db"),
+            ..daemon.clone()
+        };
+        assert_ne!(
+            source_cursor_identity(&daemon).unwrap(),
+            source_cursor_identity(&other).unwrap()
+        );
+        fs::remove_file(&path).unwrap();
+        assert!(source_cursor_identity(&daemon).is_err());
+    }
+
+    #[test]
+    fn switching_same_device_peer_files_replays_distinct_old_history() {
+        for second_count in [2, 3] {
+            let root = tempfile::tempdir().unwrap();
+            let device = "same-device";
+            let bucket = "source-scope";
+            let dest_id = "source-scope-synced-from-peer";
+            let first_path = root.path().join("test.db");
+            let second_path = root.path().join("sync.db");
+            let first = create_datastore(&first_path).unwrap();
+            let second = create_datastore(&second_path).unwrap();
+            let destination = Datastore::new_in_memory(false);
+            let cursors = Datastore::new_in_memory(false);
+            let newest = make_event(200);
+            for (source, offset) in [(&first, -30 * 24 * 3600), (&second, -29 * 24 * 3600)] {
+                source.create_bucket(&make_bucket(bucket, "peer")).unwrap();
+                source
+                    .insert_events(bucket, &[make_event(offset), newest.clone()])
+                    .unwrap();
+                source.force_commit().unwrap();
+            }
+            if second_count == 3 {
+                second.insert_events(bucket, &[make_event(300)]).unwrap();
+                second.force_commit().unwrap();
+            }
+            // Old device-only progress is ambiguous and must not be inherited.
+            persist_rowid_cursor(
+                &destination,
+                &cursors,
+                &cursor_key(device, bucket),
+                2,
+                0,
+                dest_id,
+            )
+            .unwrap();
+            for (path, source) in [
+                (&first_path, &first),
+                (&second_path, &second),
+                (&second_path, &second),
+                (&first_path, &first),
+            ] {
+                let peer = RemoteDb {
+                    hostname: "peer".into(),
+                    device_id: device.into(),
+                    path: path.clone(),
+                    size: 0,
+                };
+                pull_from_remotes(
+                    &[(&peer, source as &dyn AccessMethod)],
+                    &destination,
+                    &SyncSpec {
+                        path: root.path().to_path_buf(),
+                        ..SyncSpec::default()
+                    },
+                    &mut SyncReport::new(SyncMode::Pull),
+                    true,
+                    Some(&cursors),
+                )
+                .unwrap();
+            }
+            let events = destination.get_events(dest_id, None, None, None).unwrap();
+            assert!(events.iter().any(|e| e.data["seq"] == -29 * 24 * 3600),
+                "switching to a same-device file with an equal-or-higher maximum must recover its old history: {events:?}");
+            assert!(events.iter().any(|e| e.data["seq"] == -30 * 24 * 3600));
+            assert_eq!(
+                events.len(),
+                second_count + 1,
+                "repeated pulls must not duplicate shared rows"
+            );
+            first.close();
+            second.close();
+            destination.close();
+            cursors.close();
+        }
     }
 
     #[test]

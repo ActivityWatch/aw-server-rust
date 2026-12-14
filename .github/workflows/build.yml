@@ -100,12 +100,12 @@ jobs:
       run: cargo test -p aw-client-rust --features cli --verbose
     # Only upload debug binaries on branch pushes (aw-webui's CI downloads
     # binaries-Linux from master push runs); PR runs do not consume them.
+    # Keep default 90-day retention so aw-webui CI stays green across quiet periods.
     - if: github.event_name == 'push'
       uses: actions/upload-artifact@v7
       with:
         # TODO: These binaries are debug builds
         name: binaries-${{runner.os}}
-        retention-days: 14
         path: |
           target/*/aw-server
           target/*/aw-server.exe

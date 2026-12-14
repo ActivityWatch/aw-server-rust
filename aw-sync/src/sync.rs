@@ -1776,33 +1776,33 @@ fn sync_one(
             // compare against the wrong row — insert directly instead.
             if !chunk.is_empty() && pages_written == 0 {
                 let oldest = chunk.remove(0);
-                let prev_last = if reconcile.mutated {
-                    ds_to
-                        .get_events(bucket_to.id.as_str(), None, None, Some(1))?
-                        .into_iter()
-                        .next()
-                } else {
-                    most_recent_events.first().cloned()
-                };
+                let oldest_ts = oldest.timestamp;
+                let window_end = oldest_ts + Duration::milliseconds(1);
+                // Count rows covering `oldest_ts` before and after `heartbeat()`
+                // via an O(log N) indexed range query instead of `get_events(limit=1)`.
+                // This accurately detects inserts even when the destination holds a
+                // zero-duration tie at `oldest_ts` (ordered before the new row by
+                // `endtime ASC`), while still returning 0 for in-place merges and
+                // destination privacy-rule drops.
+                let before_at_ts = ds_to
+                    .get_events(
+                        bucket_to.id.as_str(),
+                        Some(oldest_ts),
+                        Some(window_end),
+                        None,
+                    )?
+                    .len();
                 ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
                 events_sent += 1;
-                // Check the newest destination row after heartbeat so both
-                // in-place merges and destination privacy-rule drops report 0
-                // new rows rather than overcounting.
-                let after_last = ds_to
-                    .get_events(bucket_to.id.as_str(), None, None, Some(1))?
-                    .into_iter()
-                    .next();
-                let inserted_row = match (
-                    prev_last.as_ref().and_then(|e| e.id),
-                    after_last.as_ref().and_then(|e| e.id),
-                ) {
-                    (Some(before_id), Some(after_id)) => before_id != after_id,
-                    (None, Some(_)) => true,
-                    // Dropped by destination privacy rules or still empty
-                    (_, None) => false,
-                };
-                if inserted_row {
+                let after_at_ts = ds_to
+                    .get_events(
+                        bucket_to.id.as_str(),
+                        Some(oldest_ts),
+                        Some(window_end),
+                        None,
+                    )?
+                    .len();
+                if after_at_ts > before_at_ts {
                     new_events_count += 1;
                 }
             }
@@ -3085,6 +3085,66 @@ mod peer_fingerprint_tests {
         assert!(
             !cached_bucket_matches_dest(&python_initial_pull_cached, &cleared_meta, &ds),
             "cleared bucket after initial full pull without metadata.end must invalidate"
+        );
+    }
+
+    #[test]
+    fn heartbeat_insert_at_zero_duration_tie_counts_new_event() {
+        let ds_from = Datastore::new_in_memory(false);
+        let ds_to = Datastore::new_in_memory(false);
+        let t0 = Utc::now() - Duration::minutes(10);
+
+        let src_bucket: Bucket = serde_json::from_value(serde_json::json!({
+            "id": "aw-watcher-android_peer",
+            "type": "currentwindow",
+            "hostname": "peer",
+            "client": "test"
+        }))
+        .unwrap();
+        let mut dst_bucket = src_bucket.clone();
+        dst_bucket.id = "aw-watcher-android_peer-synced-from-peer".to_string();
+        ds_from.create_bucket(&src_bucket).unwrap();
+        ds_to.create_bucket(&dst_bucket).unwrap();
+
+        let mut data_a = serde_json::Map::new();
+        data_a.insert("app".into(), serde_json::json!("AppA"));
+        let mut data_b = serde_json::Map::new();
+        data_b.insert("app".into(), serde_json::json!("AppB"));
+
+        // Destination already has a zero-duration event A at t0.
+        let ev_a = Event {
+            id: None,
+            timestamp: t0,
+            duration: Duration::zero(),
+            data: data_a,
+        };
+        ds_to
+            .insert_events(&dst_bucket.id, std::slice::from_ref(&ev_a))
+            .unwrap();
+        ds_to.force_commit().unwrap();
+
+        // Source has A plus a different-data event B at the same timestamp t0 with duration 5s.
+        let ev_b = Event {
+            id: None,
+            timestamp: t0,
+            duration: Duration::seconds(5),
+            data: data_b,
+        };
+        ds_from
+            .insert_events(&src_bucket.id, &[ev_a, ev_b])
+            .unwrap();
+        ds_from.force_commit().unwrap();
+
+        let spec = SyncSpec {
+            path: PathBuf::new(),
+            path_db: None,
+            buckets: None,
+            start: None,
+        };
+        let report = sync_one(&ds_from, &ds_to, src_bucket, dst_bucket, &spec, false).unwrap();
+        assert_eq!(
+            report.events_new, 1,
+            "inserting B at a zero-duration tie timestamp must count as 1 new event"
         );
     }
 }

@@ -98,10 +98,11 @@ pub struct RegexRule {
 /// fallback path.
 fn has_possessive_quantifier(pattern: &str) -> bool {
     let bytes = pattern.as_bytes();
-    let maybe_verbose = pattern.contains("(?") && pattern.contains('x');
     let mut i = 0;
     let mut in_class_depth: usize = 0;
     let mut class_just_started = false;
+    let mut verbose = false;
+    let mut verbose_stack: Vec<bool> = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -140,10 +141,77 @@ fn has_possessive_quantifier(pattern: &str) -> bool {
             continue;
         }
 
-        if b == b'#' && maybe_verbose {
+        if b == b'#' && verbose {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            continue;
+        }
+
+        if b == b'(' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'?' {
+                // Inline comment `(?#...)`
+                if i + 2 < bytes.len() && bytes[i + 2] == b'#' {
+                    i += 3;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b')' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                // Check for inline flag directive `(?flags)` or scoped group `(?flags:...)`.
+                let mut k = i + 2;
+                let mut neg = false;
+                let mut next_verbose = verbose;
+                let mut saw_flag_char = false;
+                while k < bytes.len() {
+                    match bytes[k] {
+                        b'x' => {
+                            next_verbose = !neg;
+                            saw_flag_char = true;
+                            k += 1;
+                        }
+                        b'i' | b'm' | b's' | b'u' | b'U' | b'R' => {
+                            saw_flag_char = true;
+                            k += 1;
+                        }
+                        b'-' => {
+                            neg = true;
+                            saw_flag_char = true;
+                            k += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if saw_flag_char && k < bytes.len() && bytes[k] == b')' {
+                    verbose = next_verbose;
+                    i = k + 1;
+                    continue;
+                }
+                if k < bytes.len() && bytes[k] == b':' {
+                    verbose_stack.push(verbose);
+                    verbose = next_verbose;
+                    i = k + 1;
+                    continue;
+                }
+            }
+            verbose_stack.push(verbose);
+            i += 1;
+            continue;
+        }
+
+        if b == b')' {
+            if let Some(prev) = verbose_stack.pop() {
+                verbose = prev;
+            }
+            i += 1;
             continue;
         }
 
@@ -160,7 +228,7 @@ fn has_possessive_quantifier(pattern: &str) -> bool {
         if matches!(b, b'*' | b'+' | b'?' | b'}') {
             let mut j = i + 1;
             let skip_verbose = |mut pos: usize| -> usize {
-                if !maybe_verbose {
+                if !verbose {
                     return pos;
                 }
                 while pos < bytes.len() {
@@ -1608,8 +1676,12 @@ fn test_possessive_quantifiers_match_fancy_regex_semantics() {
         r"^a{1,2}+a$",
         r"(?x)^a+ +a$",
         "(?x)# [\n^a++a$",
+        r"(?i)^x#a++a$",
+        r"(?i)^#xa++a$",
+        r"(?x)(?-x)^#a++a$",
+        "(?x:# [\n)^#a++a$",
     ];
-    let inputs = ["a", "aa", "aaa", "ab"];
+    let inputs = ["a", "aa", "aaa", "ab", "x#aa", "#xaa", "#aa"];
 
     for pat in patterns {
         let re = Regex::new(pat).unwrap();

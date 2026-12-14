@@ -9,6 +9,34 @@ pub type QueryFn =
 pub type ReadOnlyQueryFn =
     fn(args: &[&DataType], env: &VarEnv, ds: &Datastore) -> Result<DataType, QueryError>;
 
+/// Returns `true` when `fun` is one of the built-in transform functions whose
+/// implementation does not read user bindings from `env`. Used by the
+/// interpreter's self-reassignment move optimization (`x = f(x)`) so custom
+/// `QueryFn` callbacks registered in `env` never observe `x` missing from `env`.
+pub(crate) fn is_env_independent_builtin(fun: QueryFn) -> bool {
+    let addr = fun as usize;
+    const BUILTINS: &[QueryFn] = &[
+        qfunctions::sort_by_duration,
+        qfunctions::sort_by_timestamp,
+        qfunctions::limit_events,
+        qfunctions::flood,
+        qfunctions::merge_events_by_keys,
+        qfunctions::merge_subwatcher_fields,
+        qfunctions::chunk_events_by_key,
+        qfunctions::exclude_keyvals,
+        qfunctions::filter_keyvals,
+        qfunctions::filter_keyvals_regex,
+        qfunctions::filter_period_intersect,
+        qfunctions::split_url_events,
+        qfunctions::concat,
+        qfunctions::categorize,
+        qfunctions::tag,
+        qfunctions::period_union,
+        qfunctions::union_no_overlap,
+    ];
+    BUILTINS.iter().any(|&b| b as usize == addr)
+}
+
 pub fn fill_env(env: &mut VarEnv) {
     env.insert(
         "print".to_string(),

@@ -241,9 +241,12 @@ fn interpret_expr(
                 if let Function(ref fname, ref args_box) = b.node {
                     if fname != &var {
                         if let List(ref arg_exprs) = args_box.node {
-                            let is_owned_fn =
-                                matches!(env.get(fname.as_str()), Some(DataType::Function(_, _)));
-                            if is_owned_fn {
+                            let is_move_safe_builtin = matches!(
+                                env.get(fname.as_str()),
+                                Some(DataType::Function(_, fun))
+                                    if functions::is_env_independent_builtin(*fun)
+                            );
+                            if is_move_safe_builtin {
                                 let mut total_refs = 0usize;
                                 let mut move_idx: Option<usize> = None;
                                 let mut pure = true;
@@ -557,25 +560,32 @@ mod tests {
 
     #[test]
     fn self_reassignment_moves_single_ref_and_preserves_multi_ref() {
-        fn check_moved(
-            args: Vec<DataType>,
+        fn snapshot(
+            _args: Vec<DataType>,
             env: &VarEnv,
             _: &Datastore,
         ) -> Result<DataType, QueryError> {
-            // When `events` is moved into `check_moved`, `env` no longer holds the old binding.
-            assert!(
-                !env.contains_key("events"),
-                "expected single-ref self-reassignment to move out of env"
-            );
-            Ok(args.into_iter().next().unwrap())
+            // Custom QueryFn callbacks are NOT in the env-independent builtin
+            // allowlist, so `events` must remain present in `env` during `events = snapshot(events)`.
+            Ok(env
+                .get("events")
+                .expect("custom QueryFn must still observe target binding in env")
+                .clone())
         }
         let ds = Datastore::new_in_memory(false);
         let mut env = VarEnv::new();
         functions::fill_env(&mut env);
         env.insert(
-            "check_moved".into(),
-            DataType::Function("check_moved".into(), check_moved),
+            "snapshot".into(),
+            DataType::Function("snapshot".into(), snapshot),
         );
+        // Verify built-in transform allowlist includes standard pipeline ops and excludes custom callbacks.
+        match env.get("sort_by_duration") {
+            Some(DataType::Function(_, f)) => assert!(functions::is_env_independent_builtin(*f)),
+            _ => panic!("expected sort_by_duration builtin"),
+        }
+        assert!(!functions::is_env_independent_builtin(snapshot));
+
         let e1 = aw_models::Event {
             duration: chrono::Duration::seconds(5),
             ..Default::default()
@@ -588,9 +598,9 @@ mod tests {
             "events".into(),
             DataType::List(vec![DataType::Event(e1), DataType::Event(e2)]),
         );
-        // Single-ref self-reassignment moves without cloning
+        // Custom QueryFn still sees `events` in `env`; built-in single-ref pipeline moves without cloning.
         let out = run(
-            "events = check_moved(events); events = sort_by_duration(events); events = limit_events(events, 1); return sum_durations(events);",
+            "events = snapshot(events); events = sort_by_duration(events); events = limit_events(events, 1); return sum_durations(events);",
             &mut env,
             &ds,
         );

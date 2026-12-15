@@ -246,3 +246,58 @@ fn retry_after_tail_write_failure_keeps_arrival_inside_extension_and_edit() {
         assert!(got.contains(&later));
     }
 }
+
+#[test]
+fn retry_after_incremental_failure_keeps_point_starting_at_the_old_cursor() {
+    let source = FailNextIncrementalRead {
+        datastore: Datastore::new_in_memory(false),
+        fail_next: Cell::new(false),
+        fail_tail_write: Cell::new(false),
+    };
+    let dest = Datastore::new_in_memory(false);
+    let bucket: Bucket = serde_json::from_value(json!({
+        "id": "retry", "type": "test", "hostname": "peer", "client": "test"
+    }))
+    .unwrap();
+    source.create_bucket(&bucket).unwrap();
+    let timestamp: DateTime<Utc> = "2026-11-29T14:20:05.102Z".parse().unwrap();
+    let event = Event::new(
+        timestamp,
+        Duration::seconds(10),
+        json!({"value": "growing"}).as_object().unwrap().clone(),
+    );
+    source.insert_events("retry", vec![event]).unwrap();
+    sync_datastores(&source, &dest, false, None, &SyncSpec::default()).unwrap();
+
+    let mut growing = source
+        .datastore
+        .get_events("retry", None, None, None)
+        .unwrap()[0]
+        .clone();
+    growing.duration = Duration::seconds(20);
+    // Starts exactly at the old resume cursor, inside the extension.
+    let at_cursor = Event::new(
+        timestamp + Duration::seconds(10),
+        Duration::seconds(5),
+        json!({"value": "at cursor"}).as_object().unwrap().clone(),
+    );
+    source
+        .insert_events("retry", vec![growing, at_cursor.clone()])
+        .unwrap();
+    source.fail_next.set(true);
+    sync_datastores(&source, &dest, false, None, &SyncSpec::default()).unwrap_err();
+    assert!(
+        !source.fail_next.get(),
+        "fault must fire in the incremental read"
+    );
+
+    sync_datastores(&source, &dest, false, None, &SyncSpec::default()).unwrap();
+    let got = dest
+        .get_events("retry-synced-from-peer", None, None, None)
+        .unwrap();
+    assert!(
+        got.contains(&at_cursor),
+        "retry skipped point at cursor: {got:?}"
+    );
+    assert_eq!(got.len(), 2);
+}

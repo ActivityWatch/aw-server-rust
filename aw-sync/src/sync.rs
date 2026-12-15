@@ -1256,7 +1256,9 @@ fn write_extended_tail(
             let id = event
                 .id
                 .ok_or("Cannot reconcile a source event without an ID")?;
-            if event.timestamp <= resume
+            // A row starting exactly at the cursor is not matched by the
+            // window pass unless it is in `source_ids`; copy it here too.
+            if event.timestamp < resume
                 || event.timestamp >= cover_end
                 || reconciled.source_ids.contains(&id)
                 || !seen.insert(id)

@@ -1180,7 +1180,7 @@ fn reconcile_updated_events(
             );
         } else if newest_timestamp.is_some()
             && src.timestamp < resume
-            && src.timestamp + src.duration > resume
+            && src.timestamp + src.duration >= resume
         {
             // No stored partial accounts for this source row. Copy it whole,
             // rather than creating a fragment that the next pass would mistake

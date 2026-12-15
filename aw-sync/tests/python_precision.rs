@@ -540,3 +540,22 @@ fn python_coalesced_recovery_survives_anchor_title_edit() {
         assert_rows(&dest, &[first.clone(), second.clone()]);
     }
 }
+
+#[test]
+fn python_pull_keeps_late_overlapping_row_that_ends_at_the_cursor() {
+    let (source, dest, timestamp) = setup();
+    let first = event(timestamp, Duration::seconds(10), "first");
+    write(&source, std::slice::from_ref(&first));
+    pull(&source, &dest);
+    // Arrives late, starts before the cursor and ends exactly on it.
+    let late = event(
+        timestamp + Duration::seconds(5),
+        Duration::seconds(5),
+        "late",
+    );
+    write(&source, std::slice::from_ref(&late));
+    for _ in 0..2 {
+        pull(&source, &dest);
+        assert_rows(&dest, &[first.clone(), late.clone()]);
+    }
+}

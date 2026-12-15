@@ -118,9 +118,10 @@ By default, the server allows requests from:
 - The official Chrome extension (`chrome-extension://nglaklhklhcoonedhgnpgddginnjdadi`)
 - All Firefox extensions (`moz-extension://.*`)
 
-Extension origins reached through the wildcards are scoped to the endpoints
-`aw-watcher-web` uses (info, its own bucket, heartbeats). Reading the export or
-querying events requires an explicit `cors_regex` entry.
+All Firefox and Chrome extension origins, including the official Chrome
+extension, are scoped to the endpoints `aw-watcher-web` uses (info, its own
+bucket, heartbeats). Reading the export or querying events requires an explicit
+`cors_regex` entry.
 
 To allow additional origins (e.g. a sideloaded Chrome extension), add them to your config:
 

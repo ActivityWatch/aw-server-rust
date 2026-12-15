@@ -7,7 +7,7 @@
 //!
 //! The check runs for every bind, not just loopback ones: a request is only
 //! served when the Host header is an IP literal, `localhost`, or a hostname the
-//! user listed in `[server] hostnames`. A name that resolves to the server is
+//! user listed in the root-level `hostnames` config key. A name that resolves to the server is
 //! exactly what a rebinding page controls, so names are not accepted by default.
 //! A server bound to a loopback address additionally rejects non-loopback IPs.
 //!
@@ -33,7 +33,8 @@ pub struct HostCheck {
     /// The bound address, accepted as a Host in addition to the loopback names
     /// (a server bound to 127.0.0.2 is reached as http://127.0.0.2:5600).
     bound_host: Option<IpAddr>,
-    /// Hostnames the user explicitly allowed in `[server] hostnames`, lowercased.
+    /// Hostnames the user explicitly allowed in the root-level `hostnames`
+    /// config key, lowercased.
     allowed_hostnames: Vec<String>,
 }
 

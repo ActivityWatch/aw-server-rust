@@ -81,8 +81,9 @@ pub struct AWConfig {
     pub cors_regex: Vec<String>,
 
     /// Hostnames accepted in the `Host` header in addition to IP literals and
-    /// `localhost`. Needed when the server is reached through a name (reverse
-    /// proxy, container DNS) rather than an address.
+    /// `localhost` (a root-level key, like `address` and `port`). Needed when
+    /// the server is reached through a name (reverse proxy, container DNS)
+    /// rather than an address.
     #[serde(default = "default_cors")]
     pub hostnames: Vec<String>,
 

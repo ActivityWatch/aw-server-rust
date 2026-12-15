@@ -45,6 +45,26 @@ impl HostCheck {
             Ok(ip) => ip.to_canonical().is_loopback(),
             Err(_) => config.address.eq_ignore_ascii_case("localhost"),
         };
+        let allowed_hostnames: Vec<String> = config
+            .hostnames
+            .iter()
+            .map(|hostname| hostname.to_ascii_lowercase())
+            .collect();
+
+        // A non-loopback bind now rejects DNS-name Host headers. Setups that
+        // reached the server by name (container DNS, reverse proxy) need the
+        // new `hostnames` key, so say so at startup instead of failing every
+        // request with a bare 400.
+        if !loopback_bind && allowed_hostnames.is_empty() {
+            warn!(
+                "Server bound to {} (not loopback) with no `hostnames` configured: \
+                 requests whose Host header is a DNS name will be rejected. \
+                 If the server is reached by name, add that name to the root-level \
+                 `hostnames` config key.",
+                config.address
+            );
+        }
+
         HostCheck {
             loopback_bind,
             bound_host: config
@@ -52,11 +72,7 @@ impl HostCheck {
                 .parse::<IpAddr>()
                 .ok()
                 .map(|ip| ip.to_canonical()),
-            allowed_hostnames: config
-                .hostnames
-                .iter()
-                .map(|hostname| hostname.to_ascii_lowercase())
-                .collect(),
+            allowed_hostnames,
         }
     }
 
@@ -112,6 +128,30 @@ fn host_without_port(hostheader: &str) -> Option<&str> {
     }
 }
 
+/// Explain a rejected request in terms the operator can act on.
+///
+/// The `Host` header is user-controlled, so the value is only echoed after
+/// control characters are stripped and the length is capped.
+fn rejection_message(request: &Request<'_>) -> String {
+    const HINT: &str = "If the server is reached by that name, add it to the \
+                        root-level `hostnames` config key.";
+    match request.headers().get_one("host") {
+        None => format!("Missing 'Host' header. {HINT}"),
+        Some(hostheader) => {
+            let shown: String = hostheader
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(100)
+                .collect();
+            if host_without_port(hostheader).is_some() {
+                format!("Host header '{shown}' is not allowed. {HINT}")
+            } else {
+                format!("Host header '{shown}' is malformed. {HINT}")
+            }
+        }
+    }
+}
+
 /// Create a `Handler` for Fairing error handling
 #[derive(Clone)]
 struct FairingErrorRoute {}
@@ -123,7 +163,7 @@ impl rocket::route::Handler for FairingErrorRoute {
         request: &'r Request<'_>,
         _: rocket::Data<'r>,
     ) -> rocket::route::Outcome<'r> {
-        let err = HttpErrorJson::new(Status::BadRequest, "Host header is invalid".to_string());
+        let err = HttpErrorJson::new(Status::BadRequest, rejection_message(request));
         Outcome::from(request, err)
     }
 }
@@ -230,6 +270,25 @@ mod tests {
                 .dispatch();
             assert_eq!(res.status(), Status::BadRequest, "Host {host} accepted");
         }
+    }
+
+    /// A setup that reached the server by name (container DNS, reverse proxy)
+    /// now gets a 400. The body has to name the offending host and the config
+    /// key that allows it, otherwise the breakage is undiagnosable from the
+    /// response alone.
+    #[test]
+    fn test_rejection_message_names_the_host_and_the_fix() {
+        let server = setup_testserver("0.0.0.0".to_string());
+        let client = rocket::local::blocking::Client::tracked(server).expect("valid instance");
+
+        let res = client
+            .get("/api/0/info")
+            .header(Header::new("Host", "aw.example.com:5600"))
+            .dispatch();
+        assert_eq!(res.status(), Status::BadRequest);
+        let body = res.into_string().unwrap_or_default();
+        assert!(body.contains("aw.example.com:5600"), "body: {body}");
+        assert!(body.contains("hostnames"), "body: {body}");
     }
 
     /// Legitimate clients of a non-loopback bind are unaffected: they use an IP

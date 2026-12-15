@@ -1347,7 +1347,7 @@ fn reconcile_updated_events(
         } else if insert_missing
             && newest_timestamp.is_some()
             && src.timestamp < resume
-            && src.timestamp + src.duration > resume
+            && src.timestamp + src.duration >= resume
         {
             // A new overlapping boundary row has no intentional stored cut.
             // Copy its full source form after incremental fetch, rather than a

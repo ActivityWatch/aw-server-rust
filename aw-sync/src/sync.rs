@@ -943,8 +943,6 @@ pub fn sync_datastores(
 struct Reconciliation {
     source_ids: HashSet<i64>,
     tail_reconciled: bool,
-    tail_replacements: Vec<Event>,
-    tail_stale: Vec<i64>,
 }
 
 /// Reconcile complete rows in the bounded edit window, including live timestamp
@@ -966,6 +964,9 @@ fn reconcile_updated_events(
     newest_timestamp: Option<DateTime<Utc>>,
 ) -> Result<Reconciliation, String> {
     let mut reconciled = Reconciliation::default();
+    // Rows that extend past the resume cursor; written last (see below).
+    let mut tail_replacements: Vec<Event> = Vec::new();
+    let mut tail_stale: Vec<i64> = Vec::new();
     let Some(resume) = resume_sync_at else {
         return Ok(reconciled);
     };
@@ -1146,11 +1147,11 @@ fn reconcile_updated_events(
                 .any(|e| e.timestamp + e.duration > resume)
         {
             // Advancing the tail now would move the next pass's resume cursor
-            // past arrivals we have not read yet if the incremental copy fails.
-            // Their fragments are still skipped; apply full tail rows only
-            // after the incremental copy succeeds.
-            reconciled.tail_replacements = replacements;
-            reconciled.tail_stale = stale;
+            // past arrivals we have not read yet. Their fragments are still
+            // skipped; apply full tail rows once the arrivals they cover are
+            // durable (see `write_extended_tail`).
+            tail_replacements = replacements;
+            tail_stale = stale;
         } else {
             if !replacements.is_empty() {
                 ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
@@ -1191,13 +1192,103 @@ fn reconcile_updated_events(
             let mut complete = src;
             complete.id = None;
             if complete.timestamp + complete.duration > resume {
-                reconciled.tail_replacements.push(complete);
+                tail_replacements.push(complete);
             } else {
                 ds_to.insert_events(bucket_to.id.as_str(), vec![complete])?;
             }
         }
     }
+    write_extended_tail(
+        ds_from,
+        ds_to,
+        bucket_from,
+        bucket_to,
+        resume,
+        tail_replacements,
+        tail_stale,
+        &mut reconciled,
+    )?;
     Ok(reconciled)
+}
+
+/// Write tail rows whose end moves past the resume cursor.
+///
+/// The next pass resumes from the newest destination row's end, so writing an
+/// extended tail first would skip every source row that starts inside the
+/// extension. Copy those rows first (whole, in start order, until the covered
+/// range is closed under overlap); only then write the tail. The tail stays
+/// inside the lookback window until it lands, because everything copied
+/// before it starts within the extension. A failure at any step therefore
+/// leaves either an unread range that the cursor still reaches, or a pending
+/// edit that the next pass reconciles again. Rows past the extension are
+/// copied afterwards by the incremental loop.
+#[allow(clippy::too_many_arguments)]
+fn write_extended_tail(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    bucket_from: &Bucket,
+    bucket_to: &Bucket,
+    resume: DateTime<Utc>,
+    replacements: Vec<Event>,
+    stale: Vec<i64>,
+    reconciled: &mut Reconciliation,
+) -> Result<(), String> {
+    let Some(mut cover_end) = replacements
+        .iter()
+        .map(|event| event.timestamp + event.duration)
+        .max()
+    else {
+        if !stale.is_empty() {
+            ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
+        }
+        return Ok(());
+    };
+    let mut arrivals: Vec<Event> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    loop {
+        let mut grew = false;
+        for event in ds_from.get_events_unclipped(
+            bucket_from.id.as_str(),
+            Some(resume),
+            Some(cover_end),
+            None,
+        )? {
+            let id = event
+                .id
+                .ok_or("Cannot reconcile a source event without an ID")?;
+            if event.timestamp <= resume
+                || event.timestamp >= cover_end
+                || reconciled.source_ids.contains(&id)
+                || !seen.insert(id)
+            {
+                continue;
+            }
+            grew |= event.timestamp + event.duration > cover_end;
+            cover_end = cover_end.max(event.timestamp + event.duration);
+            arrivals.push(event);
+        }
+        if !grew {
+            break;
+        }
+    }
+    if !arrivals.is_empty() {
+        arrivals.sort_by_key(|event| event.timestamp);
+        for event in &mut arrivals {
+            reconciled.source_ids.extend(event.id);
+            event.id = None;
+        }
+        // Their destination neighbour is no longer the resume-boundary row.
+        reconciled.tail_reconciled = true;
+        for batch in arrivals.chunks(BATCH_SIZE) {
+            ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
+        }
+    }
+    ds_to.insert_events(bucket_to.id.as_str(), replacements)?;
+    info!("   ~ Reconciled latest timestamp group");
+    if !stale.is_empty() {
+        ds_to.delete_events_by_id(bucket_to.id.as_str(), stale)?;
+    }
+    Ok(())
 }
 
 /// Syncs a single bucket from one datastore to another
@@ -1366,14 +1457,6 @@ fn sync_one(
 
             break;
         }
-    }
-
-    if !reconciliation.tail_replacements.is_empty() {
-        ds_to.insert_events(bucket_to.id.as_str(), reconciliation.tail_replacements)?;
-        info!("   ~ Reconciled latest timestamp group");
-    }
-    if !reconciliation.tail_stale.is_empty() {
-        ds_to.delete_events_by_id(bucket_to.id.as_str(), reconciliation.tail_stale)?;
     }
 
     let eventcount_to_new = ds_to.get_event_count(bucket_to.id.as_str())?;

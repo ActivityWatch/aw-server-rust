@@ -68,6 +68,9 @@ Notes:
 
  - The server binds to `127.0.0.1` by default, which is unreachable from outside
    the container. Pass `--host 0.0.0.0` (as above) to make it reachable.
+ - Reach it as `http://localhost:5600` or by IP. A `Host` header that is a DNS
+   name is rejected; to serve the container under a hostname (reverse proxy),
+   list that hostname in `hostnames` in the config file.
  - The server runs as the unprivileged user `aw` (uid/gid `10001`). When using a
    bind mount instead of a named volume, the host directory must be writable by
    that uid (`sudo chown -R 10001:10001 <dir>`).
@@ -101,6 +104,11 @@ Available options:
 
 # Additional regex CORS origins to allow (e.g. for sideloaded browser extensions)
 #cors_regex = ["chrome-extension://yourextensionidhere"]
+
+# Hostnames accepted in the Host header, in addition to IP literals and
+# localhost. Only needed when the server is reached by name (reverse proxy,
+# container DNS). Host headers that are DNS names are rejected otherwise.
+#hostnames = ["aw.example.com"]
 ```
 
 #### Custom CORS Origins
@@ -109,6 +117,10 @@ By default, the server allows requests from:
 - The server's own origin (`http://127.0.0.1:<port>`, `http://localhost:<port>`)
 - The official Chrome extension (`chrome-extension://nglaklhklhcoonedhgnpgddginnjdadi`)
 - All Firefox extensions (`moz-extension://.*`)
+
+Extension origins reached through the wildcards are scoped to the endpoints
+`aw-watcher-web` uses (info, its own bucket, heartbeats). Reading the export or
+querying events requires an explicit `cors_regex` entry.
 
 To allow additional origins (e.g. a sideloaded Chrome extension), add them to your config:
 

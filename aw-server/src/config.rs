@@ -80,6 +80,12 @@ pub struct AWConfig {
     #[serde(default = "default_cors")]
     pub cors_regex: Vec<String>,
 
+    /// Hostnames accepted in the `Host` header in addition to IP literals and
+    /// `localhost`. Needed when the server is reached through a name (reverse
+    /// proxy, container DNS) rather than an address.
+    #[serde(default = "default_cors")]
+    pub hostnames: Vec<String>,
+
     // Authentication settings — serialised as [auth] section.
     #[serde(default)]
     pub auth: AWAuthConfig,
@@ -127,6 +133,7 @@ impl Default for AWConfig {
             auth: AWAuthConfig::default(),
             cors: default_cors(),
             cors_regex: default_cors(),
+            hostnames: default_cors(),
             custom_static: default_custom_static(),
             query_cache: true,
             query_timeout_secs: default_query_timeout_secs(),

@@ -842,17 +842,58 @@ impl DatastoreWorker {
             }
             Command::ApplyKeyValuesAndCommit(updates) => {
                 // One transaction, one commit: a reader never observes a subset
-                // of the update (the category triple depends on this).
-                for (key, value) in updates {
-                    match value {
-                        Some(data) => {
-                            self.set_key_value(ds, tx, &key, &data)?;
+                // of the update (the category triple depends on this). The batch
+                // transaction commits whatever it holds when it is dropped, so a
+                // mid-set failure needs a savepoint rather than a bare `?`.
+                if let Err(err) = tx.execute_batch("SAVEPOINT apply_key_values") {
+                    return Err(DatastoreError::InternalError(format!(
+                        "Failed to open the settings apply savepoint: {err}"
+                    )));
+                }
+
+                let applied = (|| -> Result<HashMap<String, String>, DatastoreError> {
+                    for (key, value) in updates {
+                        match value {
+                            Some(data) => {
+                                self.set_key_value(ds, tx, &key, &data)?;
+                            }
+                            None => {
+                                ds.delete_key_value(tx, &key)?;
+                                if key == PRIVACY_FILTERS_KEY {
+                                    self.reload_privacy_engine(ds, tx);
+                                }
+                            }
                         }
-                        None => ds.delete_key_value(tx, &key)?,
+                    }
+                    // Read every setting back inside the same transaction: a
+                    // later request must not be able to pair keys from
+                    // different revisions, and a caller that owns a group of
+                    // keys needs the whole group, not just the keys it sent.
+                    ds.get_key_values(tx, "settings.%")
+                })();
+
+                match applied {
+                    Ok(applied) => {
+                        if let Err(err) = tx.execute_batch("RELEASE apply_key_values") {
+                            return Err(DatastoreError::InternalError(format!(
+                                "Failed to release the settings apply savepoint: {err}"
+                            )));
+                        }
+                        self.commit = true;
+                        Ok(Response::KeyValues(applied))
+                    }
+                    Err(err) => {
+                        // Undo the keys that did land and restore the engine to
+                        // the rolled-back view before reporting the failure.
+                        if let Err(rollback) = tx
+                            .execute_batch("ROLLBACK TO apply_key_values; RELEASE apply_key_values")
+                        {
+                            error!("Failed to roll back a settings apply: {rollback}");
+                        }
+                        self.reload_privacy_engine(ds, tx);
+                        Err(err)
                     }
                 }
-                self.commit = true;
-                Ok(Response::Empty())
             }
             Command::SetJsonFieldAndCommit(key, field, value) => {
                 // Read inside the worker's transaction: a caller-side snapshot
@@ -1321,12 +1362,17 @@ impl Datastore {
     ///
     /// Either the whole set commits or none of it does, so a caller that owns a
     /// group of related settings (the category triple) cannot leave it split.
+    /// Returns every setting as stored, read inside the same transaction, so a
+    /// caller reporting a group of keys never mixes revisions.
     pub fn apply_key_values_and_commit(
         &self,
         updates: Vec<(String, Option<String>)>,
-    ) -> Result<(), DatastoreError> {
+    ) -> Result<HashMap<String, String>, DatastoreError> {
         let cmd = Command::ApplyKeyValuesAndCommit(updates);
-        _unwrap_empty_response(self.request(cmd)?)
+        match self.request(cmd)? {
+            Response::KeyValues(values) => Ok(values),
+            _ => panic!("Invalid response"),
+        }
     }
 
     /// Replaces one top-level JSON object field and commits before success.

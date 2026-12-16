@@ -185,22 +185,19 @@ pub fn settings_apply_categories(
     body: ApiJson<HashMap<String, serde_json::Value>>,
 ) -> Result<Json<HashMap<String, serde_json::Value>>, HttpErrorJson> {
     let updates = category_updates(body.0)?;
-    state
+    // The datastore returns the values it committed, read inside the same
+    // transaction: a concurrent apply cannot make this response mix revisions.
+    let stored = state
         .datastore
         .apply_key_values_and_commit(updates)
         .map_err(HttpErrorJson::from)?;
 
-    // Report the triple as stored, matching the Python endpoint.
     let mut applied: HashMap<String, serde_json::Value> = HashMap::new();
     for key in CATEGORY_SETTING_KEYS {
-        let value = match state
-            .datastore
-            .get_key_value(&settings_datastore_key(key).unwrap())
-        {
-            Ok(value) => serde_json::from_str(&value).unwrap_or(serde_json::Value::Null),
-            Err(DatastoreError::NoSuchKey(_)) => serde_json::Value::Null,
-            Err(err) => return Err(err.into()),
-        };
+        let value = stored
+            .get(&settings_datastore_key(key).unwrap())
+            .map(|value| serde_json::from_str(value).unwrap_or(serde_json::Value::Null))
+            .unwrap_or(serde_json::Value::Null);
         applied.insert(key.to_string(), value);
     }
     Ok(Json(applied))

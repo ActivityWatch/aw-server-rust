@@ -1283,19 +1283,32 @@ mod datastore_tests {
             .unwrap();
         let conn = rusqlite::Connection::open(&path).unwrap();
 
-        ds.apply_key_values_and_commit(vec![
-            (
-                "settings.classes".to_string(),
-                Some("[{\"name\":[\"Work\"]}]".to_string()),
-            ),
-            (
-                "settings.category_sets".to_string(),
-                Some("[{\"id\":0}]".to_string()),
-            ),
-            // None deletes, matching the category triple's null semantics.
-            ("settings.active_set_ids".to_string(), None),
-        ])
-        .unwrap();
+        let applied = ds
+            .apply_key_values_and_commit(vec![
+                (
+                    "settings.classes".to_string(),
+                    Some("[{\"name\":[\"Work\"]}]".to_string()),
+                ),
+                (
+                    "settings.category_sets".to_string(),
+                    Some("[{\"id\":0}]".to_string()),
+                ),
+                // None deletes, matching the category triple's null semantics.
+                ("settings.active_set_ids".to_string(), None),
+            ])
+            .unwrap();
+
+        // The returned view is read inside the same transaction: it carries the
+        // untouched keys too, and no longer carries the deleted one.
+        assert_eq!(
+            applied.get("settings.classes").map(String::as_str),
+            Some("[{\"name\":[\"Work\"]}]")
+        );
+        assert_eq!(
+            applied.get("settings.category_sets").map(String::as_str),
+            Some("[{\"id\":0}]")
+        );
+        assert!(!applied.contains_key("settings.active_set_ids"));
 
         let stored: String = conn
             .query_row(

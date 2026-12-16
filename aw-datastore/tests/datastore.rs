@@ -1275,6 +1275,47 @@ mod datastore_tests {
     }
 
     #[test]
+    fn apply_key_values_commits_the_whole_set_before_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings-apply.db");
+        let ds = Datastore::new(path.to_str().unwrap().to_string(), false);
+        ds.set_key_value_and_commit("settings.active_set_ids", "[0]")
+            .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+
+        ds.apply_key_values_and_commit(vec![
+            (
+                "settings.classes".to_string(),
+                Some("[{\"name\":[\"Work\"]}]".to_string()),
+            ),
+            (
+                "settings.category_sets".to_string(),
+                Some("[{\"id\":0}]".to_string()),
+            ),
+            // None deletes, matching the category triple's null semantics.
+            ("settings.active_set_ids".to_string(), None),
+        ])
+        .unwrap();
+
+        let stored: String = conn
+            .query_row(
+                "SELECT value FROM key_value WHERE key = 'settings.classes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "[{\"name\":[\"Work\"]}]");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM key_value WHERE key = 'settings.active_set_ids'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
     fn setting_is_committed_before_ack() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.db");

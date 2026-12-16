@@ -280,6 +280,7 @@ pub enum Command {
     GetKeyValue(String),
     SetKeyValue(String, String),
     SetKeyValueAndCommit(String, String),
+    ApplyKeyValuesAndCommit(Vec<(String, Option<String>)>),
     SetJsonFieldAndCommit(String, String, serde_json::Value),
     DeleteKeyValue(String),
     RefreshPrivacyFilter(),
@@ -839,6 +840,20 @@ impl DatastoreWorker {
                 self.commit = true;
                 Ok(Response::Empty())
             }
+            Command::ApplyKeyValuesAndCommit(updates) => {
+                // One transaction, one commit: a reader never observes a subset
+                // of the update (the category triple depends on this).
+                for (key, value) in updates {
+                    match value {
+                        Some(data) => {
+                            self.set_key_value(ds, tx, &key, &data)?;
+                        }
+                        None => ds.delete_key_value(tx, &key)?,
+                    }
+                }
+                self.commit = true;
+                Ok(Response::Empty())
+            }
             Command::SetJsonFieldAndCommit(key, field, value) => {
                 // Read inside the worker's transaction: a caller-side snapshot
                 // could overwrite settings changed by an intervening request.
@@ -1299,6 +1314,18 @@ impl Datastore {
     /// Unlike a separate set/force_commit pair, no batch commit can intervene.
     pub fn set_key_value_and_commit(&self, key: &str, data: &str) -> Result<(), DatastoreError> {
         let cmd = Command::SetKeyValueAndCommit(key.to_string(), data.to_string());
+        _unwrap_empty_response(self.request(cmd)?)
+    }
+
+    /// Apply several key-value writes and deletes (`None`) in one transaction.
+    ///
+    /// Either the whole set commits or none of it does, so a caller that owns a
+    /// group of related settings (the category triple) cannot leave it split.
+    pub fn apply_key_values_and_commit(
+        &self,
+        updates: Vec<(String, Option<String>)>,
+    ) -> Result<(), DatastoreError> {
+        let cmd = Command::ApplyKeyValuesAndCommit(updates);
         _unwrap_empty_response(self.request(cmd)?)
     }
 

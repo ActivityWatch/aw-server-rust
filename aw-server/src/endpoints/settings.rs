@@ -138,6 +138,74 @@ pub fn setting_set(
     }
 }
 
+/// Settings that together describe the category tree.
+///
+/// They are written as one revision so `classes` can never be observed
+/// disagreeing with its sets. Mirrors the Python server's
+/// `POST /api/0/settings/categories/apply` contract.
+const CATEGORY_SETTING_KEYS: [&str; 3] = ["classes", "category_sets", "active_set_ids"];
+
+fn category_updates(
+    body: HashMap<String, serde_json::Value>,
+) -> Result<Vec<(String, Option<String>)>, HttpErrorJson> {
+    let mut updates = Vec::with_capacity(body.len());
+    for (key, value) in body {
+        if !CATEGORY_SETTING_KEYS.contains(&key.as_str()) {
+            return Err(HttpErrorJson::new(
+                Status::BadRequest,
+                format!("unsupported category setting: {}", key),
+            ));
+        }
+        let stored = if value.is_null() {
+            None
+        } else if value.is_array() {
+            Some(serde_json::to_string(&value).map_err(|err| {
+                HttpErrorJson::new(Status::BadRequest, format!("Invalid JSON: {}", err))
+            })?)
+        } else {
+            return Err(HttpErrorJson::new(
+                Status::BadRequest,
+                format!("'{}' must be a list or null", key),
+            ));
+        };
+        updates.push((settings_datastore_key(&key).unwrap().to_string(), stored));
+    }
+    if updates.is_empty() {
+        return Err(HttpErrorJson::new(
+            Status::BadRequest,
+            "no category settings to apply".to_string(),
+        ));
+    }
+    Ok(updates)
+}
+
+#[post("/categories/apply", data = "<body>", format = "application/json")]
+pub fn settings_apply_categories(
+    state: &State<ServerState>,
+    body: ApiJson<HashMap<String, serde_json::Value>>,
+) -> Result<Json<HashMap<String, serde_json::Value>>, HttpErrorJson> {
+    let updates = category_updates(body.0)?;
+    state
+        .datastore
+        .apply_key_values_and_commit(updates)
+        .map_err(HttpErrorJson::from)?;
+
+    // Report the triple as stored, matching the Python endpoint.
+    let mut applied: HashMap<String, serde_json::Value> = HashMap::new();
+    for key in CATEGORY_SETTING_KEYS {
+        let value = match state
+            .datastore
+            .get_key_value(&settings_datastore_key(key).unwrap())
+        {
+            Ok(value) => serde_json::from_str(&value).unwrap_or(serde_json::Value::Null),
+            Err(DatastoreError::NoSuchKey(_)) => serde_json::Value::Null,
+            Err(err) => return Err(err.into()),
+        };
+        applied.insert(key.to_string(), value);
+    }
+    Ok(Json(applied))
+}
+
 #[delete("/<key>")]
 pub fn setting_delete(state: &State<ServerState>, key: String) -> Result<(), HttpErrorJson> {
     let setting_key = parse_key(key)?;

@@ -1329,6 +1329,58 @@ mod datastore_tests {
     }
 
     #[test]
+    fn apply_key_values_rolls_back_when_the_second_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings-apply-rollback.db");
+        let ds = Datastore::new(path.to_str().unwrap().to_string(), false);
+        ds.set_key_value_and_commit("settings.classes", "[]")
+            .unwrap();
+        // Install the fault before reopening the worker, which otherwise holds
+        // the database's writer lock even while waiting for the next command.
+        ds.close();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_category_sets BEFORE INSERT ON key_value
+             WHEN NEW.key = 'settings.category_sets'
+             BEGIN SELECT RAISE(ABORT, 'second category write failed'); END;",
+        )
+        .unwrap();
+
+        let ds = Datastore::new(path.to_str().unwrap().to_string(), false);
+        let result = ds.apply_key_values_and_commit(vec![
+            (
+                "settings.classes".to_string(),
+                Some("[{\"name\":[\"Work\"]}]".to_string()),
+            ),
+            ("settings.category_sets".to_string(), Some("[]".to_string())),
+        ]);
+        assert!(matches!(result, Err(DatastoreError::InternalError(message))
+            if message.contains("second category write failed")));
+        // Force the surrounding batch to commit: a failed apply must not leave
+        // its first write behind for this later command to persist.
+        ds.force_commit().unwrap();
+        let classes: String = conn
+            .query_row(
+                "SELECT value FROM key_value WHERE key = 'settings.classes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(classes, "[]");
+        assert!(matches!(
+            ds.get_key_value("settings.category_sets"),
+            Err(DatastoreError::NoSuchKey(_))
+        ));
+
+        // A failed apply must also leave the worker usable for the next save.
+        ds.apply_key_values_and_commit(vec![(
+            "settings.active_set_ids".to_string(),
+            Some("[]".to_string()),
+        )])
+        .unwrap();
+    }
+
+    #[test]
     fn setting_is_committed_before_ack() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.db");

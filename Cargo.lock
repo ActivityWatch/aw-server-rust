@@ -184,6 +184,7 @@ version = "0.1.0"
 dependencies = [
  "aw-datastore",
  "aw-models",
+ "aw-query",
  "aw-server",
  "aw-transform",
  "chrono",

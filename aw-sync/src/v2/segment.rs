@@ -139,7 +139,8 @@ impl SegmentWriter {
             .get(&self.bucket_id)
             .map(|e| e.latest_generation)
             .unwrap_or(0);
-        let disk_gen = highest_disk_generation_in(&device_dir, &self.slug)?;
+        let disk_gens = disk_generations_in(&device_dir, &self.slug)?;
+        let disk_gen = disk_gens.last().copied().unwrap_or(0);
         self.generation = self.generation.max(manifest_gen).max(disk_gen);
 
         // Determine whether to seal the previous segment and start a new one.
@@ -205,6 +206,12 @@ impl SegmentWriter {
             .as_ref()
             .map(|e| e.segments.clone())
             .unwrap_or_default();
+
+        // Generations that exist on disk but are missing from (or still
+        // unsealed in) a lost/stale manifest must be listed again. Otherwise
+        // the saved manifest would skip them and a manifest-driven reader
+        // would never see that history.
+        self.reconcile_disk_segments(&mut segments, &disk_gens, write_gen)?;
 
         // If sealing the previous generation, mark it sealed in the manifest.
         // Guard: only seal if the file is actually present — if it was
@@ -380,8 +387,12 @@ impl SegmentWriter {
             return Ok(Vec::new());
         }
         let compressed = fs::read(path).map_err(|e| format!("read segment: {e}"))?;
-        let decompressed = zstd::decode_all(compressed.as_slice())
-            .map_err(|e| format!("zstd decompress segment: {e}"))?;
+        Self::decode_segment_events(&compressed)
+    }
+
+    fn decode_segment_events(compressed: &[u8]) -> Result<Vec<Event>, String> {
+        let decompressed =
+            zstd::decode_all(compressed).map_err(|e| format!("zstd decompress segment: {e}"))?;
         let text = String::from_utf8(decompressed).map_err(|e| format!("segment utf8: {e}"))?;
         text.lines()
             .skip(1) // header
@@ -390,6 +401,59 @@ impl SegmentWriter {
                 serde_json::from_str::<Event>(line).map_err(|e| format!("parse event line: {e}"))
             })
             .collect()
+    }
+
+    /// Rebuild manifest entries for segment files on disk that the manifest
+    /// does not list, or lists as unsealed although a later generation exists
+    /// (a stale manifest). `skip_gen` is the generation about to be rewritten.
+    fn reconcile_disk_segments(
+        &self,
+        segments: &mut Vec<SegmentEntry>,
+        disk_gens: &[u64],
+        skip_gen: u64,
+    ) -> Result<(), String> {
+        for &g in disk_gens {
+            if g == skip_gen {
+                continue;
+            }
+            let known = segments.iter().find(|s| s.generation == g);
+            let stale = g < self.generation && known.is_some_and(|s| !s.sealed);
+            if known.is_some() && !stale {
+                continue;
+            }
+            let path = self.segment_path(g);
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("read segment to rebuild manifest entry: {e}")),
+            };
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            // An undecodable file is still listed (with unknown counts) so a
+            // reader sees and reports it instead of silently losing it.
+            let events = Self::decode_segment_events(&bytes).unwrap_or_default();
+            let start_ts = events.iter().map(|e| e.timestamp).min();
+            let end_ts = events.iter().map(|e| e.timestamp + e.duration).max();
+            let first_written_at = known.and_then(|s| s.first_written_at).or_else(|| {
+                fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(DateTime::<Utc>::from)
+            });
+            let entry = SegmentEntry {
+                generation: g,
+                file: self.segment_filename(g),
+                n_events: events.len() as u64,
+                start_ts,
+                end_ts,
+                sha256: format!("{:x}", hasher.finalize()),
+                sealed: g < self.generation || bytes.len() as u64 >= SEAL_SIZE_BYTES,
+                first_written_at,
+            };
+            segments.retain(|s| s.generation != g);
+            segments.push(entry);
+        }
+        Ok(())
     }
 
     fn segment_filename(&self, generation: u64) -> String {
@@ -405,14 +469,20 @@ impl SegmentWriter {
 /// generation number found, or 0 if none exist (or the directory does not
 /// exist yet).
 fn highest_disk_generation_in(dir: &Path, slug: &str) -> Result<u64, String> {
+    Ok(disk_generations_in(dir, slug)?.last().copied().unwrap_or(0))
+}
+
+/// All generation numbers of `{slug}.{gen}.jsonl.zst` files in `dir`,
+/// ascending. Empty if there are none or the directory does not exist yet.
+fn disk_generations_in(dir: &Path, slug: &str) -> Result<Vec<u64>, String> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("read device dir for segments: {e}")),
     };
     let prefix = format!("{slug}.");
     let suffix = ".jsonl.zst";
-    let mut highest = 0u64;
+    let mut gens = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("read device dir entry: {e}"))?;
         let name = entry.file_name();
@@ -422,12 +492,13 @@ fn highest_disk_generation_in(dir: &Path, slug: &str) -> Result<u64, String> {
         if let Some(rest) = name.strip_prefix(&prefix) {
             if let Some(gen_str) = rest.strip_suffix(suffix) {
                 if let Ok(gen_num) = gen_str.parse::<u64>() {
-                    highest = highest.max(gen_num);
+                    gens.push(gen_num);
                 }
             }
         }
     }
-    Ok(highest)
+    gens.sort_unstable();
+    Ok(gens)
 }
 
 /// Union of `existing` and `new`, deduped by event id (later entries win),
@@ -865,11 +936,23 @@ mod tests {
         );
     }
 
+    /// Decoded event ids of one generation's segment file.
+    fn segment_ids(w: &SegmentWriter, generation: u64) -> Vec<i64> {
+        SegmentWriter::read_segment_events(&w.segment_path(generation))
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id.unwrap())
+            .collect()
+    }
+
     #[test]
     fn test_stale_manifest_does_not_overwrite_sealed_segment() {
         let dir = tempfile::tempdir().unwrap();
         let device_id = "test-host_stale_manifest";
         let bucket = make_bucket();
+        let hostname = gethostname::gethostname()
+            .into_string()
+            .unwrap_or_else(|_| "unknown".to_string());
 
         let mut w = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
         w.write_events(&bucket, &[make_event(0, 1)]).unwrap();
@@ -892,6 +975,17 @@ mod tests {
             fs::read(&p1).unwrap(),
             "sealed gen 1 was overwritten"
         );
+        // The old code resumed at gen 1 and replaced the open gen 2 with
+        // event 3 alone; gen 2 must still hold event 2.
+        assert_eq!(segment_ids(&w2, 2), vec![2, 3], "gen 2 lost event 2");
+
+        // The stale entry for gen 1 is refreshed from disk and sealed.
+        let m = Manifest::load_or_default(dir.path(), device_id, &hostname).unwrap();
+        let entry = &m.buckets[&bucket.id];
+        assert_eq!(entry.latest_generation, 2);
+        assert_eq!(entry.segments.len(), 2);
+        assert!(entry.segments[0].sealed, "stale gen 1 entry must be sealed");
+        assert_eq!(entry.segments[1].n_events, 2);
     }
 
     #[test]
@@ -917,6 +1011,115 @@ mod tests {
             before,
             fs::read(&p1).unwrap(),
             "sealed gen 1 was overwritten"
+        );
+        // The old code kept the cached gen 1, advanced to 2 and replaced w1's
+        // open gen 2 with event 3 alone.
+        assert_eq!(segment_ids(&w2, 2), vec![2, 3], "gen 2 lost event 2");
+    }
+
+    /// Mark generation `generation` of `bucket` as sealed in the manifest
+    /// without growing the file, so a small, real, decodable segment can stand
+    /// in for a sealed one.
+    fn mark_sealed_in_manifest(dir: &Path, device_id: &str, bucket_id: &str, generation: u64) {
+        let hostname = gethostname::gethostname()
+            .into_string()
+            .unwrap_or_else(|_| "unknown".to_string());
+        let mut m = Manifest::load_or_default(dir, device_id, &hostname).unwrap();
+        let entry = m.buckets.get_mut(bucket_id).unwrap();
+        let seg = entry
+            .segments
+            .iter_mut()
+            .find(|s| s.generation == generation)
+            .unwrap();
+        seg.sealed = true;
+        m.save(dir, device_id).unwrap();
+    }
+
+    #[test]
+    fn test_manifest_sealed_flag_forces_new_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_sealed_flag";
+        let bucket = make_bucket();
+
+        let mut w = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        w.write_events(&bucket, &[make_event(0, 1)]).unwrap();
+        // Small and young, so only the manifest flag can force a new generation.
+        mark_sealed_in_manifest(dir.path(), device_id, &bucket.id, 1);
+        let before = fs::read(w.segment_path(1)).unwrap();
+
+        let gen = w.write_events(&bucket, &[make_event(60, 2)]).unwrap();
+        assert_eq!(gen, 2);
+        assert_eq!(
+            before,
+            fs::read(w.segment_path(1)).unwrap(),
+            "sealed gen 1 was rewritten"
+        );
+        assert_eq!(segment_ids(&w, 2), vec![2]);
+    }
+
+    #[test]
+    fn test_lost_manifest_relists_generations_found_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_relist";
+        let bucket = make_bucket();
+        let hostname = gethostname::gethostname()
+            .into_string()
+            .unwrap_or_else(|_| "unknown".to_string());
+
+        // gen 1 sealed, gen 2 open tail, both with real content.
+        let mut w = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        w.write_events(&bucket, &[make_event(0, 1)]).unwrap();
+        mark_sealed_in_manifest(dir.path(), device_id, &bucket.id, 1);
+        assert_eq!(w.write_events(&bucket, &[make_event(60, 2)]).unwrap(), 2);
+        let sealed_bytes = fs::read(w.segment_path(1)).unwrap();
+
+        fs::remove_file(super::super::manifest::manifest_path(dir.path(), device_id)).unwrap();
+
+        let mut w2 = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        assert_eq!(w2.write_events(&bucket, &[make_event(120, 3)]).unwrap(), 2);
+
+        let m = Manifest::load_or_default(dir.path(), device_id, &hostname).unwrap();
+        let entry = &m.buckets[&bucket.id];
+        assert_eq!(entry.latest_generation, 2);
+        assert_eq!(entry.segments.len(), 2, "gen 1 must be listed again");
+        let g1 = &entry.segments[0];
+        assert_eq!(g1.generation, 1);
+        assert!(g1.sealed);
+        assert_eq!(g1.n_events, 1);
+        assert_eq!(g1.sha256, format!("{:x}", Sha256::digest(&sealed_bytes)));
+        assert_eq!(entry.segments[1].n_events, 2);
+        assert_eq!(entry.total_events, 3);
+        assert_eq!(segment_ids(&w2, 2), vec![2, 3]);
+    }
+
+    #[test]
+    fn test_lost_manifest_relists_highest_generation_at_seal_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_relist_highest";
+        let bucket = make_bucket();
+        let hostname = gethostname::gethostname()
+            .into_string()
+            .unwrap_or_else(|_| "unknown".to_string());
+
+        let mut w = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        w.write_events(&bucket, &[make_event(0, 1)]).unwrap();
+        let p1 = w.segment_path(1);
+        fs::write(&p1, vec![3u8; SEAL_SIZE_BYTES as usize]).unwrap();
+        fs::remove_file(super::super::manifest::manifest_path(dir.path(), device_id)).unwrap();
+
+        // The highest file is at the seal size and nothing lists it: the
+        // sealing branch must still record it rather than skip it.
+        let mut w2 = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        assert_eq!(w2.write_events(&bucket, &[make_event(60, 2)]).unwrap(), 2);
+
+        let m = Manifest::load_or_default(dir.path(), device_id, &hostname).unwrap();
+        let entry = &m.buckets[&bucket.id];
+        assert_eq!(entry.segments.len(), 2);
+        assert_eq!(entry.segments[0].generation, 1);
+        assert!(entry.segments[0].sealed);
+        assert_eq!(
+            entry.segments[0].sha256,
+            format!("{:x}", Sha256::digest(vec![3u8; SEAL_SIZE_BYTES as usize]))
         );
     }
 }

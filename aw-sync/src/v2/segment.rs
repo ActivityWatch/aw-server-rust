@@ -154,6 +154,32 @@ impl SegmentWriter {
             }
         };
 
+        // When rewriting the open tail, merge with whatever it already holds
+        // so a caller passing only the events new since the last pass can't
+        // make earlier events vanish from the sync folder. A tail that can't
+        // be decoded (truncated, half-synced, damaged) is moved aside and a
+        // new generation started, so one bad file can't fail every later
+        // write for the bucket. Its events are still in the source datastore.
+        let existing_tail = if should_start_new {
+            None
+        } else {
+            let tail_path = self.segment_path(self.generation);
+            match Self::read_segment_events(&tail_path) {
+                Ok(existing) => Some(existing),
+                Err(SegmentReadError::Corrupt(e)) => {
+                    let aside = quarantine_segment(&tail_path)?;
+                    log::warn!(
+                        "Open sync segment {} is unreadable ({e}); moved it to {} and starting a new generation",
+                        tail_path.display(),
+                        aside.display()
+                    );
+                    None
+                }
+                Err(SegmentReadError::Io(e)) => return Err(e),
+            }
+        };
+        let should_start_new = existing_tail.is_none();
+
         let write_gen = if should_start_new && self.generation > 0 {
             self.generation + 1
         } else if should_start_new {
@@ -165,17 +191,13 @@ impl SegmentWriter {
         // Seal previous generation if we're moving forward
         let prev_sealed = should_start_new && self.generation > 0;
 
-        // When rewriting the open tail, merge with whatever it already holds
-        // so a caller passing only the events new since the last pass can't
-        // make earlier events vanish from the sync folder.
         let merged_events;
-        let events_to_write: &[Event] = if !should_start_new {
-            let prev_path = self.segment_path(write_gen);
-            let existing = Self::read_segment_events(&prev_path)?;
-            merged_events = merge_events(existing, events);
-            &merged_events
-        } else {
-            events
+        let events_to_write: &[Event] = match existing_tail {
+            Some(existing) => {
+                merged_events = merge_events(existing, events);
+                &merged_events
+            }
+            None => events,
         };
 
         // Write the segment
@@ -360,19 +382,22 @@ impl SegmentWriter {
 
     /// Read and decode an existing segment's events (skipping the header
     /// line). Returns an empty vec if the segment doesn't exist yet.
-    fn read_segment_events(path: &Path) -> Result<Vec<Event>, String> {
+    fn read_segment_events(path: &Path) -> Result<Vec<Event>, SegmentReadError> {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let compressed = fs::read(path).map_err(|e| format!("read segment: {e}"))?;
+        let compressed =
+            fs::read(path).map_err(|e| SegmentReadError::Io(format!("read segment: {e}")))?;
         let decompressed = zstd::decode_all(compressed.as_slice())
-            .map_err(|e| format!("zstd decompress segment: {e}"))?;
-        let text = String::from_utf8(decompressed).map_err(|e| format!("segment utf8: {e}"))?;
+            .map_err(|e| SegmentReadError::Corrupt(format!("zstd decompress segment: {e}")))?;
+        let text = String::from_utf8(decompressed)
+            .map_err(|e| SegmentReadError::Corrupt(format!("segment utf8: {e}")))?;
         text.lines()
             .skip(1) // header
             .filter(|line| !line.is_empty())
             .map(|line| {
-                serde_json::from_str::<Event>(line).map_err(|e| format!("parse event line: {e}"))
+                serde_json::from_str::<Event>(line)
+                    .map_err(|e| SegmentReadError::Corrupt(format!("parse event line: {e}")))
             })
             .collect()
     }
@@ -384,6 +409,24 @@ impl SegmentWriter {
     fn segment_path(&self, generation: u64) -> PathBuf {
         device_dir(&self.sync_dir, &self.device_id).join(self.segment_filename(generation))
     }
+}
+
+/// Why an existing segment couldn't be read: the file couldn't be read at all
+/// (propagated, it may be transient), or its bytes don't decode.
+#[derive(Debug)]
+enum SegmentReadError {
+    Io(String),
+    Corrupt(String),
+}
+
+/// Move an undecodable segment aside to `{file}.corrupt`, out of the
+/// `*.jsonl.zst` namespace, and return the new path.
+fn quarantine_segment(path: &Path) -> Result<PathBuf, String> {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".corrupt");
+    let aside = PathBuf::from(aside);
+    fs::rename(path, &aside).map_err(|e| format!("move corrupt segment aside: {e}"))?;
+    Ok(aside)
 }
 
 /// Union of `existing` and `new`, deduped by event id (later entries win),
@@ -439,6 +482,56 @@ mod tests {
             events: None,
             last_updated: None,
         }
+    }
+
+    #[test]
+    fn test_corrupt_open_tail_is_moved_aside_and_writes_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_abc123";
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(0, 1)]).unwrap(),
+            1
+        );
+
+        // Truncate the open tail, as a crash or a half-synced copy would.
+        let tail = writer.segment_path(1);
+        let bytes = fs::read(&tail).unwrap();
+        fs::write(&tail, &bytes[..bytes.len() / 2]).unwrap();
+
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(60, 2)]).unwrap(),
+            2
+        );
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(120, 3)]).unwrap(),
+            2
+        );
+
+        // The damaged bytes are kept for inspection, outside the segment names.
+        assert!(!tail.exists());
+        let mut aside = tail.as_os_str().to_owned();
+        aside.push(".corrupt");
+        assert_eq!(
+            fs::read(PathBuf::from(aside)).unwrap(),
+            &bytes[..bytes.len() / 2]
+        );
+
+        let ids: Vec<_> = SegmentWriter::read_segment_events(&writer.segment_path(2))
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(ids, vec![Some(2), Some(3)]);
+
+        // The manifest no longer advertises the generation that was moved aside.
+        let manifest = Manifest::load_or_default(dir.path(), device_id, "test-host").unwrap();
+        let entry = manifest.buckets.get(&bucket.id).unwrap();
+        let gens: Vec<u64> = entry.segments.iter().map(|s| s.generation).collect();
+        assert_eq!(gens, vec![2]);
+        assert_eq!(entry.latest_generation, 2);
+        assert_eq!(entry.total_events, 2);
     }
 
     #[test]

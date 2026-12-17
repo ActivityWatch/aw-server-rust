@@ -171,7 +171,7 @@ impl SegmentWriter {
                         .ok()
                         .map(DateTime::<Utc>::from)
                 });
-                if prev_entry.is_none() {
+                if prev_entry.and_then(|s| s.first_written_at).is_none() {
                     recovered_first_written_at = first_written_at;
                 }
                 let too_old = first_written_at

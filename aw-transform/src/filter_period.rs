@@ -1,4 +1,5 @@
-use std::cmp::max;
+use std::cmp::{max, Reverse};
+use std::collections::{BTreeSet, BinaryHeap};
 
 use aw_models::Event;
 use chrono::{DateTime, Duration, Utc};
@@ -41,16 +42,29 @@ pub fn filter_period_intersect(events: Vec<Event>, filter_events: Vec<Event>) ->
     // that ends before one event starts can't intersect any later event and is dropped for good.
     // Events may overlap, so a later event can start within a filter event that an earlier,
     // longer event has already been walked past: it scans `live`, not just the filters after it.
-    // Pruning the whole list (rather than advancing a start index) keeps one long filter event
-    // from pinning every short filter event behind it (#959).
-    let mut live: Vec<usize> = Vec::new();
+    // Pruning the whole set (rather than advancing a start index) keeps one long filter event
+    // from pinning every short filter event behind it (#959). Ended filter events are found
+    // through `ends`, a min-heap on end time, so each event pays only for the filter events it
+    // actually visits plus those that just ended, not for every live one.
+    let mut live: BTreeSet<usize> = BTreeSet::new();
+    let mut ends: BinaryHeap<Reverse<(DateTime<Utc>, usize)>> = BinaryHeap::new();
     let mut next_filter = 0;
     for event in &events {
         let e_end = event.calculate_endtime();
-        live.retain(|&k| filter_events[k].calculate_endtime() >= event.timestamp);
         while next_filter < filter_events.len() && filter_events[next_filter].timestamp <= e_end {
-            live.push(next_filter);
+            live.insert(next_filter);
+            ends.push(Reverse((
+                filter_events[next_filter].calculate_endtime(),
+                next_filter,
+            )));
             next_filter += 1;
+        }
+        while let Some(&Reverse((f_end, k))) = ends.peek() {
+            if f_end >= event.timestamp {
+                break;
+            }
+            ends.pop();
+            live.remove(&k);
         }
         // Start of the part of the event that has not been emitted yet, so that overlapping
         // filter events don't emit the same time twice.
@@ -453,15 +467,32 @@ mod tests {
         // ActivityWatch/aw-server-rust#959: one long filter event kept every short filter event
         // behind it in the scan, so each event rescanned them all (quadratic). The short filter
         // events end before any event starts; only the long one intersects.
-        let n = 20_000;
+        let n = 40_000;
         let mut filters = vec![ev(0, 1000, "")];
         filters.extend((0..n).map(|_| ev(1, 0, "")));
         let events: Vec<Event> = (0..n).map(|_| ev(999, 2, "x")).collect();
         let started = std::time::Instant::now();
         let res = filter_period_intersect(events, filters);
-        assert_eq!(res.len(), n);
+        assert_eq!(res.len(), n as usize);
         assert!(res.iter().all(|e| *e == ev(999, 1, "x")));
-        // Quadratic took 6 s in a release build at this size; linear takes milliseconds.
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Quadratic takes ~24 s in a release build at this size (minutes in debug); linear takes
+        // well under a second in release and a few in debug.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_filter_period_intersect_long_event_does_not_rescan_later_filters() {
+        // One event spanning everything admits every filter event at once; each short event after
+        // it must stop at the first live filter instead of walking the ones far ahead of it.
+        let n: i64 = 40_000;
+        let mut events = vec![ev(0, 4 * n, "long")];
+        events.extend((1..=n).map(|k| ev(k, 1, "short")));
+        let mut filters = vec![ev(0, n + 1, "")];
+        filters.extend((0..n).map(|k| ev(2 * n + 2 * k, 1, "")));
+        let started = std::time::Instant::now();
+        let res = filter_period_intersect(events, filters);
+        // The long event yields one part per filter event, each short event one part.
+        assert_eq!(res.len(), (1 + n + n) as usize);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 }

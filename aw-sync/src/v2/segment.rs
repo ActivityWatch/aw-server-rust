@@ -430,15 +430,19 @@ impl SegmentWriter {
         disk_gens: &[u64],
         skip_gen: u64,
     ) -> Result<(), String> {
+        // Index once: the common case (complete manifest) must stay O(N), not
+        // an N-way scan of `segments` per on-disk generation.
+        let sealed_by_gen: std::collections::HashMap<u64, bool> =
+            segments.iter().map(|s| (s.generation, s.sealed)).collect();
         for &g in disk_gens {
             if g == skip_gen {
                 continue;
             }
-            let known = segments.iter().find(|s| s.generation == g);
-            let stale = g < self.generation && known.is_some_and(|s| !s.sealed);
-            if known.is_some() && !stale {
+            let stale = g < self.generation && sealed_by_gen.get(&g) == Some(&false);
+            if sealed_by_gen.contains_key(&g) && !stale {
                 continue;
             }
+            let known = segments.iter().find(|s| s.generation == g);
             let path = self.segment_path(g);
             let bytes = match fs::read(&path) {
                 Ok(b) => b,
@@ -447,11 +451,21 @@ impl SegmentWriter {
             };
             let mut hasher = Sha256::new();
             hasher.update(&bytes);
-            // An undecodable file is still listed (with unknown counts) so a
-            // reader sees and reports it instead of silently losing it.
-            let events = Self::decode_segment_events(&bytes).unwrap_or_default();
-            let start_ts = events.iter().map(|e| e.timestamp).min();
-            let end_ts = events.iter().map(|e| e.timestamp + e.duration).max();
+            // An undecodable file is still listed so a reader sees and reports
+            // it instead of silently losing it. The hash is of the real bytes
+            // (integrity, not decodability). Counts and time range come from
+            // the manifest entry we already had, if any; with none they are
+            // 0/None, not something recovered from the corrupt file.
+            let (n_events, start_ts, end_ts) = match Self::decode_segment_events(&bytes) {
+                Ok(events) => (
+                    events.len() as u64,
+                    events.iter().map(|e| e.timestamp).min(),
+                    events.iter().map(|e| e.timestamp + e.duration).max(),
+                ),
+                Err(_) => known
+                    .map(|s| (s.n_events, s.start_ts, s.end_ts))
+                    .unwrap_or((0, None, None)),
+            };
             let first_written_at = known.and_then(|s| s.first_written_at).or_else(|| {
                 fs::metadata(&path)
                     .and_then(|m| m.modified())
@@ -461,7 +475,7 @@ impl SegmentWriter {
             let entry = SegmentEntry {
                 generation: g,
                 file: self.segment_filename(g),
-                n_events: events.len() as u64,
+                n_events,
                 start_ts,
                 end_ts,
                 sha256: format!("{:x}", hasher.finalize()),
@@ -1108,6 +1122,42 @@ mod tests {
         assert_eq!(entry.segments[1].n_events, 2);
         assert_eq!(entry.total_events, 3);
         assert_eq!(segment_ids(&w2, 2), vec![2, 3]);
+    }
+
+    #[test]
+    fn test_stale_manifest_keeps_counts_of_undecodable_known_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_undecodable";
+        let bucket = make_bucket();
+        let hostname = gethostname::gethostname()
+            .into_string()
+            .unwrap_or_else(|_| "unknown".to_string());
+
+        let mut w = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        w.write_events(&bucket, &[make_event(0, 1)]).unwrap();
+        let mpath = super::super::manifest::manifest_path(dir.path(), device_id);
+        let stale_manifest = fs::read(&mpath).unwrap();
+
+        // gen 1 becomes a sealed-size file that is not valid zstd, then gen 2 exists.
+        let p1 = w.segment_path(1);
+        fs::write(&p1, vec![9u8; SEAL_SIZE_BYTES as usize]).unwrap();
+        assert_eq!(w.write_events(&bucket, &[make_event(60, 2)]).unwrap(), 2);
+
+        // Restore the older manifest, which still lists gen 1 as unsealed with 1 event.
+        fs::write(&mpath, &stale_manifest).unwrap();
+        let mut w2 = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        assert_eq!(w2.write_events(&bucket, &[make_event(120, 3)]).unwrap(), 2);
+
+        let m = Manifest::load_or_default(dir.path(), device_id, &hostname).unwrap();
+        let g1 = &m.buckets[&bucket.id].segments[0];
+        assert_eq!(g1.generation, 1);
+        assert!(g1.sealed);
+        assert_eq!(g1.n_events, 1, "undecodable gen 1 lost its known count");
+        assert!(g1.start_ts.is_some() && g1.end_ts.is_some());
+        assert_eq!(
+            g1.sha256,
+            format!("{:x}", Sha256::digest(fs::read(&p1).unwrap()))
+        );
     }
 
     #[test]

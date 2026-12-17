@@ -144,6 +144,9 @@ impl SegmentWriter {
         self.generation = self.generation.max(manifest_gen).max(disk_gen);
 
         // Determine whether to seal the previous segment and start a new one.
+        // Age of an existing tail that no manifest entry vouches for, taken
+        // from the file's mtime before the rewrite changes it.
+        let mut recovered_first_written_at: Option<DateTime<Utc>> = None;
         let should_start_new = if self.generation == 0 {
             true // First ever segment
         } else {
@@ -160,8 +163,18 @@ impl SegmentWriter {
                     .get(&self.bucket_id)
                     .and_then(|e| e.segments.iter().find(|s| s.generation == self.generation));
                 let already_sealed = prev_entry.map(|s| s.sealed).unwrap_or(false);
-                let too_old = prev_entry
-                    .and_then(|s| s.first_written_at)
+                let first_written_at = prev_entry.and_then(|s| s.first_written_at).or_else(|| {
+                    // Lost/stale manifest: fall back to the file's mtime
+                    // so an expired tail is not granted a fresh day.
+                    fs::metadata(&prev_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .map(DateTime::<Utc>::from)
+                });
+                if prev_entry.is_none() {
+                    recovered_first_written_at = first_written_at;
+                }
+                let too_old = first_written_at
                     .map(|created| Utc::now() - created >= seal_max_age())
                     .unwrap_or(false);
                 already_sealed || size >= SEAL_SIZE_BYTES || too_old
@@ -249,6 +262,11 @@ impl SegmentWriter {
             .iter()
             .find(|s| s.generation == write_gen)
             .and_then(|s| s.first_written_at)
+            .or(if should_start_new {
+                None
+            } else {
+                recovered_first_written_at
+            })
             .unwrap_or_else(Utc::now);
 
         // Remove any existing entry for this generation (open-tail rewrite)
@@ -1121,5 +1139,35 @@ mod tests {
             entry.segments[0].sha256,
             format!("{:x}", Sha256::digest(vec![3u8; SEAL_SIZE_BYTES as usize]))
         );
+    }
+
+    #[test]
+    fn test_lost_manifest_expired_tail_is_sealed_by_file_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_expired_tail";
+        let bucket = make_bucket();
+
+        let mut w = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        w.write_events(&bucket, &[make_event(0, 1)]).unwrap();
+        // Last written two days ago, then the manifest is lost.
+        let p1 = w.segment_path(1);
+        let two_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(&p1)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+        fs::remove_file(super::super::manifest::manifest_path(dir.path(), device_id)).unwrap();
+
+        let mut w2 = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        let before = fs::read(&p1).unwrap();
+        assert_eq!(
+            w2.write_events(&bucket, &[make_event(60, 2)]).unwrap(),
+            2,
+            "an expired tail must roll over, not get a fresh day"
+        );
+        assert_eq!(before, fs::read(&p1).unwrap());
     }
 }

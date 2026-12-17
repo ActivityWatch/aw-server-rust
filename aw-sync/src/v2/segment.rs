@@ -156,48 +156,63 @@ impl SegmentWriter {
 
         // When rewriting the open tail, merge with whatever it already holds
         // so a caller passing only the events new since the last pass can't
-        // make earlier events vanish from the sync folder. A tail that can't
-        // be decoded (truncated, half-synced, damaged) is moved aside and a
-        // new generation started, so one bad file can't fail every later
-        // write for the bucket. Its events are still in the source datastore.
+        // make earlier events vanish from the sync folder.
+        //
+        // A tail that can't be decoded (truncated, half-synced, damaged) used
+        // to fail this and every later write for the bucket. Instead, keep the
+        // events that can still be read from it, move the damaged file aside,
+        // and write the merged events to a new generation. A read that fails
+        // at the file-system level is retried once and then propagated: it may
+        // be transient, and nothing is moved on that path.
+        let mut tail_damaged = false;
         let existing_tail = if should_start_new {
             None
         } else {
             let tail_path = self.segment_path(self.generation);
-            match Self::read_segment_events(&tail_path) {
+            let mut read = Self::read_segment_events(&tail_path);
+            if read.is_err() {
+                read = Self::read_segment_events(&tail_path);
+            }
+            match read {
                 Ok(existing) => Some(existing),
                 Err(SegmentReadError::Corrupt(e)) => {
+                    let salvaged = Self::salvage_segment_events(&tail_path);
                     let aside = quarantine_segment(&tail_path)?;
                     log::warn!(
-                        "Open sync segment {} is unreadable ({e}); moved it to {} and starting a new generation",
+                        "Open sync segment {} is unreadable ({e}); salvaged {} events from it, moved it to {} and starting a new generation",
                         tail_path.display(),
+                        salvaged.len(),
                         aside.display()
                     );
-                    None
+                    tail_damaged = true;
+                    Some(salvaged)
                 }
                 Err(SegmentReadError::Io(e)) => return Err(e),
             }
         };
-        let should_start_new = existing_tail.is_none();
+        let rewrite_tail = !tail_damaged && existing_tail.is_some();
 
-        let write_gen = if should_start_new && self.generation > 0 {
+        let start_new_generation = should_start_new || !rewrite_tail;
+        let write_gen = if start_new_generation && self.generation > 0 {
             self.generation + 1
-        } else if should_start_new {
+        } else if start_new_generation {
             1
         } else {
             self.generation
         };
 
-        // Seal previous generation if we're moving forward
-        let prev_sealed = should_start_new && self.generation > 0;
+        // Seal previous generation if we're moving forward. If the previous
+        // file was moved aside as damaged, it is gone and its entry is dropped
+        // below (the NotFound arm of the sealing step).
+        let prev_sealed = start_new_generation && self.generation > 0;
 
         let merged_events;
         let events_to_write: &[Event] = match existing_tail {
-            Some(existing) => {
+            Some(existing) if !existing.is_empty() => {
                 merged_events = merge_events(existing, events);
                 &merged_events
             }
-            None => events,
+            _ => events,
         };
 
         // Write the segment
@@ -382,12 +397,23 @@ impl SegmentWriter {
 
     /// Read and decode an existing segment's events (skipping the header
     /// line). Returns an empty vec if the segment doesn't exist yet.
+    ///
+    /// `Io` means the file could not be read at all; `Corrupt` means its
+    /// bytes were read but don't decode as a segment.
     fn read_segment_events(path: &Path) -> Result<Vec<Event>, SegmentReadError> {
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let compressed =
-            fs::read(path).map_err(|e| SegmentReadError::Io(format!("read segment: {e}")))?;
+        let compressed = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Also the case of a dangling symlink; a missing tail is empty.
+                if path.symlink_metadata().is_ok() {
+                    return Err(SegmentReadError::Corrupt(format!(
+                        "read segment: dangling symlink ({e})"
+                    )));
+                }
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(SegmentReadError::Io(format!("read segment: {e}"))),
+        };
         let decompressed = zstd::decode_all(compressed.as_slice())
             .map_err(|e| SegmentReadError::Corrupt(format!("zstd decompress segment: {e}")))?;
         let text = String::from_utf8(decompressed)
@@ -399,6 +425,48 @@ impl SegmentWriter {
                 serde_json::from_str::<Event>(line)
                     .map_err(|e| SegmentReadError::Corrupt(format!("parse event line: {e}")))
             })
+            .collect()
+    }
+
+    /// Best effort recovery of the events in a damaged segment: as much of the
+    /// zstd stream as decodes, then every complete line after the header that
+    /// parses as an event. A line cut off at the end is dropped. Never fails;
+    /// returns what could be read, which may be nothing.
+    fn salvage_segment_events(path: &Path) -> Vec<Event> {
+        let Ok(compressed) = fs::read(path) else {
+            return Vec::new();
+        };
+        let mut decoder = zstd::zstd_safe::DCtx::default();
+        let mut bytes = Vec::new();
+        let mut input = zstd::zstd_safe::InBuffer::around(&compressed);
+        let mut buf = vec![0u8; 128 * 1024];
+        loop {
+            let before = input.pos();
+            let mut output = zstd::zstd_safe::OutBuffer::around(&mut buf[..]);
+            match decoder.decompress_stream(&mut output, &mut input) {
+                Ok(_) => {
+                    let n = output.pos();
+                    bytes.extend_from_slice(&output.as_slice()[..n]);
+                    if input.pos() == compressed.len() && n < buf.len() {
+                        break;
+                    }
+                    if input.pos() == before && n == 0 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        // Only complete lines: a trailing partial line is cut off data.
+        let complete = match bytes.iter().rposition(|b| *b == b'\n') {
+            Some(last) => &bytes[..last],
+            None => &[],
+        };
+        complete
+            .split(|b| *b == b'\n')
+            .skip(1) // header
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| serde_json::from_slice::<Event>(line).ok())
             .collect()
     }
 
@@ -419,12 +487,30 @@ enum SegmentReadError {
     Corrupt(String),
 }
 
-/// Move an undecodable segment aside to `{file}.corrupt`, out of the
-/// `*.jsonl.zst` namespace, and return the new path.
+/// The path a damaged segment is moved to: `{file}.corrupt`, or
+/// `{file}.corrupt.1`, `.2`, ... if an earlier damaged copy is already there,
+/// so evidence is never overwritten. None of these end in `.zst`.
+fn quarantine_path(path: &Path) -> PathBuf {
+    let mut base = path.as_os_str().to_owned();
+    base.push(".corrupt");
+    let base = PathBuf::from(base);
+    if base.symlink_metadata().is_err() {
+        return base;
+    }
+    (1u32..)
+        .map(|n| {
+            let mut p = base.as_os_str().to_owned();
+            p.push(format!(".{n}"));
+            PathBuf::from(p)
+        })
+        .find(|p| p.symlink_metadata().is_err())
+        .expect("an unused suffix exists")
+}
+
+/// Move an undecodable segment aside (see ``quarantine_path``) and return the
+/// new path.
 fn quarantine_segment(path: &Path) -> Result<PathBuf, String> {
-    let mut aside = path.as_os_str().to_owned();
-    aside.push(".corrupt");
-    let aside = PathBuf::from(aside);
+    let aside = quarantine_path(path);
     fs::rename(path, &aside).map_err(|e| format!("move corrupt segment aside: {e}"))?;
     Ok(aside)
 }
@@ -532,6 +618,212 @@ mod tests {
         assert_eq!(gens, vec![2]);
         assert_eq!(entry.latest_generation, 2);
         assert_eq!(entry.total_events, 2);
+    }
+
+    fn ids_in(writer: &SegmentWriter, generation: u64) -> Vec<Option<i64>> {
+        SegmentWriter::read_segment_events(&writer.segment_path(generation))
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect()
+    }
+
+    fn quarantine_name(tail: &Path, suffix: &str) -> PathBuf {
+        let mut p = tail.as_os_str().to_owned();
+        p.push(suffix);
+        PathBuf::from(p)
+    }
+
+    /// A tail holding many events, large enough to span several zstd blocks.
+    fn write_large_tail(writer: &mut SegmentWriter, bucket: &Bucket, n: i64) -> PathBuf {
+        let events: Vec<Event> = (0..n).map(|i| make_event(i, i + 1)).collect();
+        assert_eq!(writer.write_events(bucket, &events).unwrap(), 1);
+        writer.segment_path(1)
+    }
+
+    #[test]
+    fn test_truncated_tail_keeps_the_events_that_still_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_abc123";
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        let tail = write_large_tail(&mut writer, &bucket, 20000);
+        let bytes = fs::read(&tail).unwrap();
+        fs::write(&tail, &bytes[..bytes.len() * 9 / 10]).unwrap();
+
+        let salvaged = SegmentWriter::salvage_segment_events(&tail);
+        assert!(
+            !salvaged.is_empty(),
+            "a 90% prefix of the file should decode in part"
+        );
+        assert!(salvaged.len() < 20000);
+
+        assert_eq!(
+            writer
+                .write_events(&bucket, &[make_event(30000, 30001)])
+                .unwrap(),
+            2
+        );
+        let ids = ids_in(&writer, 2);
+        // Every salvaged event is still in the new generation, plus the new one.
+        for e in &salvaged {
+            assert!(ids.contains(&e.id), "salvaged event {:?} missing", e.id);
+        }
+        assert!(ids.contains(&Some(30001)));
+        assert_eq!(ids.len(), salvaged.len() + 1);
+        assert!(quarantine_name(&tail, ".corrupt").exists());
+    }
+
+    #[test]
+    fn test_bad_json_line_in_valid_zstd_is_quarantined_and_other_events_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_abc123";
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        assert_eq!(
+            writer
+                .write_events(
+                    &bucket,
+                    &[make_event(0, 1), make_event(60, 2), make_event(120, 3)]
+                )
+                .unwrap(),
+            1
+        );
+        let tail = writer.segment_path(1);
+        let text =
+            String::from_utf8(zstd::decode_all(fs::read(&tail).unwrap().as_slice()).unwrap())
+                .unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        // Replace the line of event 2 with something that isn't an event.
+        lines[2] = "{not json".to_string();
+        let damaged = zstd::encode_all((lines.join("\n") + "\n").as_bytes(), 0).unwrap();
+        fs::write(&tail, &damaged).unwrap();
+
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(180, 4)]).unwrap(),
+            2
+        );
+        assert_eq!(ids_in(&writer, 2), vec![Some(1), Some(3), Some(4)]);
+        assert_eq!(
+            fs::read(quarantine_name(&tail, ".corrupt")).unwrap(),
+            damaged
+        );
+    }
+
+    #[test]
+    fn test_invalid_utf8_and_empty_tail_do_not_block_writes() {
+        for replacement in ["utf8", "empty"] {
+            let dir = tempfile::tempdir().unwrap();
+            let device_id = "test-host_abc123";
+            let bucket = make_bucket();
+            let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+            assert_eq!(
+                writer.write_events(&bucket, &[make_event(0, 1)]).unwrap(),
+                1
+            );
+            let tail = writer.segment_path(1);
+            let damaged: Vec<u8> = if replacement == "empty" {
+                Vec::new()
+            } else {
+                zstd::encode_all(&b"{\"header\":1}\n\xff\xfe\n"[..], 0).unwrap()
+            };
+            fs::write(&tail, &damaged).unwrap();
+
+            assert_eq!(
+                writer.write_events(&bucket, &[make_event(60, 2)]).unwrap(),
+                2,
+                "{replacement}"
+            );
+            assert_eq!(ids_in(&writer, 2), vec![Some(2)], "{replacement}");
+            assert_eq!(
+                fs::read(quarantine_name(&tail, ".corrupt")).unwrap(),
+                damaged
+            );
+        }
+    }
+
+    #[test]
+    fn test_second_damaged_tail_does_not_overwrite_the_first_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_abc123";
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(0, 1)]).unwrap(),
+            1
+        );
+        let first = writer.segment_path(1);
+        fs::write(&first, b"first damage").unwrap();
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(60, 2)]).unwrap(),
+            2
+        );
+
+        // The same generation number can't come back, but a backup from an
+        // earlier incident may already sit at the name the next one would use.
+        let second = writer.segment_path(2);
+        fs::write(quarantine_name(&second, ".corrupt"), b"older backup").unwrap();
+        fs::write(&second, b"second damage").unwrap();
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(120, 3)]).unwrap(),
+            3
+        );
+
+        assert_eq!(
+            fs::read(quarantine_name(&first, ".corrupt")).unwrap(),
+            b"first damage"
+        );
+        assert_eq!(
+            fs::read(quarantine_name(&second, ".corrupt")).unwrap(),
+            b"older backup"
+        );
+        assert_eq!(
+            fs::read(quarantine_name(&second, ".corrupt.1")).unwrap(),
+            b"second damage"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unreadable_tail_is_not_quarantined() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_abc123";
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(0, 1)]).unwrap(),
+            1
+        );
+        let tail = writer.segment_path(1);
+        let before = fs::read(&tail).unwrap();
+        fs::set_permissions(&tail, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = writer.write_events(&bucket, &[make_event(60, 2)]);
+
+        fs::set_permissions(&tail, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(result.is_err(), "a permission error must be propagated");
+        assert_eq!(fs::read(&tail).unwrap(), before);
+        assert!(!quarantine_name(&tail, ".corrupt").exists());
+    }
+
+    #[test]
+    fn test_directory_at_tail_path_is_not_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_abc123";
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(0, 1)]).unwrap(),
+            1
+        );
+        let tail = writer.segment_path(1);
+        fs::remove_file(&tail).unwrap();
+        fs::create_dir(&tail).unwrap();
+
+        assert!(writer.write_events(&bucket, &[make_event(60, 2)]).is_err());
+        assert!(tail.is_dir());
+        assert!(!quarantine_name(&tail, ".corrupt").exists());
     }
 
     #[test]

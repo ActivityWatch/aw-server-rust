@@ -40,3 +40,19 @@ fn ordinary_and_fancy_rules_still_compile_and_match() {
         }
     }
 }
+
+#[test]
+fn ordinary_unicode_class_repetitions_compile() {
+    let mut rejected = Vec::new();
+    for pattern in [r"[\w-]{11}", r"\w{8}", r"\d{1,100}", r"[\w.-]{1,64}@"] {
+        for ignore_case in [false, true] {
+            if RegexRule::new(pattern, ignore_case, None).is_err() {
+                rejected.push((pattern, ignore_case));
+            }
+        }
+    }
+    assert!(
+        rejected.is_empty(),
+        "rejected ordinary patterns: {rejected:?}"
+    );
+}

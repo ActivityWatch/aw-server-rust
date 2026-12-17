@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 const REGEX_CACHE_CAPACITY: usize = 512;
 // Limit each delegated automaton before admitting a rule to the shared cache.
 // fancy-regex applies these per delegated subexpression, not to the total VM.
-const REGEX_DELEGATE_SIZE_LIMIT: usize = 256 * 1024;
+// Unicode character classes like `\w` and `\d` expand into multi-state UTF-8
+// automata, so 4 MiB leaves headroom for ordinary repeated classes (e.g.
+// `[\w.-]{1,64}@`) while still rejecting pathological expansions (`a{200000}z`).
+const REGEX_DELEGATE_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 
 static REGEX_CACHE: OnceLock<Mutex<LruCache<String, Arc<Regex>>>> = OnceLock::new();
 

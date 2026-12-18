@@ -93,6 +93,29 @@ fn bucket_create_does_not_persist_negative_duration() {
 }
 
 #[test]
+fn recreating_existing_bucket_with_negative_event_still_answers_304() {
+    let client = client();
+    let mut metadata = bucket();
+    metadata.as_object_mut().unwrap().remove("events");
+    let response = client
+        .post("/api/0/buckets/negative-duration")
+        .header(ContentType::JSON)
+        .header(host())
+        .body(metadata.to_string())
+        .dispatch();
+    assert_eq!(response.status(), Status::Ok);
+    // Same body shape a watcher re-sends on startup, now carrying a bad event.
+    let response = client
+        .post("/api/0/buckets/negative-duration")
+        .header(ContentType::JSON)
+        .header(host())
+        .body(bucket().to_string())
+        .dispatch();
+    assert_eq!(response.status(), Status::NotModified);
+    assert_no_negative_events(&client);
+}
+
+#[test]
 fn rejected_import_writes_no_buckets() {
     let client = client();
     let mut valid = bucket();

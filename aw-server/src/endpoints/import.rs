@@ -9,7 +9,7 @@ use aw_models::{BucketsExport, Event, TryVec};
 
 use aw_datastore::{Datastore, DatastoreError};
 
-use crate::endpoints::util::ApiJson;
+use crate::endpoints::util::{reject_negative_durations, ApiJson};
 use crate::endpoints::{HttpErrorJson, ServerState};
 
 /// An unstorable event in the export is the client's fault (400); anything
@@ -49,6 +49,12 @@ fn event_identity(
 }
 
 fn import(datastore: &Datastore, import: BucketsExport) -> Result<(), HttpErrorJson> {
+    // Check every bucket before writing any, so a rejected import leaves nothing behind.
+    for bucket in import.buckets.values() {
+        if let Some(events) = &bucket.events {
+            reject_negative_durations(&bucket.id, events.iter())?;
+        }
+    }
     for (_bucketname, mut bucket) in import.buckets {
         // Event ids are unique across all buckets in the datastore, and events are inserted
         // with INSERT OR REPLACE. An exported id (e.g. from another server) could therefore

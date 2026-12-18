@@ -13,6 +13,10 @@ use rusqlite::Connection;
 pub const LEGACY_IMPORT_STATE_KEY: &str = "legacy_import_state";
 pub const LEGACY_IMPORT_STATE_IN_PROGRESS: &str = "in_progress";
 pub const LEGACY_IMPORT_STATE_DONE: &str = "done";
+/// Recorded when an import returned an error or panicked. Unlike
+/// `in_progress` it is not retried automatically (that would fail on every
+/// startup); `aw-server --import-legacy` still runs it explicitly.
+pub const LEGACY_IMPORT_STATE_FAILED: &str = "failed";
 
 /// Progress snapshot reported during a legacy (Python aw-server) database import.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1077,6 +1081,116 @@ mod import {
             assert!(
                 second_progress.lock().unwrap().is_empty(),
                 "completed import must not re-run on subsequent launch"
+            );
+        }
+
+        #[test]
+        fn import_is_refused_when_the_in_progress_marker_cannot_be_written() {
+            use crate::LEGACY_IMPORT_STATE_KEY;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            let (conn, mut ds) = new_datastore();
+            // A write failure on the marker (e.g. a locked database) must stop the
+            // import: batches committed without a marker could never be resumed.
+            conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+
+            let result = ds.ensure_legacy_import(&conn, Some(legacy_path.to_str().unwrap()), false);
+            assert!(result.is_err());
+            conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
+            assert!(ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).is_err());
+            let bucket_rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM buckets", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(bucket_rows, 0);
+        }
+
+        #[test]
+        fn interrupted_import_stays_pending_while_its_source_is_missing() {
+            use crate::{
+                LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_IN_PROGRESS, LEGACY_IMPORT_STATE_KEY,
+            };
+
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            let missing = tmp.path().join("not-here.db");
+            let (conn, ds) = new_datastore();
+            ds.insert_key_value(
+                &conn,
+                LEGACY_IMPORT_STATE_KEY,
+                LEGACY_IMPORT_STATE_IN_PROGRESS,
+            )
+            .unwrap();
+            let mut ds = DatastoreInstance::new(&conn, false).unwrap();
+
+            // Relaunch without the `--legacy-dbpath` the interrupted run used.
+            let result = ds.ensure_legacy_import(&conn, Some(missing.to_str().unwrap()), false);
+            assert_eq!(result, Ok(false));
+            assert_eq!(
+                ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
+                LEGACY_IMPORT_STATE_IN_PROGRESS
+            );
+
+            // A later launch that can find the source still resumes.
+            let result = ds.ensure_legacy_import(&conn, Some(legacy_path.to_str().unwrap()), false);
+            assert_eq!(result, Ok(true));
+            assert_eq!(
+                ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
+                LEGACY_IMPORT_STATE_DONE
+            );
+        }
+
+        #[test]
+        fn panicking_import_is_not_retried_on_the_next_launch() {
+            use crate::{LEGACY_IMPORT_STATE_FAILED, LEGACY_IMPORT_STATE_KEY};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            // One unparseable timestamp makes the importer panic.
+            write_fixture_legacy_db(&legacy_path, &[("not-a-timestamp", 5.0, "{}")]);
+            let legacy = legacy_path.to_str().unwrap();
+            let (conn, mut ds) = new_datastore();
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ds.ensure_legacy_import(&conn, Some(legacy), false);
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(
+                ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
+                LEGACY_IMPORT_STATE_FAILED
+            );
+
+            // Next launch: the datastore is no longer fresh and must skip the import
+            // instead of panicking again.
+            let mut relaunched = DatastoreInstance::new(&conn, false).unwrap();
+            assert_eq!(
+                relaunched.ensure_legacy_import(&conn, Some(legacy), false),
+                Ok(false)
+            );
+        }
+
+        #[test]
+        fn failed_import_is_not_retried_on_the_next_launch() {
+            use crate::{LEGACY_IMPORT_STATE_FAILED, LEGACY_IMPORT_STATE_KEY};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            let legacy = legacy_path.to_str().unwrap();
+            let (conn, mut ds) = new_datastore();
+            conn.execute_batch("DROP TABLE buckets;").unwrap();
+
+            assert!(ds.ensure_legacy_import(&conn, Some(legacy), false).is_err());
+            assert_eq!(
+                ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
+                LEGACY_IMPORT_STATE_FAILED
+            );
+            // A later launch (first_init is now false) skips instead of failing again.
+            assert_eq!(
+                ds.ensure_legacy_import(&conn, Some(legacy), false),
+                Ok(false)
             );
         }
     }

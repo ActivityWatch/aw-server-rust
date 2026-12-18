@@ -782,7 +782,9 @@ impl DatastoreInstance {
     /// writes `"in_progress"` before importing and `"done"` once complete. If a
     /// previous import was interrupted (state is still `"in_progress"`), it
     /// resumes automatically on the next startup even when `first_init` is
-    /// false.
+    /// false. An import that returns an error or panics records `"failed"`
+    /// instead and is not retried automatically. If the `in_progress` marker
+    /// cannot be written, nothing is imported and `Err` is returned.
     #[allow(clippy::result_unit_err)]
     pub fn ensure_legacy_import_with_progress(
         &mut self,
@@ -805,43 +807,73 @@ impl DatastoreInstance {
                 "Datastore was already initialized, skipping legacy import \
                  (use `aw-server --import-legacy` to run it explicitly)"
             );
-            Ok(false)
-        } else {
-            if interrupted {
-                info!("Previous legacy import did not complete, resuming");
-            }
-            self.first_init = false;
-            if let Err(err) = self.insert_key_value(
-                conn,
-                LEGACY_IMPORT_STATE_KEY,
-                LEGACY_IMPORT_STATE_IN_PROGRESS,
-            ) {
-                warn!(
-                    "Failed to record legacy import in_progress marker: {:?}",
-                    err
-                );
-            }
-            match legacy_import_with_progress(self, conn, legacy_db_path_override, on_progress) {
-                Ok(imported) => {
-                    if let Err(err) = self.insert_key_value(
-                        conn,
-                        LEGACY_IMPORT_STATE_KEY,
-                        LEGACY_IMPORT_STATE_DONE,
-                    ) {
-                        warn!("Failed to record legacy import done marker: {:?}", err);
-                        return Err(());
-                    }
-                    if imported {
-                        info!("Successfully imported legacy database");
-                        self.get_stored_buckets(conn).unwrap();
-                    }
-                    Ok(imported)
+            return Ok(false);
+        }
+        if interrupted {
+            info!("Previous legacy import did not complete, resuming");
+        }
+        self.first_init = false;
+        // Without a durable marker a kill mid-import could never be resumed, so
+        // refuse to start rather than commit batches we cannot retry.
+        if let Err(err) = self.insert_key_value(
+            conn,
+            LEGACY_IMPORT_STATE_KEY,
+            LEGACY_IMPORT_STATE_IN_PROGRESS,
+        ) {
+            warn!(
+                "Failed to record legacy import in_progress marker, not importing: {:?}",
+                err
+            );
+            return Err(());
+        }
+        // `in_progress` must only survive a process that was killed. A failed or
+        // panicking import records `failed` instead, so the next startup does not
+        // retry (and fail) forever; `--import-legacy` still runs it explicitly.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            legacy_import_with_progress(self, conn, legacy_db_path_override, on_progress)
+        }));
+        match result {
+            Ok(Ok(imported)) => {
+                if interrupted && !imported {
+                    // The source is not where this launch looked (e.g. the earlier run
+                    // used `--legacy-dbpath`). Keep `in_progress` so a launch that can
+                    // find it still resumes, instead of dropping the unfinished import.
+                    warn!(
+                        "Interrupted legacy import could not find its source database; \
+                         keeping it pending for the next launch"
+                    );
+                    return Ok(false);
                 }
-                Err(err) => {
-                    warn!("Failed to import legacy database: {:?}", err);
-                    Err(())
+                if let Err(err) =
+                    self.insert_key_value(conn, LEGACY_IMPORT_STATE_KEY, LEGACY_IMPORT_STATE_DONE)
+                {
+                    warn!("Failed to record legacy import done marker: {:?}", err);
+                    return Err(());
                 }
+                if imported {
+                    info!("Successfully imported legacy database");
+                    self.get_stored_buckets(conn).unwrap();
+                }
+                Ok(imported)
             }
+            Ok(Err(err)) => {
+                warn!("Failed to import legacy database: {:?}", err);
+                self.mark_legacy_import_failed(conn);
+                Err(())
+            }
+            Err(panic) => {
+                self.mark_legacy_import_failed(conn);
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    fn mark_legacy_import_failed(&self, conn: &Connection) {
+        use super::legacy_import::{LEGACY_IMPORT_STATE_FAILED, LEGACY_IMPORT_STATE_KEY};
+        if let Err(err) =
+            self.insert_key_value(conn, LEGACY_IMPORT_STATE_KEY, LEGACY_IMPORT_STATE_FAILED)
+        {
+            warn!("Failed to record legacy import failed marker: {:?}", err);
         }
     }
 

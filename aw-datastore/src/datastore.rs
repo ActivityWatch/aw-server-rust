@@ -896,6 +896,12 @@ impl DatastoreInstance {
                 Ok(imported)
             }
             Ok(Err(err)) => {
+                // A forced import of another file must not use up the retries of the
+                // unfinished one: that source was not attempted.
+                if recorded_source.is_some_and(|source| source != import_source) {
+                    warn!("Failed to import a different legacy database: {:?}", err);
+                    return Err(());
+                }
                 let failures = prior_failures.unwrap_or(0) + 1;
                 warn!(
                     "Failed to import legacy database (failure {} of {}): {:?}",

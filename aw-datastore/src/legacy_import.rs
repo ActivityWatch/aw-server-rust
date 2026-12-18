@@ -449,12 +449,14 @@ mod import {
             "Found legacy database at {}, importing",
             legacy_db_path.display()
         );
-        let legacy_conn = Connection::open(&legacy_db_path).unwrap_or_else(|err| {
-            panic!(
+        // A returned error is retried on the next launch; a panic is not. Opening
+        // can fail transiently (a file another process has locked).
+        let legacy_conn = Connection::open(&legacy_db_path).map_err(|err| {
+            LegacyDatastoreImportError::Import(format!(
                 "Unable to open legacy db file at {}: {err}",
                 legacy_db_path.display()
-            )
-        });
+            ))
+        })?;
 
         let buckets = get_legacy_buckets(&legacy_conn)?;
         let buckets_total = buckets.len();
@@ -1333,6 +1335,31 @@ mod import {
             assert_eq!(
                 ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
                 LEGACY_IMPORT_STATE_IN_PROGRESS
+            );
+        }
+
+        #[test]
+        fn failed_forced_import_of_another_file_keeps_the_pending_retries() {
+            use crate::{LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_KEY};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = tmp.path().join("archive.db");
+            let garbage = tmp.path().join("garbage.db");
+            std::fs::write(&garbage, b"not a sqlite database, long enough to be read").unwrap();
+            let (conn, ds) = new_datastore();
+            ds.insert_key_value(&conn, LEGACY_IMPORT_SOURCE_KEY, archive.to_str().unwrap())
+                .unwrap();
+            ds.insert_key_value(&conn, LEGACY_IMPORT_STATE_KEY, "in_progress")
+                .unwrap();
+            let mut ds = DatastoreInstance::new(&conn, false).unwrap();
+
+            for _ in 0..crate::LEGACY_IMPORT_MAX_ATTEMPTS {
+                let result = ds.ensure_legacy_import(&conn, Some(garbage.to_str().unwrap()), true);
+                assert_eq!(result, Err(()));
+            }
+            assert_eq!(
+                ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
+                "in_progress"
             );
         }
 

@@ -170,19 +170,24 @@ impl SegmentWriter {
         } else {
             let tail_path = self.segment_path(self.generation);
             let mut read = Self::read_segment_events(&tail_path);
-            if read.is_err() {
+            // Only a file-system error can clear on a second read; bytes that
+            // don't decode will not decode differently a moment later.
+            if matches!(read, Err(SegmentReadError::Io(_))) {
                 read = Self::read_segment_events(&tail_path);
             }
             match read {
                 Ok(existing) => Some(existing),
                 Err(SegmentReadError::Corrupt(e)) => {
+                    // The damaged file stays where it is until the new
+                    // generation is written and the manifest no longer lists
+                    // it (see the end of this function). Moving it aside first
+                    // would leave the manifest pointing at a missing segment
+                    // if the write failed or the process died in between.
                     let salvaged = Self::salvage_segment_events(&tail_path);
-                    let aside = quarantine_segment(&tail_path)?;
                     log::warn!(
-                        "Open sync segment {} is unreadable ({e}); salvaged {} events from it, moved it to {} and starting a new generation",
+                        "Open sync segment {} is unreadable ({e}); salvaged {} events from it and starting a new generation",
                         tail_path.display(),
                         salvaged.len(),
-                        aside.display()
                     );
                     tail_damaged = true;
                     Some(salvaged)
@@ -235,7 +240,11 @@ impl SegmentWriter {
         // nowhere. Any other I/O error (permissions, hardware, sharing
         // violation on Windows) must propagate: silently dropping the entry
         // on a transient error would silently lose history.
-        if prev_sealed {
+        if prev_sealed && tail_damaged {
+            // The previous generation is the damaged tail. It is still on
+            // disk at this point, but it must not be sealed or advertised.
+            segments.retain(|s| s.generation != self.generation);
+        } else if prev_sealed {
             let prev_path = self.segment_path(self.generation);
             match fs::read(&prev_path) {
                 Ok(bytes) => {
@@ -294,6 +303,27 @@ impl SegmentWriter {
         manifest.upsert_bucket(&self.bucket_id, bucket_entry);
         manifest.written_at = Utc::now();
         manifest.save(&self.sync_dir, &self.device_id)?;
+
+        // Only now, with the new generation written and the manifest updated
+        // to list it and drop the damaged one, move the damaged file aside.
+        // A crash before this point leaves the damaged file at its original
+        // path, still listed by the old manifest or simply unreferenced by
+        // the new one. A failure to move it is not fatal: the file is no
+        // longer referenced, and the next pass does not read it.
+        if tail_damaged {
+            let tail_path = self.segment_path(self.generation);
+            match quarantine_segment(&tail_path) {
+                Ok(aside) => log::warn!(
+                    "Moved damaged sync segment {} to {}",
+                    tail_path.display(),
+                    aside.display()
+                ),
+                Err(e) => log::warn!(
+                    "Could not move damaged sync segment {} aside: {e}",
+                    tail_path.display()
+                ),
+            }
+        }
 
         self.generation = write_gen;
         Ok(write_gen)
@@ -454,7 +484,13 @@ impl SegmentWriter {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(_) => {
+                    // Bytes decoded before the error are still in the output
+                    // buffer; keep the complete lines among them.
+                    let n = output.pos();
+                    bytes.extend_from_slice(&output.as_slice()[..n]);
+                    break;
+                }
             }
         }
         // Only complete lines: a trailing partial line is cut off data.
@@ -1179,5 +1215,83 @@ mod tests {
             "error must name the seal-read failure, got: {:?}",
             result
         );
+    }
+
+    // If writing the new generation fails, the damaged tail must still be at
+    // its original path and still listed in the manifest, so the manifest
+    // never points at a missing segment.
+    #[test]
+    fn test_damaged_tail_stays_in_place_when_new_generation_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_abc123";
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(0, 1)]).unwrap(),
+            1
+        );
+        let tail = writer.segment_path(1);
+        let bytes = fs::read(&tail).unwrap();
+        let damaged = bytes[..bytes.len() / 2].to_vec();
+        fs::write(&tail, &damaged).unwrap();
+
+        // Block the new generation's path with a non-empty directory, so the
+        // rename of the finished temp file onto it fails.
+        let blocked = writer.segment_path(2);
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("blocker"), b"x").unwrap();
+        let result = writer.write_events(&bucket, &[make_event(60, 2)]);
+        fs::remove_dir_all(&blocked).unwrap();
+
+        assert!(result.is_err(), "the new generation could not be written");
+        assert_eq!(fs::read(&tail).unwrap(), damaged);
+        assert!(!quarantine_name(&tail, ".corrupt").exists());
+        let manifest = Manifest::load_or_default(dir.path(), device_id, "test-host").unwrap();
+        let entry = manifest.buckets.get(&bucket.id).unwrap();
+        let gens: Vec<u64> = entry.segments.iter().map(|s| s.generation).collect();
+        assert_eq!(gens, vec![1]);
+        assert!(tail.exists(), "every listed segment exists");
+
+        // Once writing works again, the damaged tail is replaced and moved aside.
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(60, 2)]).unwrap(),
+            2
+        );
+        assert!(!tail.exists());
+        assert_eq!(
+            fs::read(quarantine_name(&tail, ".corrupt")).unwrap(),
+            damaged
+        );
+        let manifest = Manifest::load_or_default(dir.path(), device_id, "test-host").unwrap();
+        let entry = manifest.buckets.get(&bucket.id).unwrap();
+        let gens: Vec<u64> = entry.segments.iter().map(|s| s.generation).collect();
+        assert_eq!(gens, vec![2]);
+    }
+
+    // Corruption in the middle of the compressed stream makes the decoder
+    // return an error rather than stop at a truncation. Events decoded before
+    // the damaged block are kept.
+    #[test]
+    fn test_corrupt_block_keeps_the_events_decoded_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_abc123";
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        let tail = write_large_tail(&mut writer, &bucket, 20000);
+        let mut bytes = fs::read(&tail).unwrap();
+        let mid = bytes.len() - 6;
+        for b in &mut bytes[mid..mid + 2] {
+            *b ^= 0xff;
+        }
+        fs::write(&tail, &bytes).unwrap();
+        assert!(SegmentWriter::read_segment_events(&tail).is_err());
+
+        let salvaged = SegmentWriter::salvage_segment_events(&tail);
+        assert!(
+            salvaged.iter().any(|e| e.id == Some(1)),
+            "events from the start of the segment are kept"
+        );
+        assert!(!salvaged.is_empty());
+        assert!(salvaged.len() < 20000);
     }
 }

@@ -57,7 +57,8 @@ pub fn reject_negative_durations<'a>(
             let err_msg = format!(
                 "Invalid event at {} in bucket {bucket_id:?}: duration must be non-negative, got {}s",
                 event.timestamp.to_rfc3339(),
-                event.duration.num_milliseconds() as f64 / 1000.0
+                event.duration.num_seconds() as f64
+                    + event.duration.subsec_nanos() as f64 / 1_000_000_000.0
             );
             warn!("{}", err_msg);
             return Err(HttpErrorJson::new(Status::BadRequest, err_msg));

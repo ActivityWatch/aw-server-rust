@@ -126,4 +126,29 @@ fn zero_duration_events_are_still_imported() {
         .body(json!({"buckets": {"negative-duration": zero}}).to_string())
         .dispatch();
     assert_eq!(response.status(), Status::Ok);
+
+    let response = client
+        .get("/api/0/buckets/negative-duration/events")
+        .header(host())
+        .dispatch();
+    let events: Value = response.into_json().unwrap();
+    assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+    assert_eq!(events[0]["duration"].as_f64(), Some(0.0));
+}
+
+#[test]
+fn error_reports_sub_millisecond_durations() {
+    let client = client();
+    let mut tiny = bucket();
+    tiny["events"][0]["duration"] = json!(-0.0004);
+    let response = client
+        .post("/api/0/import")
+        .header(ContentType::JSON)
+        .header(host())
+        .body(json!({"buckets": {"negative-duration": tiny}}).to_string())
+        .dispatch();
+    assert_eq!(response.status(), Status::BadRequest);
+    let body: Value = response.into_json().unwrap();
+    let message = body["message"].as_str().unwrap();
+    assert!(message.ends_with("got -0.0004s"), "{message}");
 }

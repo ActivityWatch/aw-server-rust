@@ -36,10 +36,11 @@ pub mod android {
     extern crate jni;
 
     use self::jni::objects::{JClass, JString};
-    use self::jni::sys::{jdouble, jint, jstring};
+    use self::jni::sys::{jboolean, jdouble, jint, jstring};
     use self::jni::JNIEnv;
     use super::*;
 
+    use crate::listening::EMBEDDED_SERVER;
     use crate::panic_guard::catch_panic;
 
     use crate::endpoints;
@@ -219,9 +220,23 @@ pub mod android {
         server_state.query_cache_enabled = server_config.query_cache;
         server_state.query_timeout = server_config.query_timeout();
 
-        let _ = endpoints::build_rocket(server_state, server_config)
-            .launch()
-            .await;
+        let rocket = endpoints::build_rocket(server_state, server_config);
+        if let Err(e) = EMBEDDED_SERVER.launch(rocket).await {
+            error!("startServer: server on port {} failed: {}", port, e);
+        }
+    }
+
+    /// Whether this process owns the listening socket on 127.0.0.1:`port`.
+    ///
+    /// Unlike an HTTP probe, this cannot be answered by another app that took
+    /// the port first.
+    #[no_mangle]
+    pub unsafe extern "C" fn Java_net_activitywatch_android_RustInterface_isServerListening(
+        _env: JNIEnv,
+        _: JClass,
+        port: jint,
+    ) -> jboolean {
+        u16::try_from(port).is_ok_and(|p| EMBEDDED_SERVER.is_listening(p)) as jboolean
     }
 
     static INIT: Once = Once::new();

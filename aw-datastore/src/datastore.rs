@@ -826,11 +826,13 @@ impl DatastoreInstance {
         } else {
             None
         };
-        // Recorded absolute: a resume may run from another working directory, where
-        // a relative `--legacy-dbpath` would name some other file.
+        // Recorded absolute and normalized: a resume may run from another working
+        // directory, where a relative `--legacy-dbpath` would name some other file,
+        // and `./x.db` / `x.db` must compare equal to the recorded source.
         let launch_source = legacy_db_path_override
             .map(|path| {
-                std::path::absolute(path)
+                std::fs::canonicalize(path)
+                    .or_else(|_| std::path::absolute(path))
                     .map(|abs| abs.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| path.to_string())
             })

@@ -1325,12 +1325,21 @@ mod import {
             write_fixture_legacy_db(&archive, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
             let relative = archive.strip_prefix(&cwd).unwrap();
             assert!(relative.is_relative());
+            // The same file spelled differently must record the same source.
+            let dotted = format!("./{}", relative.display());
 
-            let (conn, mut ds) = new_datastore();
-            let result = ds.ensure_legacy_import(&conn, relative.to_str(), false);
-            assert_eq!(result, Ok(true));
-            let recorded = ds.get_key_value(&conn, LEGACY_IMPORT_SOURCE_KEY).unwrap();
-            assert_eq!(std::path::Path::new(&recorded), archive.as_path());
+            let mut recorded_sources = Vec::new();
+            for spelling in [relative.to_str().unwrap(), dotted.as_str()] {
+                let (conn, mut ds) = new_datastore();
+                let result = ds.ensure_legacy_import(&conn, Some(spelling), false);
+                assert_eq!(result, Ok(true));
+                recorded_sources.push(ds.get_key_value(&conn, LEGACY_IMPORT_SOURCE_KEY).unwrap());
+            }
+            assert_eq!(recorded_sources[0], recorded_sources[1]);
+            assert_eq!(
+                std::path::Path::new(&recorded_sources[0]),
+                archive.canonicalize().unwrap().as_path()
+            );
         }
 
         #[test]

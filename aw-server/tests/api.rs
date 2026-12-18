@@ -2092,6 +2092,106 @@ mod api_tests {
         assert_eq!(deserialized, expected);
     }
 
+    fn apply_categories_request(client: &Client, body: &Value) -> (Status, String) {
+        let res = client
+            .post("/api/0/settings/categories/apply")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .body(serde_json::to_string(body).unwrap())
+            .dispatch();
+        (res.status(), res.into_string().unwrap())
+    }
+
+    #[test]
+    fn test_apply_categories_writes_the_triple_in_one_revision() {
+        let server = setup_testserver();
+        let client = Client::untracked(server).expect("valid instance");
+
+        let classes = json!([{"name": ["Work"], "rule": {"type": "regex", "regex": "code"}}]);
+        let sets = json!([{"id": 0, "name": "Default", "classes": []}]);
+        let active = json!([0]);
+
+        let (status, body) = apply_categories_request(
+            &client,
+            &json!({
+                "classes": classes,
+                "category_sets": sets,
+                "active_set_ids": active,
+            }),
+        );
+        assert_eq!(status, Status::Ok);
+        let applied: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(applied["classes"], classes);
+        assert_eq!(applied["category_sets"], sets);
+        assert_eq!(applied["active_set_ids"], active);
+
+        // Stored under the same per-key settings the webui and Android read.
+        for (key, expected) in [
+            ("classes", classes.clone()),
+            ("category_sets", sets.clone()),
+            ("active_set_ids", active.clone()),
+        ] {
+            let res = client
+                .get(format!("/api/0/settings/{}", key))
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .dispatch();
+            let stored: Value = serde_json::from_str(&res.into_string().unwrap()).unwrap();
+            assert_eq!(stored, expected);
+        }
+    }
+
+    #[test]
+    fn test_apply_categories_partial_payload_and_null_delete() {
+        let server = setup_testserver();
+        let client = Client::untracked(server).expect("valid instance");
+
+        apply_categories_request(
+            &client,
+            &json!({"classes": [{"name": ["Old"]}], "category_sets": [{"id": 9}]}),
+        );
+
+        // Only classes changes; the response still reports the whole triple.
+        let (status, body) =
+            apply_categories_request(&client, &json!({"classes": [{"name": ["New"]}]}));
+        assert_eq!(status, Status::Ok);
+        let applied: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(applied["classes"], json!([{"name": ["New"]}]));
+        assert_eq!(applied["category_sets"], json!([{"id": 9}]));
+        assert_eq!(applied["active_set_ids"], Value::Null);
+
+        // null deletes the key instead of storing a JSON null.
+        let (status, _) = apply_categories_request(&client, &json!({"category_sets": null}));
+        assert_eq!(status, Status::Ok);
+        let res = client
+            .get("/api/0/settings/category_sets")
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .dispatch();
+        assert_eq!(res.into_string().unwrap(), "null");
+    }
+
+    #[test]
+    fn test_apply_categories_rejects_invalid_payloads_without_writing() {
+        let server = setup_testserver();
+        let client = Client::untracked(server).expect("valid instance");
+
+        for body in [
+            json!({"classes": [], "privacy_filters": []}),
+            json!({"classes": {"name": ["Work"]}}),
+            json!({}),
+        ] {
+            let (status, response) = apply_categories_request(&client, &body);
+            assert_eq!(status, Status::BadRequest, "{response}");
+        }
+
+        // Nothing from the rejected requests landed.
+        let res = client
+            .get("/api/0/settings")
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .dispatch();
+        let settings: Value = serde_json::from_str(&res.into_string().unwrap()).unwrap();
+        assert_eq!(settings, json!({}));
+    }
+
     #[test]
     fn test_get_setting() {
         let server = setup_testserver();

@@ -12,6 +12,10 @@ use rusqlite::Connection;
 ///   no legacy database existed on first init).
 pub const LEGACY_IMPORT_STATE_KEY: &str = "legacy_import_state";
 pub const LEGACY_IMPORT_STATE_IN_PROGRESS: &str = "in_progress";
+/// Key holding the source database of an unfinished import: the
+/// `--legacy-dbpath` it was started with, or an empty string for the default
+/// path. Written before [`LEGACY_IMPORT_STATE_IN_PROGRESS`].
+pub const LEGACY_IMPORT_SOURCE_KEY: &str = "legacy_import_source";
 /// Returned errors are often transient (a locked database), so one is retried on
 /// the next launch: the marker becomes `in_progress:<failures so far>`. After this
 /// many failed launches it becomes [`LEGACY_IMPORT_STATE_FAILED`].
@@ -1259,30 +1263,76 @@ mod import {
         }
 
         #[test]
-        fn fresh_install_retries_after_the_in_progress_marker_write_failed() {
-            use crate::{LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_KEY};
-
+        fn empty_datastore_without_a_marker_does_not_get_deleted_history_back() {
             let tmp = tempfile::tempdir().unwrap();
             let legacy_path = tmp.path().join("legacy.db");
             write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
-            let legacy = legacy_path.to_str().unwrap();
-            let (conn, mut ds) = new_datastore();
-            conn.execute_batch("PRAGMA query_only = ON;").unwrap();
-            assert!(ds.ensure_legacy_import(&conn, Some(legacy), false).is_err());
-            conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
+            // An install from before the marker existed: initialized, no buckets
+            // because the user deleted them, and no `legacy_import_state`.
+            let (conn, _) = new_datastore();
+            let mut ds = DatastoreInstance::new(&conn, false).unwrap();
 
-            // Relaunch: migrations are committed so first_init is false, but there is
-            // no marker and no bucket, so nothing was ever imported.
-            let mut relaunched = DatastoreInstance::new(&conn, true).unwrap();
+            let result = ds.ensure_legacy_import(&conn, Some(legacy_path.to_str().unwrap()), false);
+            assert_eq!(result, Ok(false));
+            assert!(ds.get_buckets().is_empty());
+        }
+
+        #[test]
+        fn resume_reads_the_source_the_interrupted_import_started_with() {
+            use crate::{
+                LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_KEY,
+            };
+
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = tmp.path().join("archive.db");
+            write_fixture_legacy_db(&archive, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            let other = tmp.path().join("other.db");
+            write_fixture_legacy_db(&other, &[("2026-02-01 10:00:00+00:00", 5.0, "{}")]);
+            let (conn, ds) = new_datastore();
+            // State left by a run started with `--legacy-dbpath archive.db`.
+            ds.insert_key_value(&conn, LEGACY_IMPORT_SOURCE_KEY, archive.to_str().unwrap())
+                .unwrap();
+            ds.insert_key_value(&conn, LEGACY_IMPORT_STATE_KEY, "in_progress")
+                .unwrap();
+            let mut ds = DatastoreInstance::new(&conn, false).unwrap();
+
+            // Relaunch with a different override: the archive is still the source.
+            let result = ds.ensure_legacy_import(&conn, Some(other.to_str().unwrap()), false);
+            assert_eq!(result, Ok(true));
+            let events = ds
+                .get_events(&conn, "aw-watcher-afk_testhost", None, None, None)
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            // archive.db's event (January), not other.db's (February).
+            assert_eq!(events[0].timestamp.format("%Y-%m").to_string(), "2026-01");
             assert_eq!(
-                relaunched.ensure_legacy_import(&conn, Some(legacy), false),
-                Ok(true)
-            );
-            assert_eq!(
-                relaunched
-                    .get_key_value(&conn, LEGACY_IMPORT_STATE_KEY)
-                    .unwrap(),
+                ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
                 LEGACY_IMPORT_STATE_DONE
+            );
+        }
+
+        #[test]
+        fn forced_import_of_another_file_leaves_the_unfinished_import_pending() {
+            use crate::{
+                LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_IN_PROGRESS, LEGACY_IMPORT_STATE_KEY,
+            };
+
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = tmp.path().join("archive.db");
+            let other = tmp.path().join("other.db");
+            write_fixture_legacy_db(&other, &[("2026-02-01 10:00:00+00:00", 5.0, "{}")]);
+            let (conn, ds) = new_datastore();
+            ds.insert_key_value(&conn, LEGACY_IMPORT_SOURCE_KEY, archive.to_str().unwrap())
+                .unwrap();
+            ds.insert_key_value(&conn, LEGACY_IMPORT_STATE_KEY, "in_progress")
+                .unwrap();
+            let mut ds = DatastoreInstance::new(&conn, false).unwrap();
+
+            let result = ds.ensure_legacy_import(&conn, Some(other.to_str().unwrap()), true);
+            assert_eq!(result, Ok(true));
+            assert_eq!(
+                ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
+                LEGACY_IMPORT_STATE_IN_PROGRESS
             );
         }
 

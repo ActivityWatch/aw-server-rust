@@ -784,9 +784,11 @@ impl DatastoreInstance {
     /// resumes automatically on the next startup even when `first_init` is
     /// false. An import that returns an error is retried on the next launch, up
     /// to `LEGACY_IMPORT_MAX_ATTEMPTS` times (`"in_progress:<n>"`), then records
-    /// `"failed"`; a panic records `"failed"` at once. A datastore with no marker
-    /// and no buckets is treated as never imported. If the `in_progress` marker
-    /// cannot be written, nothing is imported and `Err` is returned.
+    /// `"failed"`; a panic records `"failed"` at once. The source database of an
+    /// unfinished import is recorded under [`LEGACY_IMPORT_SOURCE_KEY`] and a
+    /// resume reads from it, whatever `legacy_db_path_override` this launch has.
+    /// If the `in_progress` marker cannot be written, nothing is imported and
+    /// `Err` is returned; `aw-server --import-legacy` runs it explicitly.
     #[allow(clippy::result_unit_err)]
     pub fn ensure_legacy_import_with_progress(
         &mut self,
@@ -797,17 +799,16 @@ impl DatastoreInstance {
     ) -> Result<bool, ()> {
         use super::legacy_import::{
             legacy_import_failures, legacy_import_with_progress, LEGACY_IMPORT_MAX_ATTEMPTS,
-            LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_IN_PROGRESS, LEGACY_IMPORT_STATE_KEY,
+            LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_IN_PROGRESS,
+            LEGACY_IMPORT_STATE_KEY,
         };
         let state = self.get_key_value(conn, LEGACY_IMPORT_STATE_KEY);
         let prior_failures = state.as_deref().ok().and_then(legacy_import_failures);
         let interrupted = prior_failures.is_some();
-        // A fresh install whose `in_progress` marker could not be written (or whose
-        // process died before it was) is no longer `first_init` on the next launch.
-        // With no marker and no buckets nothing was ever imported, so retry.
-        let never_started =
-            matches!(state, Err(DatastoreError::NoSuchKey(_))) && self.buckets_cache.is_empty();
-        if !self.first_init && !force && !interrupted && !never_started {
+        // Only a durable marker (or `first_init`/`force`) starts an import. Empty
+        // buckets are not evidence: a user who deleted their history must not get
+        // the Python database back on the next launch.
+        if !self.first_init && !force && !interrupted {
             info!(
                 "Datastore was already initialized, skipping legacy import \
                  (use `aw-server --import-legacy` to run it explicitly)"
@@ -818,15 +819,36 @@ impl DatastoreInstance {
             info!("Previous legacy import did not complete, resuming");
         }
         self.first_init = false;
+        // The source of the unfinished import. An empty string is the default path.
+        // Markers written before the source was recorded have none.
+        let recorded_source = if interrupted {
+            self.get_key_value(conn, LEGACY_IMPORT_SOURCE_KEY).ok()
+        } else {
+            None
+        };
+        let launch_source = legacy_db_path_override.unwrap_or("").to_string();
+        // A resume reads from the source it started with, so a launch without the
+        // `--legacy-dbpath` of the interrupted run still finishes that import.
+        // An explicit `--import-legacy` honours the override it was given.
+        let import_source = match &recorded_source {
+            Some(source) if !force => source.clone(),
+            _ => launch_source,
+        };
+        let import_override = Some(import_source.as_str()).filter(|source| !source.is_empty());
         // Without a durable marker a kill mid-import could never be resumed, so
         // refuse to start rather than commit batches we cannot retry. A resumed
         // import keeps its marker (and failure count) as it is.
         if !interrupted {
-            if let Err(err) = self.insert_key_value(
-                conn,
-                LEGACY_IMPORT_STATE_KEY,
-                LEGACY_IMPORT_STATE_IN_PROGRESS,
-            ) {
+            let marked = self
+                .insert_key_value(conn, LEGACY_IMPORT_SOURCE_KEY, &import_source)
+                .and_then(|()| {
+                    self.insert_key_value(
+                        conn,
+                        LEGACY_IMPORT_STATE_KEY,
+                        LEGACY_IMPORT_STATE_IN_PROGRESS,
+                    )
+                });
+            if let Err(err) = marked {
                 warn!(
                     "Failed to record legacy import in_progress marker, not importing: {:?}",
                     err
@@ -839,7 +861,7 @@ impl DatastoreInstance {
         // attempt records `failed`, so startup never retries forever;
         // `--import-legacy` still runs it explicitly.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            legacy_import_with_progress(self, conn, legacy_db_path_override, on_progress)
+            legacy_import_with_progress(self, conn, import_override, on_progress)
         }));
         match result {
             Ok(Ok(imported)) => {
@@ -852,6 +874,14 @@ impl DatastoreInstance {
                          keeping it pending for the next launch"
                     );
                     return Ok(false);
+                }
+                // A forced import of some other file does not finish the unfinished one.
+                if recorded_source.is_some_and(|source| source != import_source) {
+                    warn!(
+                        "Imported a different legacy database than the unfinished import's; \
+                         keeping that one pending for the next launch"
+                    );
+                    return Ok(imported);
                 }
                 if let Err(err) =
                     self.insert_key_value(conn, LEGACY_IMPORT_STATE_KEY, LEGACY_IMPORT_STATE_DONE)

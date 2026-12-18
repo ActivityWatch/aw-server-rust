@@ -773,17 +773,64 @@ impl DatastoreInstance {
         legacy_db_path_override: Option<&str>,
         force: bool,
     ) -> Result<bool, ()> {
-        use super::legacy_import::legacy_import;
-        if !self.first_init && !force {
+        self.ensure_legacy_import_with_progress(conn, legacy_db_path_override, force, None)
+    }
+
+    /// Same as [`ensure_legacy_import`], with an optional progress callback.
+    ///
+    /// Tracks import state in `key_value` under [`LEGACY_IMPORT_STATE_KEY`]:
+    /// writes `"in_progress"` before importing and `"done"` once complete. If a
+    /// previous import was interrupted (state is still `"in_progress"`), it
+    /// resumes automatically on the next startup even when `first_init` is
+    /// false.
+    #[allow(clippy::result_unit_err)]
+    pub fn ensure_legacy_import_with_progress(
+        &mut self,
+        conn: &Connection,
+        legacy_db_path_override: Option<&str>,
+        force: bool,
+        on_progress: Option<&super::legacy_import::LegacyImportProgressCallback>,
+    ) -> Result<bool, ()> {
+        use super::legacy_import::{
+            legacy_import_with_progress, LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_IN_PROGRESS,
+            LEGACY_IMPORT_STATE_KEY,
+        };
+        let interrupted = self
+            .get_key_value(conn, LEGACY_IMPORT_STATE_KEY)
+            .ok()
+            .as_deref()
+            == Some(LEGACY_IMPORT_STATE_IN_PROGRESS);
+        if !self.first_init && !force && !interrupted {
             info!(
                 "Datastore was already initialized, skipping legacy import \
                  (use `aw-server --import-legacy` to run it explicitly)"
             );
             Ok(false)
         } else {
+            if interrupted {
+                info!("Previous legacy import did not complete, resuming");
+            }
             self.first_init = false;
-            match legacy_import(self, conn, legacy_db_path_override) {
+            if let Err(err) = self.insert_key_value(
+                conn,
+                LEGACY_IMPORT_STATE_KEY,
+                LEGACY_IMPORT_STATE_IN_PROGRESS,
+            ) {
+                warn!(
+                    "Failed to record legacy import in_progress marker: {:?}",
+                    err
+                );
+            }
+            match legacy_import_with_progress(self, conn, legacy_db_path_override, on_progress) {
                 Ok(imported) => {
+                    if let Err(err) = self.insert_key_value(
+                        conn,
+                        LEGACY_IMPORT_STATE_KEY,
+                        LEGACY_IMPORT_STATE_DONE,
+                    ) {
+                        warn!("Failed to record legacy import done marker: {:?}", err);
+                        return Err(());
+                    }
                     if imported {
                         info!("Successfully imported legacy database");
                         self.get_stored_buckets(conn).unwrap();

@@ -29,6 +29,12 @@ pub use self::datastore::DatastoreInstance;
 pub use self::datastore::MIN_READ_COMPAT_DB_VERSION;
 pub use self::datastore::NEWEST_DB_VERSION;
 
+pub use self::legacy_import::LegacyImportProgress;
+pub use self::legacy_import::LegacyImportProgressCallback;
+pub use self::legacy_import::LEGACY_IMPORT_STATE_DONE;
+pub use self::legacy_import::LEGACY_IMPORT_STATE_IN_PROGRESS;
+pub use self::legacy_import::LEGACY_IMPORT_STATE_KEY;
+
 pub use self::worker::Datastore;
 pub use self::worker::LegacyImportOptions;
 

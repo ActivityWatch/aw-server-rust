@@ -31,8 +31,13 @@ pub struct ClassSetting {
 ///
 /// Accepts the payload the webui writes to `settings.classes`: a JSON array of
 /// `{name, rule, ...}` objects. `id` is optional (the webui assigns it in
-/// memory). `null`, empty arrays, missing fields, or unparseable JSON fall
-/// back to [`default_classes`].
+/// memory). `null`, missing fields, or unparseable JSON fall back to
+/// [`default_classes`].
+///
+/// An empty array is a deliberate "no categories" save and yields no classes,
+/// matching the webui (`classesLookUnconfigured([])` is false there). Mapping
+/// it to the defaults made Android and the CLI categorize with install
+/// defaults a user had removed.
 ///
 /// A JSON *string* is treated as double-encoded payload (the localStorage →
 /// server settings migration bug, ActivityWatch/activitywatch#1067) and decoded
@@ -41,9 +46,7 @@ pub fn classes_from_settings_json(value: &serde_json::Value) -> Vec<(CategoryId,
     let value = decode_maybe_double_encoded(value);
     match value {
         serde_json::Value::Null => default_classes(),
-        serde_json::Value::Array(ref arr) if arr.is_empty() => default_classes(),
         other => match serde_json::from_value::<Vec<ClassSetting>>(other) {
-            Ok(classes) if classes.is_empty() => default_classes(),
             Ok(classes) => classes.into_iter().map(|c| (c.name, c.rule)).collect(),
             Err(e) => {
                 log::warn!("Failed to parse settings.classes, using defaults: {:?}", e);
@@ -226,20 +229,26 @@ mod tests {
     }
 
     #[test]
-    fn null_and_empty_fall_back_to_defaults() {
+    fn null_falls_back_to_defaults() {
         let defaults = default_classes();
         assert_eq!(
             work_regex(&classes_from_settings_json(&json!(null))),
             work_regex(&defaults)
         );
         assert_eq!(
-            work_regex(&classes_from_settings_json(&json!([]))),
-            work_regex(&defaults)
-        );
-        assert_eq!(
             work_regex(&classes_from_settings_str("null")),
             work_regex(&defaults)
         );
+    }
+
+    #[test]
+    fn empty_array_is_an_explicit_empty_tree() {
+        // The webui saves `[]` when the user deletes every category; it must not
+        // come back as the install defaults.
+        assert!(classes_from_settings_json(&json!([])).is_empty());
+        assert!(classes_from_settings_str("[]").is_empty());
+        // Double-encoded empty list (ActivityWatch/activitywatch#1067 shape).
+        assert!(classes_from_settings_json(&json!("[]")).is_empty());
     }
 
     #[test]

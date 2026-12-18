@@ -826,7 +826,15 @@ impl DatastoreInstance {
         } else {
             None
         };
-        let launch_source = legacy_db_path_override.unwrap_or("").to_string();
+        // Recorded absolute: a resume may run from another working directory, where
+        // a relative `--legacy-dbpath` would name some other file.
+        let launch_source = legacy_db_path_override
+            .map(|path| {
+                std::path::absolute(path)
+                    .map(|abs| abs.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.to_string())
+            })
+            .unwrap_or_default();
         // A resume reads from the source it started with, so a launch without the
         // `--legacy-dbpath` of the interrupted run still finishes that import.
         // An explicit `--import-legacy` honours the override it was given.

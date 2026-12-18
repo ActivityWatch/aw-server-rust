@@ -1314,6 +1314,26 @@ mod import {
         }
 
         #[test]
+        fn relative_legacy_dbpath_is_recorded_as_an_absolute_source() {
+            use crate::LEGACY_IMPORT_SOURCE_KEY;
+
+            // `--legacy-dbpath archive.db`, then a resume from another directory:
+            // the recorded source must not depend on the working directory.
+            let cwd = std::env::current_dir().unwrap();
+            let tmp = tempfile::Builder::new().tempdir_in(&cwd).unwrap();
+            let archive = tmp.path().join("archive.db");
+            write_fixture_legacy_db(&archive, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            let relative = archive.strip_prefix(&cwd).unwrap();
+            assert!(relative.is_relative());
+
+            let (conn, mut ds) = new_datastore();
+            let result = ds.ensure_legacy_import(&conn, relative.to_str(), false);
+            assert_eq!(result, Ok(true));
+            let recorded = ds.get_key_value(&conn, LEGACY_IMPORT_SOURCE_KEY).unwrap();
+            assert_eq!(std::path::Path::new(&recorded), archive.as_path());
+        }
+
+        #[test]
         fn forced_import_of_another_file_leaves_the_unfinished_import_pending() {
             use crate::{
                 LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_IN_PROGRESS, LEGACY_IMPORT_STATE_KEY,

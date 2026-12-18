@@ -58,17 +58,20 @@ pub fn bucket_new(
     if bucket.id != bucket_id {
         bucket.id = bucket_id.to_string();
     }
-    // Buckets that already exist answer 304 and store nothing from this body, so
-    // validating their events would turn a harmless idempotent re-create into a 400.
+    // Validate every body, not only those for absent buckets: the check and the
+    // create below are not atomic (a concurrent DELETE or a stale cache entry can
+    // make the existence probe wrong), so skipping validation could store negative
+    // durations. A bucket that already exists answers 304 and stores nothing from
+    // this body, so for it a validation failure still becomes that 304 instead of
+    // turning a harmless idempotent re-create into a 400.
     // Distinguish "genuinely absent" from "datastore unavailable" (-> 500).
-    let bucket_exists = match state.datastore.get_bucket(&bucket.id) {
-        Ok(_) => true,
-        Err(DatastoreError::NoSuchBucket(_)) => false,
-        Err(e) => return Err(e.into()),
-    };
-    if !bucket_exists {
-        if let Some(events) = &bucket.events {
-            reject_negative_durations(&bucket.id, events.iter())?;
+    if let Some(events) = &bucket.events {
+        if let Err(rejection) = reject_negative_durations(&bucket.id, events.iter()) {
+            match state.datastore.get_bucket(&bucket.id) {
+                Ok(_) => return Err(DatastoreError::BucketAlreadyExists(bucket.id.clone()).into()),
+                Err(DatastoreError::NoSuchBucket(_)) => return Err(rejection),
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     // Reject client-supplied hostnames containing whitespace. Such hostnames come from

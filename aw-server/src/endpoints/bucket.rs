@@ -16,7 +16,9 @@ use rocket::http::Status;
 use rocket::State;
 
 use crate::endpoints::query_cache::event_range;
-use crate::endpoints::util::{ApiJson, BucketEventsCsvRocket, BucketsExportRocket};
+use crate::endpoints::util::{
+    reject_negative_durations, ApiJson, BucketEventsCsvRocket, BucketsExportRocket,
+};
 use crate::endpoints::{lock_ignoring_poison, HttpErrorJson, ServerState};
 
 #[get("/")]
@@ -55,6 +57,9 @@ pub fn bucket_new(
     let mut bucket = message.into_inner();
     if bucket.id != bucket_id {
         bucket.id = bucket_id.to_string();
+    }
+    if let Some(events) = &bucket.events {
+        reject_negative_durations(&bucket.id, events.iter())?;
     }
     // Reject client-supplied hostnames containing whitespace. Such hostnames come from
     // misconfigured clients and produce buckets that are awkward to address and query.
@@ -177,18 +182,7 @@ pub fn bucket_events_create(
     // Hold the write lock across (read old ranges + write + invalidate) so a
     // concurrent replacement cannot move an event to a range we never record.
     let _guard = lock_ignoring_poison(&state.write_lock);
-    // Reject events with negative duration; they cannot represent a valid time span
-    // and silently corrupt totals in the Activity view (#602, #239).
-    for event in events.iter() {
-        if event.duration < Duration::zero() {
-            let err_msg = format!(
-                "Invalid event: duration must be non-negative, got {}s",
-                event.duration.num_milliseconds() as f64 / 1000.0
-            );
-            warn!("{}", err_msg);
-            return Err(HttpErrorJson::new(Status::BadRequest, err_msg));
-        }
-    }
+    reject_negative_durations(bucket_id, events.iter())?;
     let datastore = &state.datastore;
     // Every inserted event changes its own extent; an event with an ID replaces
     // a stored one, whose range changes too.

@@ -257,13 +257,21 @@ pub(crate) fn tag_rules_checked(
             DataType::List(ref l) => {
                 let tag: String = match l.first() {
                     Some(tag) => tag.try_into()?,
-                    None => return Err(QueryError::InvalidFunctionParameters(
-                        format!("Expected function parameter of type list of (tag, rule) tuples, got {}", list.describe())))
+                    None => {
+                        return Err(QueryError::InvalidFunctionParameters(format!(
+                        "Expected function parameter of type list of (tag, rule) tuples, got {}",
+                        list.describe()
+                    )))
+                    }
                 };
                 let rule: Rule = match l.get(1) {
                     Some(rule) => rule.try_into()?,
-                    None => return Err(QueryError::InvalidFunctionParameters(
-                        format!("Expected function parameter of type list of (tag, rule) tuples, got {}", list.describe())))
+                    None => {
+                        return Err(QueryError::InvalidFunctionParameters(format!(
+                        "Expected function parameter of type list of (tag, rule) tuples, got {}",
+                        list.describe()
+                    )))
+                    }
                 };
                 lists.push((tag, rule));
             }
@@ -355,9 +363,9 @@ pub(crate) fn category_rules_checked(
             }
             ref invalid_type => {
                 return Err(QueryError::InvalidFunctionParameters(format!(
-                "Expected function parameter of type list of (category, rule) tuples, got {}",
-                invalid_type.describe()
-            )))
+                    "Expected function parameter of type list of (category, rule) tuples, got {}",
+                    invalid_type.describe()
+                )))
             }
         }
     }

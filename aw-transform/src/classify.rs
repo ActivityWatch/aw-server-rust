@@ -888,7 +888,10 @@ fn test_valid_regex_patterns_are_accepted() {
 fn test_small_regex_rules_are_cached() {
     let first = RegexRule::new("small-cache-rule", false, None).unwrap();
     let second = RegexRule::new("small-cache-rule", false, None).unwrap();
-    assert!(Arc::ptr_eq(&first.regex, &second.regex));
+    assert!(Arc::ptr_eq(
+        first.regex.as_ref().unwrap(),
+        second.regex.as_ref().unwrap()
+    ));
 }
 
 #[test]
@@ -897,7 +900,10 @@ fn test_large_regex_rules_are_not_cached() {
     // in the global LRU. A live rule set still owns its compiled regexes.
     let first = RegexRule::new("a{200000}z", false, None).unwrap();
     let second = RegexRule::new("a{200000}z", false, None).unwrap();
-    assert!(!Arc::ptr_eq(&first.regex, &second.regex));
+    assert!(!Arc::ptr_eq(
+        first.regex.as_ref().unwrap(),
+        second.regex.as_ref().unwrap()
+    ));
 }
 
 // Large Unicode classes and bounded repetitions still work, but must not
@@ -908,8 +914,19 @@ fn test_large_ordinary_regex_rules_are_not_cached() {
         for ignore_case in [false, true] {
             let first = RegexRule::new(pattern, ignore_case, None).unwrap();
             let second = RegexRule::new(pattern, ignore_case, None).unwrap();
-            assert!(!Arc::ptr_eq(&first.regex, &second.regex), "{pattern}");
-            assert!(first.regex.is_match("fooabcdefghijbar").unwrap());
+            assert!(
+                !Arc::ptr_eq(
+                    first.regex.as_ref().unwrap(),
+                    second.regex.as_ref().unwrap()
+                ),
+                "{pattern}"
+            );
+            assert!(first
+                .regex
+                .as_ref()
+                .unwrap()
+                .is_match("fooabcdefghijbar")
+                .unwrap());
         }
     }
 }

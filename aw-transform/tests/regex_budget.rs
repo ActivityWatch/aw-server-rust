@@ -19,13 +19,30 @@ fn rejects_oversized_compiled_rules_with_all_matching_options() {
 #[test]
 fn rejects_oversized_compiled_field_rules() {
     for ignore_case in [false, true] {
-        let fields = [("title".to_owned(), "a{200000}z".to_owned())]
+        let fields = [("title".to_owned(), "a{2000000}z".to_owned())]
             .into_iter()
             .collect();
         assert!(
             RegexRule::from_fields(fields, ignore_case).is_err(),
             "accepted oversized field regex: ignore_case={ignore_case}"
         );
+    }
+}
+
+#[test]
+fn ordinary_field_rules_exceeding_the_cache_budget_still_compile_and_match() {
+    for (pattern, text) in [
+        ("foo.{0,300}bar", "fooabcdefghijbar"),
+        (r"\w{10}", "abcdefghij"),
+    ] {
+        let fields = [("title".to_owned(), pattern.to_owned())]
+            .into_iter()
+            .collect();
+        let rule = RegexRule::from_fields(fields, false).unwrap();
+        let mut event = Event::default();
+        event.data.insert("title".into(), json!(text));
+        let tagged = tag(vec![event], &[("matched".into(), Rule::Regex(rule))]);
+        assert_eq!(tagged[0].data["$tags"], json!(["matched"]), "{pattern}");
     }
 }
 

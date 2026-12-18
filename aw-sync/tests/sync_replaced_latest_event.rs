@@ -465,3 +465,51 @@ fn replacement_matching_a_same_timestamp_sibling_keeps_both_durations() {
     assert_eq!(got[1].duration, Duration::minutes(20));
     assert_eq!(got[0].data, got[1].data);
 }
+
+#[test]
+fn replacement_does_not_swallow_overlapping_identical_data_event() {
+    let src = Datastore::new_in_memory(false);
+    let dest = Datastore::new_in_memory(false);
+    let b = create_bucket(&src, "timers", "general.stopwatch", "laptop");
+    let t = Utc::now() - Duration::hours(1);
+    let inserted = src
+        .insert_events(
+            &b,
+            &[ev(
+                t,
+                Duration::zero(),
+                json!({"label": "work", "running": true}),
+            )],
+        )
+        .unwrap();
+    src.force_commit().unwrap();
+    pull(&src, &dest).unwrap();
+
+    // Stop the running timer as T..T+25m, and add a distinct overlapping timer
+    // with identical data at T+10m..T+11m.
+    let mut stopped = ev(
+        t,
+        Duration::minutes(25),
+        json!({"label": "work", "running": false}),
+    );
+    stopped.id = inserted[0].id;
+    let second = ev(
+        t + Duration::minutes(10),
+        Duration::minutes(1),
+        json!({"label": "work", "running": false}),
+    );
+    src.insert_events(&b, &[stopped, second]).unwrap();
+    src.force_commit().unwrap();
+
+    pull(&src, &dest).unwrap();
+    let got = all_sorted(&dest, "timers-synced-from-laptop");
+    assert_eq!(
+        got.len(),
+        2,
+        "overlapping identical-data event must not be swallowed: {got:?}"
+    );
+    assert_eq!(got[0].timestamp, t);
+    assert_eq!(got[0].duration, Duration::minutes(25));
+    assert_eq!(got[1].timestamp, t + Duration::minutes(10));
+    assert_eq!(got[1].duration, Duration::minutes(1));
+}

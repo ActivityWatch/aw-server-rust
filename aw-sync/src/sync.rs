@@ -1397,12 +1397,15 @@ fn sync_one(
                 }
             }
 
-            // Use heartbeat() for the oldest event only in the single-page case:
+            // Use heartbeat() for the oldest event only in the single-page case when
+            // reconciliation did not already replace the destination's tail event:
             // dest's "last event" is still the pre-sync resume-boundary row, so heartbeat()
             // can correctly merge an adjacent new event into it (delta=0.0 → exact adjacency).
-            // In multi-page syncs, newer pages are already in dest, so heartbeat() would
-            // compare against the wrong row — insert directly instead.
-            if !chunk.is_empty() && pages_written == 0 {
+            // In multi-page syncs, newer pages are already in dest; after reconciliation,
+            // dest's last event is already the full replacement row, so heartbeat() would
+            // swallow or stretch a distinct overlapping event with matching data — insert
+            // directly instead.
+            if !chunk.is_empty() && pages_written == 0 && reconcile_resume.is_none() {
                 let oldest = chunk.remove(0);
                 ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
                 events_sent += 1;

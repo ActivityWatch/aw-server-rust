@@ -634,8 +634,8 @@ fn parse_fields_rule(
     }
     match RegexRule::from_fields(patterns, ignore_case) {
         Ok(rule) => Ok(Rule::Regex(rule)),
-        Err(err) => Err(QueryError::RegexCompileError(format!(
-            "Failed to compile a pattern in the 'fields' map of the regex rule: {err:?}"
+        Err((field, err)) => Err(QueryError::RegexCompileError(format!(
+            "Failed to compile the pattern for field '{field}' in the 'fields' map of the regex rule: {err:?}"
         ))),
     }
 }

@@ -805,8 +805,10 @@ mod query_tests {
         );
 
         // Empty `regex`/`select_keys` count as unset, so a config that serializes
-        // them next to `fields` still parses (and stays fail-closed on servers
-        // that predate the field map, which read the empty regex as no match).
+        // them next to `fields` still parses. A server that predates the field
+        // map reads an empty `regex` alone as no match, but an empty
+        // `select_keys` list is a compile error there, so editors should omit
+        // both members rather than send them empty.
         let code = format!(
             r#"
             events = query_bucket("{}");
@@ -866,6 +868,20 @@ mod query_tests {
             return  events;"#;
         let res = aw_query::query(code, &interval, &ds);
         assert_err_type!(res, QueryError::RegexCompileError(_));
+
+        // The error names the field whose pattern is broken, not only the
+        // compile position, so one bad rule in a large set can be found.
+        let code = r#"
+            events = [];
+            events = tag(events, [["t", { "type": "regex", "fields": { "app": "mstsc", "title": "(" } }]]);
+            return  events;"#;
+        match aw_query::query(code, &interval, &ds) {
+            Err(QueryError::RegexCompileError(msg)) => {
+                assert!(msg.contains("'title'"), "field missing from: {msg}");
+                assert!(!msg.contains("'app'"), "wrong field named in: {msg}");
+            }
+            other => panic!("expected RegexCompileError, got {other:?}"),
+        }
     }
 
     #[test]

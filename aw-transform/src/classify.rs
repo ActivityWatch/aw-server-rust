@@ -118,15 +118,20 @@ impl RegexRule {
     ///
     /// An empty map or an empty pattern would match every event, so such a rule
     /// is built in the never-matching state instead.
+    ///
+    /// A pattern that fails to compile returns the name of its field next to
+    /// the compile error, so a caller can say which entry to fix.
     pub fn from_fields(
         fields: HashMap<String, String>,
         ignore_case: bool,
-    ) -> Result<RegexRule, fancy_regex::Error> {
+    ) -> Result<RegexRule, (String, fancy_regex::Error)> {
         let mut never_matches = fields.is_empty();
         let mut compiled = HashMap::with_capacity(fields.len());
         for (field, pattern) in &fields {
             never_matches |= pattern.is_empty();
-            compiled.insert(field.clone(), compile_pattern(pattern, ignore_case)?);
+            let regex =
+                compile_pattern(pattern, ignore_case).map_err(|err| (field.clone(), err))?;
+            compiled.insert(field.clone(), regex);
         }
         Ok(RegexRule {
             regex: None,

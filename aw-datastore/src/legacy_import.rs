@@ -12,11 +12,25 @@ use rusqlite::Connection;
 ///   no legacy database existed on first init).
 pub const LEGACY_IMPORT_STATE_KEY: &str = "legacy_import_state";
 pub const LEGACY_IMPORT_STATE_IN_PROGRESS: &str = "in_progress";
+/// Returned errors are often transient (a locked database), so one is retried on
+/// the next launch: the marker becomes `in_progress:<failures so far>`. After this
+/// many failed launches it becomes [`LEGACY_IMPORT_STATE_FAILED`].
+pub const LEGACY_IMPORT_MAX_ATTEMPTS: u32 = 3;
 pub const LEGACY_IMPORT_STATE_DONE: &str = "done";
 /// Recorded when an import returned an error or panicked. Unlike
 /// `in_progress` it is not retried automatically (that would fail on every
 /// startup); `aw-server --import-legacy` still runs it explicitly.
 pub const LEGACY_IMPORT_STATE_FAILED: &str = "failed";
+
+/// Failed launches recorded in an `in_progress[:<n>]` marker, or `None` when the
+/// marker is not an unfinished import (done, failed, absent or unparseable).
+pub(crate) fn legacy_import_failures(state: &str) -> Option<u32> {
+    let rest = state.strip_prefix(LEGACY_IMPORT_STATE_IN_PROGRESS)?;
+    if rest.is_empty() {
+        return Some(0);
+    }
+    rest.strip_prefix(':')?.parse().ok()
+}
 
 /// Progress snapshot reported during a legacy (Python aw-server) database import.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,7 +220,14 @@ mod import {
 
     fn count_legacy_events(conn: &Connection) -> Result<u64, LegacyDatastoreImportError> {
         let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM eventmodel", [], |row| row.get(0))
+            .query_row(
+                // Only rows the per-bucket loop will visit: peewee does not enforce
+                // the foreign key, so orphaned rows would leave progress below 100%.
+                "SELECT COUNT(*) FROM eventmodel \
+                 WHERE bucket_id IN (SELECT key FROM bucketmodel)",
+                [],
+                |row| row.get(0),
+            )
             .map_err(|err| {
                 LegacyDatastoreImportError::SQLMapError(format!(
                     "Failed to count legacy events: {err:?}"
@@ -1172,26 +1193,130 @@ mod import {
         }
 
         #[test]
-        fn failed_import_is_not_retried_on_the_next_launch() {
-            use crate::{LEGACY_IMPORT_STATE_FAILED, LEGACY_IMPORT_STATE_KEY};
+        fn returned_error_is_retried_then_fails_after_the_attempt_limit() {
+            use crate::{
+                LEGACY_IMPORT_MAX_ATTEMPTS, LEGACY_IMPORT_STATE_FAILED,
+                LEGACY_IMPORT_STATE_IN_PROGRESS, LEGACY_IMPORT_STATE_KEY,
+            };
 
             let tmp = tempfile::tempdir().unwrap();
             let legacy_path = tmp.path().join("legacy.db");
             write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
             let legacy = legacy_path.to_str().unwrap();
             let (conn, mut ds) = new_datastore();
+            // Every attempt returns an error (no destination `buckets` table).
             conn.execute_batch("DROP TABLE buckets;").unwrap();
 
+            for failures in 1..LEGACY_IMPORT_MAX_ATTEMPTS {
+                assert!(ds.ensure_legacy_import(&conn, Some(legacy), false).is_err());
+                // first_init is false after the first call, so only the marker
+                // can request the retry on the following ones.
+                assert_eq!(
+                    ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
+                    format!("{LEGACY_IMPORT_STATE_IN_PROGRESS}:{failures}")
+                );
+            }
             assert!(ds.ensure_legacy_import(&conn, Some(legacy), false).is_err());
             assert_eq!(
                 ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
                 LEGACY_IMPORT_STATE_FAILED
             );
-            // A later launch (first_init is now false) skips instead of failing again.
+            // Out of attempts: a later launch skips instead of failing again.
             assert_eq!(
                 ds.ensure_legacy_import(&conn, Some(legacy), false),
                 Ok(false)
             );
+        }
+
+        #[test]
+        fn temporary_error_resumes_on_the_next_launch() {
+            use crate::{LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_KEY};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            let legacy = legacy_path.to_str().unwrap();
+            let (conn, mut ds) = new_datastore();
+            // The destination is unusable for this launch.
+            conn.execute_batch("ALTER TABLE buckets RENAME TO buckets_away;")
+                .unwrap();
+            assert!(ds.ensure_legacy_import(&conn, Some(legacy), false).is_err());
+
+            // The next launch finds the table again and finishes the import.
+            conn.execute_batch("ALTER TABLE buckets_away RENAME TO buckets;")
+                .unwrap();
+            let mut relaunched = DatastoreInstance::new(&conn, false).unwrap();
+            assert_eq!(
+                relaunched.ensure_legacy_import(&conn, Some(legacy), false),
+                Ok(true)
+            );
+            assert_eq!(
+                relaunched
+                    .get_key_value(&conn, LEGACY_IMPORT_STATE_KEY)
+                    .unwrap(),
+                LEGACY_IMPORT_STATE_DONE
+            );
+        }
+
+        #[test]
+        fn fresh_install_retries_after_the_in_progress_marker_write_failed() {
+            use crate::{LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_KEY};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            let legacy = legacy_path.to_str().unwrap();
+            let (conn, mut ds) = new_datastore();
+            conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+            assert!(ds.ensure_legacy_import(&conn, Some(legacy), false).is_err());
+            conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
+
+            // Relaunch: migrations are committed so first_init is false, but there is
+            // no marker and no bucket, so nothing was ever imported.
+            let mut relaunched = DatastoreInstance::new(&conn, true).unwrap();
+            assert_eq!(
+                relaunched.ensure_legacy_import(&conn, Some(legacy), false),
+                Ok(true)
+            );
+            assert_eq!(
+                relaunched
+                    .get_key_value(&conn, LEGACY_IMPORT_STATE_KEY)
+                    .unwrap(),
+                LEGACY_IMPORT_STATE_DONE
+            );
+        }
+
+        #[test]
+        fn progress_total_ignores_events_of_deleted_buckets() {
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            // peewee does not enforce the foreign key: events outlive their bucket.
+            let legacy_conn = Connection::open(&legacy_path).unwrap();
+            legacy_conn
+                .execute(
+                    "INSERT INTO eventmodel (bucket_id, timestamp, duration, datastr) \
+                     VALUES (999, '2026-01-01 11:00:00+00:00', 1.0, '{}')",
+                    [],
+                )
+                .unwrap();
+            drop(legacy_conn);
+
+            let (conn, mut ds) = new_datastore();
+            let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = progress.clone();
+            let callback: crate::LegacyImportProgressCallback =
+                std::sync::Arc::new(move |p| sink.lock().unwrap().push(p));
+            let imported = ds.ensure_legacy_import_with_progress(
+                &conn,
+                Some(legacy_path.to_str().unwrap()),
+                false,
+                Some(&callback),
+            );
+            assert_eq!(imported, Ok(true));
+            let last = progress.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(last.events_total, 1);
+            assert_eq!(last.events_done, last.events_total);
         }
     }
 }

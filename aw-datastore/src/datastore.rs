@@ -782,8 +782,10 @@ impl DatastoreInstance {
     /// writes `"in_progress"` before importing and `"done"` once complete. If a
     /// previous import was interrupted (state is still `"in_progress"`), it
     /// resumes automatically on the next startup even when `first_init` is
-    /// false. An import that returns an error or panics records `"failed"`
-    /// instead and is not retried automatically. If the `in_progress` marker
+    /// false. An import that returns an error is retried on the next launch, up
+    /// to `LEGACY_IMPORT_MAX_ATTEMPTS` times (`"in_progress:<n>"`), then records
+    /// `"failed"`; a panic records `"failed"` at once. A datastore with no marker
+    /// and no buckets is treated as never imported. If the `in_progress` marker
     /// cannot be written, nothing is imported and `Err` is returned.
     #[allow(clippy::result_unit_err)]
     pub fn ensure_legacy_import_with_progress(
@@ -794,15 +796,18 @@ impl DatastoreInstance {
         on_progress: Option<&super::legacy_import::LegacyImportProgressCallback>,
     ) -> Result<bool, ()> {
         use super::legacy_import::{
-            legacy_import_with_progress, LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_IN_PROGRESS,
-            LEGACY_IMPORT_STATE_KEY,
+            legacy_import_failures, legacy_import_with_progress, LEGACY_IMPORT_MAX_ATTEMPTS,
+            LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_IN_PROGRESS, LEGACY_IMPORT_STATE_KEY,
         };
-        let interrupted = self
-            .get_key_value(conn, LEGACY_IMPORT_STATE_KEY)
-            .ok()
-            .as_deref()
-            == Some(LEGACY_IMPORT_STATE_IN_PROGRESS);
-        if !self.first_init && !force && !interrupted {
+        let state = self.get_key_value(conn, LEGACY_IMPORT_STATE_KEY);
+        let prior_failures = state.as_deref().ok().and_then(legacy_import_failures);
+        let interrupted = prior_failures.is_some();
+        // A fresh install whose `in_progress` marker could not be written (or whose
+        // process died before it was) is no longer `first_init` on the next launch.
+        // With no marker and no buckets nothing was ever imported, so retry.
+        let never_started =
+            matches!(state, Err(DatastoreError::NoSuchKey(_))) && self.buckets_cache.is_empty();
+        if !self.first_init && !force && !interrupted && !never_started {
             info!(
                 "Datastore was already initialized, skipping legacy import \
                  (use `aw-server --import-legacy` to run it explicitly)"
@@ -814,21 +819,25 @@ impl DatastoreInstance {
         }
         self.first_init = false;
         // Without a durable marker a kill mid-import could never be resumed, so
-        // refuse to start rather than commit batches we cannot retry.
-        if let Err(err) = self.insert_key_value(
-            conn,
-            LEGACY_IMPORT_STATE_KEY,
-            LEGACY_IMPORT_STATE_IN_PROGRESS,
-        ) {
-            warn!(
-                "Failed to record legacy import in_progress marker, not importing: {:?}",
-                err
-            );
-            return Err(());
+        // refuse to start rather than commit batches we cannot retry. A resumed
+        // import keeps its marker (and failure count) as it is.
+        if !interrupted {
+            if let Err(err) = self.insert_key_value(
+                conn,
+                LEGACY_IMPORT_STATE_KEY,
+                LEGACY_IMPORT_STATE_IN_PROGRESS,
+            ) {
+                warn!(
+                    "Failed to record legacy import in_progress marker, not importing: {:?}",
+                    err
+                );
+                return Err(());
+            }
         }
-        // `in_progress` must only survive a process that was killed. A failed or
-        // panicking import records `failed` instead, so the next startup does not
-        // retry (and fail) forever; `--import-legacy` still runs it explicitly.
+        // `in_progress` survives a killed process and a bounded number of returned
+        // errors (see `LEGACY_IMPORT_MAX_ATTEMPTS`). A panic or the last failed
+        // attempt records `failed`, so startup never retries forever;
+        // `--import-legacy` still runs it explicitly.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             legacy_import_with_progress(self, conn, legacy_db_path_override, on_progress)
         }));
@@ -857,8 +866,20 @@ impl DatastoreInstance {
                 Ok(imported)
             }
             Ok(Err(err)) => {
-                warn!("Failed to import legacy database: {:?}", err);
-                self.mark_legacy_import_failed(conn);
+                let failures = prior_failures.unwrap_or(0) + 1;
+                warn!(
+                    "Failed to import legacy database (failure {} of {}): {:?}",
+                    failures, LEGACY_IMPORT_MAX_ATTEMPTS, err
+                );
+                if failures >= LEGACY_IMPORT_MAX_ATTEMPTS {
+                    self.mark_legacy_import_failed(conn);
+                } else if let Err(err) = self.insert_key_value(
+                    conn,
+                    LEGACY_IMPORT_STATE_KEY,
+                    &format!("{LEGACY_IMPORT_STATE_IN_PROGRESS}:{failures}"),
+                ) {
+                    warn!("Failed to record legacy import failure count: {:?}", err);
+                }
                 Err(())
             }
             Err(panic) => {

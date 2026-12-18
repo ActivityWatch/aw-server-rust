@@ -31,6 +31,7 @@ pub use self::datastore::NEWEST_DB_VERSION;
 
 pub use self::legacy_import::LegacyImportProgress;
 pub use self::legacy_import::LegacyImportProgressCallback;
+pub use self::legacy_import::LEGACY_IMPORT_MAX_ATTEMPTS;
 pub use self::legacy_import::LEGACY_IMPORT_STATE_DONE;
 pub use self::legacy_import::LEGACY_IMPORT_STATE_FAILED;
 pub use self::legacy_import::LEGACY_IMPORT_STATE_IN_PROGRESS;

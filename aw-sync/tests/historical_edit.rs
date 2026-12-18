@@ -459,3 +459,56 @@ fn wiping_destination_reexports_source_edits() {
         ]
     );
 }
+
+#[test]
+fn exact_current_row_removes_stale_title_from_an_interrupted_replacement() {
+    let (src, dest) = memory_pair();
+    let bucket = create_bucket(&src, "aw-watcher-interrupted-title", "phone");
+    let timestamp: DateTime<Utc> = "2026-11-29T14:20:05.102Z".parse().unwrap();
+    let current = event_at(timestamp, Duration::seconds(10), "new");
+    src.insert_events(&bucket, std::slice::from_ref(&current))
+        .unwrap();
+    src.force_commit().unwrap();
+    sync_pull(&src, &dest);
+    let destination_bucket = format!("{bucket}-synced-from-phone");
+    let matched_id = dest
+        .get_events(&destination_bucket, None, None, None)
+        .unwrap()[0]
+        .id;
+    // Simulate an interrupted insert-before-delete title replacement: the
+    // exact current row exists alongside its same-start/duration stale version.
+    dest.insert_events(
+        &destination_bucket,
+        &[event_at(timestamp, Duration::seconds(10), "old")],
+    )
+    .unwrap();
+    dest.force_commit().unwrap();
+    assert_eq!(
+        dest.get_event_count(&destination_bucket, None, None)
+            .unwrap(),
+        2
+    );
+
+    for _ in 0..2 {
+        let reports = aw_sync::sync_datastores(&src, &dest, false, None, &SyncSpec::default())
+            .expect("stale-row cleanup must report successful repair");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].events_new, 0,
+            "cleanup does not insert a new source row"
+        );
+        let actual = dest
+            .get_events(&destination_bucket, None, None, None)
+            .unwrap();
+        assert_eq!(
+            actual.len(),
+            1,
+            "stale title row survived reconciliation: {actual:?}"
+        );
+        assert_eq!(actual[0], current);
+        assert_eq!(
+            actual[0].id, matched_id,
+            "exact matched row must retain its ID"
+        );
+    }
+}

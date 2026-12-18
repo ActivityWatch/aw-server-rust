@@ -25,6 +25,7 @@ use std::time::Duration;
 use aw_client_rust::blocking::AwClient;
 
 mod accessmethod;
+mod checkpoint;
 mod dedupe;
 mod dirs;
 mod legacy_clean;

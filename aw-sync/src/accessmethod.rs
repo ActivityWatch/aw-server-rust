@@ -19,6 +19,54 @@ pub trait AccessMethod: std::fmt::Debug {
         end: Option<DateTime<Utc>>,
         limit: Option<u64>,
     ) -> Result<Vec<Event>, String>;
+    /// Compatibility fallback for existing wrappers without an ID endpoint.
+    /// Unbounded reads are not clipped; built-in transports override this to
+    /// fetch one row without loading the bucket.
+    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String> {
+        self.get_events(bucket_id, None, None, None)?
+            .into_iter()
+            .find(|event| event.id == Some(event_id))
+            .ok_or_else(|| format!("Event {event_id} disappeared from bucket '{bucket_id}'"))
+    }
+
+    /// Select overlapping events without using query-clipped rows as identities.
+    /// HTTP has no bulk unclipped endpoint: recover only rows touching a bound.
+    /// Python floors start bounds and ceils end bounds to milliseconds, so use
+    /// inequalities rather than equality with the requested boundary.
+    fn get_events_unclipped(
+        &self,
+        bucket_id: &str,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        limit: Option<u64>,
+    ) -> Result<Vec<Event>, String> {
+        self.get_events(bucket_id, start, end, limit)?
+            .into_iter()
+            .map(|event| {
+                if start.is_some_and(|start| event.timestamp <= start)
+                    || end.is_some_and(|end| event.timestamp + event.duration >= end)
+                {
+                    let id = event
+                        .id
+                        .ok_or("Cannot recover a clipped event without an ID")?;
+                    self.get_event(bucket_id, id)
+                } else {
+                    Ok(event)
+                }
+            })
+            .collect()
+    }
+
+    /// Destination-owned retry state. Success must mean the value is durable
+    /// before subsequent event writes. Wrappers used as destinations must forward
+    /// both methods; unsupported storage must fail before advancing the cursor.
+    fn get_sync_state(&self, _key: &str) -> Result<serde_json::Value, String> {
+        Err("Destination does not support durable sync checkpoints".into())
+    }
+    fn set_sync_state(&self, _key: &str, _value: &serde_json::Value) -> Result<(), String> {
+        Err("Destination does not support durable sync checkpoints".into())
+    }
+
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String>;
     fn get_event_count(&self, bucket_id: &str) -> Result<i64, String>;
     fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String>;
@@ -52,6 +100,30 @@ impl AccessMethod for Datastore {
         limit: Option<u64>,
     ) -> Result<Vec<Event>, String> {
         Datastore::get_events(self, bucket_id, start, end, limit).map_err(|e| format!("{e:?}"))
+    }
+    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String> {
+        Datastore::get_event(self, bucket_id, event_id).map_err(|e| format!("{e:?}"))
+    }
+    fn get_events_unclipped(
+        &self,
+        bucket_id: &str,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        limit: Option<u64>,
+    ) -> Result<Vec<Event>, String> {
+        Datastore::get_events_unclipped(self, bucket_id, start, end, limit)
+            .map_err(|e| format!("{e:?}"))
+    }
+    fn get_sync_state(&self, key: &str) -> Result<serde_json::Value, String> {
+        match self.get_key_value(&format!("settings.{key}")) {
+            Ok(value) => serde_json::from_str(&value).map_err(|e| e.to_string()),
+            Err(DatastoreError::NoSuchKey(_)) => Ok(serde_json::Value::Null),
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }
+    fn set_sync_state(&self, key: &str, value: &serde_json::Value) -> Result<(), String> {
+        self.set_key_value_and_commit(&format!("settings.{key}"), &value.to_string())
+            .map_err(|e| format!("{e:?}"))
     }
     fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String> {
         Datastore::heartbeat(self, bucket_id, event, duration).map_err(|e| format!("{e:?}"))?;
@@ -102,6 +174,17 @@ impl AccessMethod for AwClient {
         limit: Option<u64>,
     ) -> Result<Vec<Event>, String> {
         AwClient::get_events(self, bucket_id, start, end, limit).map_err(|e| e.to_string())
+    }
+    fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String> {
+        AwClient::get_event(self, bucket_id, event_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Event {event_id} disappeared from bucket '{bucket_id}'"))
+    }
+    fn get_sync_state(&self, key: &str) -> Result<serde_json::Value, String> {
+        self.get_setting(key).map_err(|e| e.to_string())
+    }
+    fn set_sync_state(&self, key: &str, value: &serde_json::Value) -> Result<(), String> {
+        self.set_setting(key, value).map_err(|e| e.to_string())
     }
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
         AwClient::insert_events(self, bucket_id, events).map_err(|e| e.to_string())

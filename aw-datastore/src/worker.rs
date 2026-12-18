@@ -320,7 +320,7 @@ fn _unwrap_empty_response(response: Response) -> Result<(), DatastoreError> {
 /// Controls whether/how `Datastore::new*` attempts a legacy (Python
 /// aw-server) database import on startup. See `ensure_legacy_import` for the
 /// semantics of `force` and `db_path_override`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct LegacyImportOptions {
     /// Whether a legacy import should be attempted at all.
     pub enabled: bool,
@@ -330,6 +330,19 @@ pub struct LegacyImportOptions {
     /// Override the default `peewee-sqlite.v2.db` lookup path.
     /// Corresponds to `aw-server --legacy-dbpath <PATH>`.
     pub db_path_override: Option<String>,
+    /// Optional callback invoked periodically with import progress.
+    pub on_progress: Option<crate::LegacyImportProgressCallback>,
+}
+
+impl std::fmt::Debug for LegacyImportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LegacyImportOptions")
+            .field("enabled", &self.enabled)
+            .field("force", &self.force)
+            .field("db_path_override", &self.db_path_override)
+            .field("on_progress", &self.on_progress.is_some())
+            .finish()
+    }
 }
 
 struct DatastoreWorker {
@@ -460,53 +473,60 @@ impl DatastoreWorker {
                 .as_deref()
                 == Some("pending");
 
-        // Ensure legacy import
+        // Ensure legacy import.
         if self.legacy_import_opts.enabled {
-            let transaction = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-                Ok(transaction) => transaction,
-                Err(err) => {
-                    panic!("Unable to start immediate transaction on SQLite database! {err}")
-                }
-            };
-            match ds.ensure_legacy_import(
-                &transaction,
-                self.legacy_import_opts.db_path_override.as_deref(),
-                self.legacy_import_opts.force || python_recovery_pending,
-            ) {
-                Ok(_imported) => {
-                    // Mark the obligation satisfied whenever the attempt completed
-                    // without error — a missing legacy database (_imported=false)
-                    // still means there is nothing left to import.
-                    let marked = if python_recovery_pending {
-                        ds.insert_key_value(&transaction, "windows_python_recovery", "done")
-                    } else {
-                        Ok(())
-                    };
-                    match marked {
-                        Ok(()) => {
-                            if let Err(err) = transaction.commit() {
-                                error!("Failed to commit legacy import transaction: {err}");
+            if python_recovery_pending {
+                // Keep windows_python_recovery atomic so a marker-write failure
+                // rolls back the import cleanly and retries on next startup.
+                let transaction = match conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                {
+                    Ok(transaction) => transaction,
+                    Err(err) => {
+                        panic!("Unable to start immediate transaction on SQLite database! {err}")
+                    }
+                };
+                match ds.ensure_legacy_import_with_progress(
+                    &transaction,
+                    self.legacy_import_opts.db_path_override.as_deref(),
+                    true,
+                    self.legacy_import_opts.on_progress.as_ref(),
+                ) {
+                    Ok(_imported) => {
+                        match ds.insert_key_value(&transaction, "windows_python_recovery", "done") {
+                            Ok(()) => {
+                                if let Err(err) = transaction.commit() {
+                                    error!("Failed to commit legacy import transaction: {err}");
+                                }
+                            }
+                            Err(err) => {
+                                error!(
+                                    "Failed to mark windows_python_recovery done (rolling back legacy import): {err:?}"
+                                );
+                                drop(transaction);
                             }
                         }
-                        Err(err) => {
-                            // A panic here would kill the worker and leave the
-                            // datastore unusable. Roll the import back with the
-                            // marker so the still-pending request retries on the
-                            // next start.
-                            error!(
-                                "Failed to mark windows_python_recovery done (rolling back legacy import): {err:?}"
-                            );
-                            drop(transaction);
-                        }
+                    }
+                    Err(err) => {
+                        error!("Failed to do legacy import (rolling back): {:?}", err);
+                        drop(transaction);
                     }
                 }
-                Err(err) => {
-                    error!("Failed to do legacy import (rolling back): {:?}", err);
-                    drop(transaction);
+            } else {
+                // Run with autocommit active so the `in_progress` marker and
+                // each event batch commit independently (keeping WAL size
+                // bounded on multi-GB legacy DBs and allowing clean resume if
+                // killed mid-import).
+                if let Err(err) = ds.ensure_legacy_import_with_progress(
+                    &conn,
+                    self.legacy_import_opts.db_path_override.as_deref(),
+                    self.legacy_import_opts.force,
+                    self.legacy_import_opts.on_progress.as_ref(),
+                ) {
+                    error!("Failed to do legacy import: {:?}", err);
                 }
             }
-            // Both create_bucket and ensure_legacy_import mutate caches before
-            // commit. Rebuild them after rollback/commit, never serve phantom rows.
+            // Rebuild caches after import so in-memory state matches disk.
             ds = DatastoreInstance::new(&conn, false).unwrap();
         }
 

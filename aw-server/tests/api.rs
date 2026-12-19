@@ -340,6 +340,54 @@ mod api_tests {
         assert!(body["message"].as_str().unwrap().contains("does not exist"));
     }
 
+    /// Bucket DELETE needs no `?force=1`, even outside testing mode, and accepts and ignores it
+    /// (aw-client-js always sends it). aw-server (Python) matches this since
+    /// ActivityWatch/aw-server#254; the web UI's confirmation dialog is the guard.
+    #[test]
+    fn test_bucket_delete_does_not_require_force() {
+        let state = endpoints::ServerState::new(
+            aw_datastore::Datastore::new_in_memory(false),
+            endpoints::AssetResolver::new(None),
+            "test_id".to_string(),
+        );
+        let aw_config = config::AWConfig {
+            testing: false,
+            ..Default::default()
+        };
+        let client =
+            Client::untracked(endpoints::build_rocket(state, aw_config)).expect("valid instance");
+
+        for url in [
+            "/api/0/buckets/nf",
+            "/api/0/buckets/nf?force=0",
+            "/api/0/buckets/nf?force=1",
+        ] {
+            let res = client
+                .post("/api/0/buckets/nf")
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .body(r#"{"type": "type", "client": "client", "hostname": "hostname"}"#)
+                .dispatch();
+            assert_eq!(res.status(), Status::Ok, "create before {url}");
+
+            let res = client
+                .delete(url)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .dispatch();
+            assert_eq!(res.status(), Status::Ok, "{url} must delete the bucket");
+
+            let res = client
+                .get("/api/0/buckets/nf")
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .dispatch();
+            assert_eq!(
+                res.status(),
+                Status::NotFound,
+                "{url} left the bucket behind"
+            );
+        }
+    }
+
     #[test]
     fn test_bucket() {
         let server = setup_testserver();

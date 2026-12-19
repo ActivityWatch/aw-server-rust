@@ -310,8 +310,16 @@ impl SegmentWriter {
             let ts_str = event
                 .timestamp
                 .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-            let duration_secs =
-                event.duration.num_nanoseconds().unwrap_or(0) as f64 / 1_000_000_000.0;
+            // A duration past i64 nanoseconds (about 292 years) can't be written
+            // as seconds faithfully. Refuse it, as aw-models' serializer does,
+            // rather than writing 0 while the manifest records the real end.
+            let duration_nanos = event.duration.num_nanoseconds().ok_or_else(|| {
+                format!(
+                    "event {:?} at {} duration out of range: {}",
+                    event.id, event.timestamp, event.duration
+                )
+            })?;
+            let duration_secs = duration_nanos as f64 / 1_000_000_000.0;
             let wire = WireEvent {
                 id: event.id,
                 timestamp: ts_str,
@@ -325,7 +333,15 @@ impl SegmentWriter {
             if start_ts.is_none() || event.timestamp < start_ts.unwrap() {
                 start_ts = Some(event.timestamp);
             }
-            let end = event.timestamp + event.duration;
+            let end = event
+                .timestamp
+                .checked_add_signed(event.duration)
+                .ok_or_else(|| {
+                    format!(
+                        "event {:?} at {} end time out of range (duration {})",
+                        event.id, event.timestamp, event.duration
+                    )
+                })?;
             if end_ts.is_none() || end > end_ts.unwrap() {
                 end_ts = Some(end);
             }
@@ -439,6 +455,96 @@ mod tests {
             events: None,
             last_updated: None,
         }
+    }
+
+    fn write_one(dir: &Path, duration: Duration) -> (SegmentWriter, Result<u64, String>) {
+        let bucket = make_bucket();
+        let mut event = make_event(0, 1);
+        event.duration = duration;
+        let mut writer = SegmentWriter::new(dir, "test-host_abc123", &bucket.id).unwrap();
+        let result = writer.write_events(&bucket, &[event]);
+        (writer, result)
+    }
+
+    #[test]
+    fn test_out_of_range_duration_is_refused_not_written_as_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let duration = Duration::days(365 * 400);
+        assert_eq!(duration.num_nanoseconds(), None);
+
+        let (writer, result) = write_one(dir.path(), duration);
+        let err = result.unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        assert!(
+            !writer.segment_path(1).exists(),
+            "no segment may be written"
+        );
+        assert!(
+            !crate::v2::manifest::manifest_path(dir.path(), "test-host_abc123").exists(),
+            "the manifest must not be written either"
+        );
+    }
+
+    #[test]
+    fn test_end_time_past_datetime_range_is_refused() {
+        // The duration itself fits in i64 nanoseconds, but timestamp + duration
+        // is past the end of the DateTime range.
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = make_bucket();
+        let mut event = make_event(0, 1);
+        event.timestamp = DateTime::<Utc>::MAX_UTC - Duration::seconds(1);
+        event.duration = Duration::seconds(60);
+        assert!(event.duration.num_nanoseconds().is_some());
+        let mut writer = SegmentWriter::new(dir.path(), "test-host_abc123", &bucket.id).unwrap();
+
+        let err = writer.write_events(&bucket, &[event]).unwrap_err();
+        assert!(err.contains("end time out of range"), "{err}");
+        assert!(!writer.segment_path(1).exists());
+        assert!(!crate::v2::manifest::manifest_path(dir.path(), "test-host_abc123").exists());
+    }
+
+    #[test]
+    fn test_refused_event_leaves_an_existing_manifest_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_abc123";
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(0, 1)]).unwrap(),
+            1
+        );
+        let manifest = crate::v2::manifest::manifest_path(dir.path(), device_id);
+        let before = fs::read(&manifest).unwrap();
+        let segment_before = fs::read(writer.segment_path(1)).unwrap();
+
+        let mut bad = make_event(60, 2);
+        bad.duration = Duration::MAX;
+        assert!(writer.write_events(&bucket, &[bad]).is_err());
+
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+        assert_eq!(fs::read(writer.segment_path(1)).unwrap(), segment_before);
+    }
+
+    #[test]
+    fn test_max_duration_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, result) = write_one(dir.path(), Duration::MAX);
+        assert!(result.unwrap_err().contains("out of range"));
+    }
+
+    #[test]
+    fn test_large_in_range_duration_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let duration = Duration::days(365 * 200);
+        let (writer, result) = write_one(dir.path(), duration);
+        assert_eq!(result.unwrap(), 1);
+
+        let events = SegmentWriter::read_segment_events(&writer.segment_path(1)).unwrap();
+        assert_eq!(events.len(), 1);
+        let diff = (events[0].duration - duration).num_nanoseconds().unwrap();
+        // The duration is stored as f64 seconds. At 200 years (about 6.3e9 s)
+        // an f64 step is about 1 microsecond, so allow a few microseconds.
+        assert!(diff.abs() <= 4096, "came back as {:?}", events[0].duration);
     }
 
     #[test]

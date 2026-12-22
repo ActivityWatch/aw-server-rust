@@ -434,11 +434,16 @@ enum SegmentReadError {
 /// `<segment>.corrupt`, or `<segment>.corrupt.N` for the first free N, so an
 /// earlier quarantined copy is never overwritten.
 fn corrupt_aside_path(path: &Path) -> PathBuf {
-    let base = format!("{}.corrupt", path.display());
-    let mut candidate = PathBuf::from(&base);
+    // Append to the `OsString` so non-UTF-8 bytes in the path survive.
+    let with_suffix = |suffix: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let mut candidate = with_suffix(".corrupt");
     let mut n = 1;
     while candidate.exists() {
-        candidate = PathBuf::from(format!("{base}.{n}"));
+        candidate = with_suffix(&format!(".corrupt.{n}"));
         n += 1;
     }
     candidate
@@ -957,5 +962,24 @@ mod tests {
             "error must name the seal-read failure, got: {:?}",
             result
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_aside_path_keeps_non_utf8_bytes() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_dir = dir.path().join(OsString::from_vec(b"sync-\xff".to_vec()));
+        fs::create_dir(&bad_dir).unwrap();
+        let seg = bad_dir.join("1.seg");
+        fs::write(&seg, b"x").unwrap();
+
+        let aside = corrupt_aside_path(&seg);
+
+        assert_eq!(aside.parent(), Some(bad_dir.as_path()));
+        assert!(aside.as_os_str().as_bytes().ends_with(b"1.seg.corrupt"));
+        fs::rename(&seg, &aside).expect("rename into the non-UTF-8 directory must work");
     }
 }

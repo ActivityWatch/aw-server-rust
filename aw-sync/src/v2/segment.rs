@@ -310,8 +310,15 @@ impl SegmentWriter {
             let ts_str = event
                 .timestamp
                 .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-            let duration_secs =
-                event.duration.num_nanoseconds().unwrap_or(0) as f64 / 1_000_000_000.0;
+            // Refuse a duration the wire format can't carry, as aw-models'
+            // serializer does, rather than silently writing it as 0 (#955).
+            let duration_ns = event.duration.num_nanoseconds().ok_or_else(|| {
+                format!(
+                    "event {:?}: duration {} is out of range for a sync segment",
+                    event.id, event.duration
+                )
+            })?;
+            let duration_secs = duration_ns as f64 / 1_000_000_000.0;
             let wire = WireEvent {
                 id: event.id,
                 timestamp: ts_str,
@@ -325,7 +332,10 @@ impl SegmentWriter {
             if start_ts.is_none() || event.timestamp < start_ts.unwrap() {
                 start_ts = Some(event.timestamp);
             }
-            let end = event.timestamp + event.duration;
+            let end = event
+                .timestamp
+                .checked_add_signed(event.duration)
+                .ok_or_else(|| format!("event {:?}: end time is out of range", event.id))?;
             if end_ts.is_none() || end > end_ts.unwrap() {
                 end_ts = Some(end);
             }
@@ -439,6 +449,47 @@ mod tests {
             events: None,
             last_updated: None,
         }
+    }
+
+    fn assert_refused_without_writing(event: Event) {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), "test-host_range", &bucket.id).unwrap();
+        let err = writer.write_events(&bucket, &[event]).unwrap_err();
+        assert!(err.contains("out of range"), "unexpected error: {err}");
+        assert!(
+            !writer.segment_path(1).exists(),
+            "no segment may be written"
+        );
+        let manifest = Manifest::load_or_default(dir.path(), "test-host_range", "h").unwrap();
+        assert!(
+            !manifest.buckets.contains_key(&bucket.id),
+            "no manifest entry"
+        );
+    }
+
+    #[test]
+    fn test_out_of_range_duration_is_refused_not_written_as_zero() {
+        // num_nanoseconds() is None beyond ~292 years.
+        let mut event = make_event(0, 1);
+        event.duration = Duration::days(365 * 400);
+        assert_refused_without_writing(event);
+    }
+
+    #[test]
+    fn test_end_time_past_datetime_range_is_refused() {
+        // The duration fits in i64 nanoseconds, but timestamp + duration does not.
+        let mut event = make_event(0, 1);
+        event.timestamp = DateTime::<Utc>::MAX_UTC - Duration::seconds(1);
+        event.duration = Duration::seconds(30);
+        assert_refused_without_writing(event);
+    }
+
+    #[test]
+    fn test_huge_duration_does_not_panic() {
+        let mut event = make_event(0, 1);
+        event.duration = Duration::MAX;
+        assert_refused_without_writing(event);
     }
 
     #[test]

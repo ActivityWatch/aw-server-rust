@@ -34,7 +34,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use fs4::fs_std::FileExt;
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
 
@@ -680,12 +680,13 @@ impl QueueFile {
             .create(true)
             .truncate(false)
             .open(sibling(path, ".lock"))?;
-        if !lock.try_lock_exclusive()? {
-            return Err(io::Error::new(
+        FileExt::try_lock(&lock).map_err(|err| match err {
+            TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("queue file {} is already in use", path.display()),
-            ));
-        }
+            ),
+            TryLockError::Error(err) => err,
+        })?;
         let offset_path = sibling(path, ".offset");
 
         let delivered: u64 = match fs::read_to_string(&offset_path) {

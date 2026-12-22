@@ -1,5 +1,6 @@
 use dirs::cache_dir;
-use fs4::fs_std::FileExt;
+#[cfg(unix)]
+use fs4::{FileExt, TryLockError};
 use log::debug;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -65,13 +66,13 @@ impl SingleInstance {
                 .truncate(true)
                 .open(&lockfile)
             {
-                Ok(file) => match file.try_lock_exclusive() {
-                    Ok(true) => Ok(SingleInstance {
+                Ok(file) => match FileExt::try_lock(&file) {
+                    Ok(()) => Ok(SingleInstance {
                         file: Some(file),
                         locked: Arc::new(AtomicBool::new(true)),
                     }),
-                    Ok(false) => Err(SingleInstanceError::AlreadyRunning),
-                    Err(e) => Err(SingleInstanceError::Io(e)),
+                    Err(TryLockError::WouldBlock) => Err(SingleInstanceError::AlreadyRunning),
+                    Err(TryLockError::Error(e)) => Err(SingleInstanceError::Io(e)),
                 },
                 Err(e) => Err(SingleInstanceError::Io(e)),
             }

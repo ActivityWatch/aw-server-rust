@@ -1091,6 +1091,9 @@ fn next_page_end(page: &[Event]) -> Option<DateTime<Utc>> {
 ///
 /// They start at the `end` that `page` was fetched with. `get_events` cuts events off there, so
 /// these copies have no duration left, while the page after it has them whole.
+///
+/// Known limit: if several events start at that very time and the page after it has only some of
+/// them, the others are in `page` alone, and stay without their duration.
 fn drop_border(page: &mut Vec<Event>, border: &[Event]) {
     let mut border: Vec<&Event> = border.iter().collect();
     page.retain(|e| {
@@ -1321,10 +1324,11 @@ fn sync_one(
     write_page(oldest_page)?;
     for planned in pages_between.iter().rev() {
         let mut page = fetch_page(Some(planned.end))?;
-        // Older events may have been added to the source since this page was planned (e.g. by an
-        // importer). If the page no longer reaches as far back as it did, stop here: what is
-        // written so far is complete, and the next pass continues from there.
-        if page.len() == BATCH_SIZE && page[0].timestamp > planned.oldest {
+        // Events may have been added to the source since this page was planned (e.g. by an
+        // importer), or deleted. If the page now begins later than it did, there is a gap before
+        // it; if it begins earlier, it repeats what is written already. So stop here: that much
+        // is complete, and the next pass continues from there.
+        if page.first().map(|e| e.timestamp) != Some(planned.oldest) {
             return Err(format!(
                 "Bucket '{}' changed during sync, the next pass will continue",
                 bucket_from.id
@@ -1928,38 +1932,66 @@ mod interrupted_sync_tests {
     }
 
     #[test]
-    fn events_added_to_the_past_during_a_sync_leave_no_gap() {
+    fn a_source_that_changes_during_a_sync_leaves_no_gap_and_no_double() {
         // While the pages are written, an importer adds six older events to the source, more than
-        // a page. A page that was planned before no longer reaches down to the one before it.
-        for at in 0..12 {
+        // a page, or somebody deletes one. A page that was planned before then no longer reaches
+        // down to the one before it, or it reaches into it.
+        const DELETED: i64 = 12;
+        for (delete, at) in [false, true]
+            .into_iter()
+            .flat_map(|delete| (0..12).map(move |at| (delete, at)))
+        {
             let (src, first) = source();
-            let imported: Vec<Event> = (0..6)
-                .map(|i| {
-                    event(
-                        first + Duration::milliseconds(128_500 + i * 100),
-                        0,
-                        "imported",
-                    )
-                })
-                .collect();
+            let time = |i: i64| first + Duration::seconds(i * 10);
+            let change = || {
+                if delete {
+                    let id = src
+                        .get_events("bucket-0", None, None, None)
+                        .unwrap()
+                        .iter()
+                        .find(|e| e.timestamp == time(DELETED))
+                        .and_then(|e| e.id)
+                        .unwrap();
+                    src.delete_events_by_id("bucket-0", vec![id]).unwrap();
+                } else {
+                    let imported: Vec<Event> = (0..6)
+                        .map(|i| time(12) + Duration::milliseconds(8_500 + i * 100))
+                        .map(|at| event(at, 0, "imported"))
+                        .collect();
+                    src.insert_events("bucket-0", &imported).unwrap();
+                }
+                src.force_commit().unwrap();
+            };
             let dest = Datastore::new_in_memory(false);
             let mut proxy = Proxy::new(&src);
             proxy.before_fetch = Box::new(|n| {
                 if n == at {
-                    src.insert_events("bucket-0", &imported).unwrap();
-                    src.force_commit().unwrap();
+                    change();
                 }
             });
+            let how_often = || -> Vec<usize> {
+                let got = times(&dest, SYNCED);
+                (0..EVENTS)
+                    .map(|i| got.iter().filter(|t| **t == time(i)).count())
+                    .collect()
+            };
+            // The pass may end early, but it must not write anything twice: in a longer history
+            // than this one, no later pass looks so far back.
             let _ = sync_datastores(&proxy, &dest, false, None, &SyncSpec::default());
-            sync_datastores(&src, &dest, false, None, &SyncSpec::default()).unwrap();
+            let counts = how_often();
+            assert!(
+                counts.iter().all(|n| *n <= 1),
+                "delete: {delete}, before fetch {at}: {counts:?}"
+            );
 
-            let got = times(&dest, SYNCED);
-            for i in 0..EVENTS {
-                let time = first + Duration::seconds(i * 10);
-                assert_eq!(
-                    got.iter().filter(|t| **t == time).count(),
-                    1,
-                    "import before fetch {at}: event {i} must be there exactly once"
+            // A pass that takes over a deletion reports an error, too.
+            for _ in 0..2 {
+                let _ = sync_datastores(&src, &dest, false, None, &SyncSpec::default());
+            }
+            for (i, count) in (0..).zip(how_often()) {
+                assert!(
+                    count == 1 || (delete && i == DELETED && count == 0),
+                    "delete: {delete}, before fetch {at}: event {i} is there {count} times"
                 );
             }
         }

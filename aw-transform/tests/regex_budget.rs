@@ -4,11 +4,12 @@ use serde_json::json;
 
 #[test]
 fn rejects_oversized_compiled_rules_with_all_matching_options() {
-    // Short source text can expand into a large compiled automaton.
+    // Rules larger than the crate's default compilation budget still fail,
+    // even when retrying outside the shared cache's smaller admission budget.
     for ignore_case in [false, true] {
         for select_keys in [None, Some(vec!["title".to_owned()])] {
             assert!(
-                RegexRule::new("a{200000}z", ignore_case, select_keys.clone()).is_err(),
+                RegexRule::new("a{2000000}z", ignore_case, select_keys.clone()).is_err(),
                 "accepted oversized regex: ignore_case={ignore_case}, select_keys={select_keys:?}"
             );
         }
@@ -19,6 +20,9 @@ fn rejects_oversized_compiled_rules_with_all_matching_options() {
 fn ordinary_and_fancy_rules_still_compile_and_match() {
     for (pattern, text) in [
         ("^(editor|terminal)$", "terminal"),
+        ("foo.{0,300}bar", "fooabcdefghijbar"),
+        (r"\w{10}", "abcdefghij"),
+        (r"\w{0,100}", "abcdefghij"),
         ("^foo(?=bar)", "foobar"),
         (r"^(\w+) \1$", "same same"),
     ] {

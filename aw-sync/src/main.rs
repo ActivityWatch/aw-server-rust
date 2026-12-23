@@ -281,6 +281,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let client =
         AwClient::new_with_api_key(&url_host, port, client_name, api_key).map_err(|e| {
             match e.downcast_ref() {
+                Some(SingleInstanceError::AlreadyRunning) if read_only => {
+                    "Another `aw-sync status` or `--dry-run` is still running. \
+                 Wait until it is done."
+                        .into()
+                }
                 Some(SingleInstanceError::AlreadyRunning) => {
                     "aw-sync is already running, probably as a module of ActivityWatch. \
                  Stop it first (tray menu: Modules > aw-sync)."

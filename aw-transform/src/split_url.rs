@@ -168,20 +168,17 @@ pub fn split_url_event(event: &mut Event) {
 pub fn split_url_events(events: &mut [Event]) {
     let mut cache: HashMap<String, Option<SplitUrlParts>> = HashMap::new();
     for event in events {
-        let parts = match event.data.get("url") {
-            Some(Value::String(s)) => {
-                if let Some(cached) = cache.get(s.as_str()) {
-                    cached.clone()
-                } else {
-                    let parsed = parse_url_parts(s);
-                    cache.insert(s.clone(), parsed.clone());
-                    parsed
-                }
-            }
+        let url = match event.data.get("url") {
+            Some(Value::String(s)) => s,
             _ => continue,
         };
-        if let Some(parts) = parts {
-            apply_url_parts(event, &parts);
+        if !cache.contains_key(url.as_str()) {
+            let parsed = parse_url_parts(url);
+            cache.insert(url.clone(), parsed);
+        }
+        // Borrow the cached parts; the borrow of `event` ends with the last use of `url`.
+        if let Some(parts) = &cache[url.as_str()] {
+            apply_url_parts(event, parts);
         }
     }
 }

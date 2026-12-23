@@ -19,7 +19,7 @@ pub trait AccessMethod: std::fmt::Debug {
         end: Option<DateTime<Utc>>,
         limit: Option<u64>,
     ) -> Result<Vec<Event>, String>;
-    fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String>;
+    fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<usize, String>;
     fn get_event_count(&self, bucket_id: &str) -> Result<i64, String>;
     fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String>;
     fn delete_events_by_id(&self, bucket_id: &str, event_ids: Vec<i64>) -> Result<(), String>;
@@ -58,10 +58,11 @@ impl AccessMethod for Datastore {
         self.force_commit().map_err(|e| format!("{e:?}"))?;
         Ok(())
     }
-    fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
-        Datastore::insert_events(self, bucket_id, &events[..]).map_err(|e| format!("{e:?}"))?;
+    fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<usize, String> {
+        let inserted =
+            Datastore::insert_events(self, bucket_id, &events[..]).map_err(|e| format!("{e:?}"))?;
         self.force_commit().map_err(|e| format!("{e:?}"))?;
-        Ok(())
+        Ok(inserted.len())
     }
     fn get_event_count(&self, bucket_id: &str) -> Result<i64, String> {
         Datastore::get_event_count(self, bucket_id, None, None).map_err(|e| format!("{e:?}"))
@@ -103,8 +104,8 @@ impl AccessMethod for AwClient {
     ) -> Result<Vec<Event>, String> {
         AwClient::get_events(self, bucket_id, start, end, limit).map_err(|e| e.to_string())
     }
-    fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
-        AwClient::insert_events(self, bucket_id, events).map_err(|e| e.to_string())
+    fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<usize, String> {
+        AwClient::insert_events_returning_count(self, bucket_id, events).map_err(|e| e.to_string())
     }
     fn get_event_count(&self, bucket_id: &str) -> Result<i64, String> {
         AwClient::get_event_count(self, bucket_id, None, None).map_err(|e| e.to_string())

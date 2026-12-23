@@ -356,6 +356,27 @@ impl AwClient {
         Ok(())
     }
 
+    /// Insert events and return the number of events actually stored by the
+    /// server. `aw-server-rust` returns the stored JSON array (which may be
+    /// smaller than `events.len()` when destination privacy rules drop events);
+    /// older servers returning an empty or `null` 200 response fall back to
+    /// `events.len()`.
+    pub async fn insert_events_returning_count(
+        &self,
+        bucketname: &str,
+        events: Vec<Event>,
+    ) -> Result<usize, reqwest::Error> {
+        let submitted = events.len();
+        let url = self.api_url(&["buckets", bucketname, "events"]);
+        let resp = Self::send_success(self.client.post(url).json(&events)).await?;
+        let body = resp.bytes().await?;
+        if let Ok(stored) = serde_json::from_slice::<Vec<Event>>(&body) {
+            Ok(stored.len())
+        } else {
+            Ok(submitted)
+        }
+    }
+
     pub async fn heartbeat(
         &self,
         bucketname: &str,

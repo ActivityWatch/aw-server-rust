@@ -1084,6 +1084,15 @@ fn next_page_end(page: &[Event]) -> Option<DateTime<Utc>> {
     }
 }
 
+/// A page that `sync_one` found on its way back and fetches again when it is its turn.
+struct PlannedPage {
+    end: Option<DateTime<Utc>>,
+    /// The oldest timestamp in it
+    oldest: DateTime<Utc>,
+    /// Events up to here belong to the next older page
+    next_end: DateTime<Utc>,
+}
+
 /// Syncs a single bucket from one datastore to another
 fn sync_one(
     ds_from: &dyn AccessMethod,
@@ -1210,8 +1219,7 @@ fn sync_one(
         Ok(page)
     };
     let mut newest_page: Option<Vec<Event>> = None;
-    // (`end` of the page, `end` of the next older page), newest page first
-    let mut pages_between: Vec<(Option<DateTime<Utc>>, DateTime<Utc>)> = Vec::new();
+    let mut pages_between: Vec<PlannedPage> = Vec::new(); // newest page first
     let mut fetch_end: Option<DateTime<Utc>> = None;
     let mut oldest_page = loop {
         let mut page = fetch_page(fetch_end)?;
@@ -1225,7 +1233,11 @@ fn sync_one(
             page.retain(|e| e.timestamp > next_end);
             newest_page = Some(page);
         } else {
-            pages_between.push((fetch_end, next_end));
+            pages_between.push(PlannedPage {
+                end: fetch_end,
+                oldest: page[0].timestamp,
+                next_end,
+            });
         }
         fetch_end = Some(next_end);
     };
@@ -1280,18 +1292,18 @@ fn sync_one(
         ds_to.insert_events(bucket_to.id.as_str(), page)
     };
     write_page(oldest_page)?;
-    for (end, next_end) in pages_between.into_iter().rev() {
-        let mut page = fetch_page(end)?;
+    for planned in pages_between.iter().rev() {
+        let mut page = fetch_page(planned.end)?;
         // Older events may have been added to the source since this page was planned (e.g. by an
-        // importer). If the page no longer reaches down to the one before it, stop here: what is
+        // importer). If the page no longer reaches as far back as it did, stop here: what is
         // written so far is complete, and the next pass continues from there.
-        if page.len() == BATCH_SIZE && page.first().is_some_and(|e| e.timestamp > next_end) {
+        if page.len() == BATCH_SIZE && page[0].timestamp > planned.oldest {
             return Err(format!(
                 "Bucket '{}' changed during sync, the next pass will continue",
                 bucket_from.id
             ));
         }
-        page.retain(|e| e.timestamp > next_end);
+        page.retain(|e| e.timestamp > planned.next_end);
         write_page(page)?;
     }
     if let Some(page) = newest_page {
@@ -1851,6 +1863,29 @@ mod interrupted_sync_tests {
             partial_passes >= 3,
             "the passes were not interrupted halfway"
         );
+    }
+
+    #[test]
+    fn a_page_of_events_with_one_timestamp_between_others_is_synced() {
+        // The page in the middle is fetched twice, and must not be taken for one that changed in
+        // the meantime.
+        let ds = Datastore::new_in_memory(false);
+        ds.create_bucket(&source().0.get_bucket("bucket-0").unwrap())
+            .unwrap();
+        let first = Utc::now() - Duration::hours(1);
+        let mut events = vec![event(first, "before")];
+        for i in 0..BATCH_SIZE as i64 {
+            events.push(event(first + Duration::minutes(1), &format!("tied {i}")));
+            events.push(event(first + Duration::minutes(2 + i), "after"));
+        }
+        ds.insert_events("bucket-0", &events).unwrap();
+        ds.force_commit().unwrap();
+
+        let dest = Datastore::new_in_memory(false);
+        for _ in 0..2 {
+            sync_datastores(&ds, &dest, false, None, &SyncSpec::default()).unwrap();
+            assert_eq!(times(&dest, SYNCED), times(&ds, "bucket-0"));
+        }
     }
 
     #[test]

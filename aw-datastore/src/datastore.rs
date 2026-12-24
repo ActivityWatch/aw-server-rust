@@ -442,7 +442,7 @@ pub(crate) fn parse_event_row(
     let id = row.get(0)?;
     let mut starttime_ns: i64 = row.get(1)?;
     let mut endtime_ns: i64 = row.get(2)?;
-    let data_str: String = row.get(3)?;
+    let data_str = row.get_ref(3)?.as_str()?;
 
     if let Some((starttime_filter_ns, endtime_filter_ns)) = clip {
         if starttime_ns < starttime_filter_ns {
@@ -455,7 +455,7 @@ pub(crate) fn parse_event_row(
     let duration_ns = endtime_ns - starttime_ns;
 
     let data: serde_json::map::Map<String, Value> =
-        serde_json::from_str(&data_str).map_err(|err| {
+        serde_json::from_str(data_str).map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(err))
         })?;
 

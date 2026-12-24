@@ -17,6 +17,45 @@ use crate::endpoints::{lock_ignoring_poison, HttpErrorJson, ServerState};
 /// trace in the log (ActivityWatch/aw-server-rust#805).
 const SLOW_QUERY_THRESHOLD: Duration = Duration::from_secs(1);
 
+/// Ask glibc to return freed heap arenas to the OS on a background thread
+/// after a large/slow query, so the HTTP response does not pay the `malloc_trim`
+/// walk cost. Without this, a single year-scale query leaves 1.8–3.3 GiB of
+/// RSS retained indefinitely in glibc's arenas.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn schedule_allocator_trim() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+    }
+
+    static TRIM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if TRIM_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    if std::thread::Builder::new()
+        .name("malloc-trim".to_string())
+        .spawn(|| {
+            // SAFETY: `malloc_trim(0)` is a thread-safe glibc function with no
+            // preconditions; it returns freed heap pages to the OS.
+            unsafe {
+                malloc_trim(0);
+            }
+            TRIM_IN_FLIGHT.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        TRIM_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn schedule_allocator_trim() {}
+
 fn query_error_status(e: &QueryError) -> Status {
     match e {
         // BucketQueryError also wraps datastore failures, which are server
@@ -143,9 +182,13 @@ pub fn query(
         match result {
             Ok(data) => match serde_json::to_string(&data) {
                 Ok(serialized) => {
+                    // Drop the query result before trimming so its allocations
+                    // can be returned to the OS.
+                    drop(data);
                     // Serialization of a large result is part of the cost.
                     let elapsed = started.elapsed();
                     if elapsed >= SLOW_QUERY_THRESHOLD {
+                        schedule_allocator_trim();
                         info!(
                             "Slow query ({:.1}s, {} bytes result) for timeperiod {interval}",
                             elapsed.as_secs_f64(),
@@ -160,6 +203,10 @@ pub fn query(
                     Ok(Arc::from(serialized.as_str()))
                 }
                 Err(e) => {
+                    drop(data);
+                    if started.elapsed() >= SLOW_QUERY_THRESHOLD {
+                        schedule_allocator_trim();
+                    }
                     warn!("Failed to serialize query result: {e}");
                     Err(HttpErrorJson::new(
                         Status::InternalServerError,
@@ -168,9 +215,13 @@ pub fn query(
                 }
             },
             Err(e) => {
+                let elapsed = started.elapsed();
+                if elapsed >= SLOW_QUERY_THRESHOLD {
+                    schedule_allocator_trim();
+                }
                 warn!(
                     "Query failed after {:.1}s for timeperiod {interval}: {:?}",
-                    started.elapsed().as_secs_f64(),
+                    elapsed.as_secs_f64(),
                     e
                 );
                 Err(HttpErrorJson::new(query_error_status(&e), e.to_string()))

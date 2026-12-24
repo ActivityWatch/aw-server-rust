@@ -214,10 +214,15 @@ impl SyncReport {
                 "Pulled {pulled} new events from {imported}/{peer_n} peers \
                  ({skipped} skipped, {failed} failed)"
             ),
-            SyncMode::Push => format!(
-                "Pushed {pushed} new events across {} bucket(s)",
-                self.pushed.len()
-            ),
+            SyncMode::Push => {
+                let failed = self.pushed.iter().filter(|b| b.error.is_some()).count();
+                let ok = self.pushed.len() - failed;
+                if failed == 0 {
+                    format!("Pushed {pushed} new events across {ok} bucket(s)")
+                } else {
+                    format!("Pushed {pushed} new events across {ok} bucket(s) ({failed} failed)")
+                }
+            }
             SyncMode::Both => format!(
                 "Synced {pulled} events in from {imported}/{peer_n} peers \
                  ({skipped} skipped, {failed} failed); pushed {pushed} events"
@@ -332,6 +337,10 @@ impl fmt::Display for SyncReport {
         if !self.pushed.is_empty() {
             writeln!(f, "pushed:")?;
             for bucket in &self.pushed {
+                if let Some(err) = &bucket.error {
+                    writeln!(f, "  {}  failed  {err}", bucket.bucket_id)?;
+                    continue;
+                }
                 writeln!(
                     f,
                     "  {}  +{} events{}",
@@ -714,5 +723,30 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert!(loaded.peers.is_empty());
         assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn push_summary_counts_only_pushed_buckets() {
+        let mut report = SyncReport::new(SyncMode::Push);
+        report.pushed.push(BucketReport {
+            bucket_id: "aw-watcher-window".into(),
+            events_new: 3,
+            resumed_at: None,
+            error: None,
+        });
+        report.pushed.push(BucketReport::failed(
+            "aw-watcher-afk".into(),
+            "disk full".into(),
+        ));
+        assert_eq!(
+            report.summary_message(),
+            "Pushed 3 new events across 1 bucket(s) (1 failed)"
+        );
+        let shown = report.to_string();
+        assert!(
+            shown.contains("aw-watcher-afk  failed  disk full"),
+            "{shown}"
+        );
+        assert!(!shown.contains("aw-watcher-afk  +0 events"), "{shown}");
     }
 }

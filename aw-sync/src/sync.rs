@@ -920,6 +920,9 @@ pub fn sync_datastores(
                 continue;
             }
         };
+        // Successes report the destination bucket ID; a failure here reports
+        // the same ID so consumers can match it against earlier passes.
+        let dest_id = bucket_to.id.clone();
         match sync_one(ds_from, ds_to, bucket_from, bucket_to, sync_spec) {
             Ok(synced) => {
                 succeeded += 1;
@@ -930,7 +933,7 @@ pub fn sync_datastores(
                     " ! Skipping sync for bucket '{bucket_id}': {e}. \
                      Destination may already contain a partial write; next pass resumes from dest newest"
                 );
-                buckets.push(BucketReport::failed(bucket_id, e.clone()));
+                buckets.push(BucketReport::failed(dest_id, e.clone()));
                 last_err = Some(e);
             }
         }

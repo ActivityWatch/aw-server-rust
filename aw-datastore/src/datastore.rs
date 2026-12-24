@@ -1,5 +1,7 @@
 use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use chrono::DateTime;
 use chrono::Duration;
@@ -424,6 +426,10 @@ pub struct DatastoreInstance {
     first_init: bool,
     pub db_version: i32,
     duration_cache: RefCell<DurationBoundCache>,
+    /// Set by the connection's rollback hook, which owns the other reference.
+    /// SQLite keeps one hook per connection, so a count below 2 means another
+    /// instance replaced ours and rollbacks can no longer be seen.
+    rolled_back: Arc<AtomicBool>,
 }
 
 /// Nanoseconds since the epoch for a time filter, clamped to `i64` for dates chrono can't
@@ -718,23 +724,30 @@ impl DatastoreInstance {
             first_init,
             db_version,
             duration_cache: RefCell::new(DurationBoundCache::new()),
+            rolled_back: Arc::new(AtomicBool::new(false)),
         };
         ds.get_stored_buckets(conn)?;
+        let rolled_back = Arc::clone(&ds.rolled_back);
+        conn.rollback_hook(Some(move || rolled_back.store(true, Ordering::Relaxed)));
         Ok(ds)
     }
 
-    /// Forget every cached duration bound. Call after a transaction rolls
-    /// back: a bound computed inside it, after a delete, can be smaller than
-    /// the restored rows need, and a rollback moves neither `data_version`
-    /// nor `total_changes`.
-    pub fn discard_duration_bounds(&self) {
-        *self.duration_cache.borrow_mut() = DurationBoundCache::new();
-    }
-
+    /// The cache, emptied first if anything could have made its bounds too small.
+    ///
+    /// A bound computed after a delete is too small once that delete is rolled
+    /// back, and a rollback moves neither `data_version` nor `total_changes`, so
+    /// the rollback hook reports it. `ROLLBACK TO` a savepoint does not fire the
+    /// hook; this crate uses no savepoints.
     fn sync_duration_cache(&self, conn: &Connection) -> Option<RefMut<'_, DurationBoundCache>> {
+        if Arc::strong_count(&self.rolled_back) < 2 {
+            return None;
+        }
         let dv = read_data_version(conn)?;
         let tc = read_total_changes(conn)?;
         let mut cache = self.duration_cache.borrow_mut();
+        if self.rolled_back.swap(false, Ordering::Relaxed) {
+            *cache = DurationBoundCache::new();
+        }
         if cache.data_version != dv || cache.total_changes != tc {
             cache.max_duration_ns.clear();
             cache.recent_queries.clear();
@@ -2313,6 +2326,10 @@ mod interval_bound_tests {
         // Separate reference instance forced to db_version = 4 (unbounded scan).
         let mut ref_ds = DatastoreInstance::new(&conn, false).unwrap();
         ref_ds.db_version = 4;
+        // It took over the connection's rollback hook, and `ds` stops using
+        // bounds without one, so test an instance that holds the hook.
+        let shadowed_ds = ds;
+        let mut ds = DatastoreInstance::new(&conn, false).unwrap();
 
         let mid = base + span / 2;
         let windows = [
@@ -2368,6 +2385,17 @@ mod interval_bound_tests {
         assert!(
             matches!(plan, IntervalQueryPlan::BoundedStarttime { .. }),
             "expected BoundedStarttime for middle window, got {plan:?}"
+        );
+        let plan = shadowed_ds.plan_interval_query(
+            &conn,
+            &bucket,
+            (mid - 100) * 1_000_000_000,
+            (mid + 100) * 1_000_000_000,
+            None,
+        );
+        assert!(
+            !matches!(plan, IntervalQueryPlan::BoundedStarttime { .. }),
+            "used a bound without seeing rollbacks: {plan:?}"
         );
     }
 
@@ -2760,8 +2788,6 @@ mod interval_bound_tests {
         ds.insert_key_value(&conn, "x", "y").unwrap();
         assert_eq!(ds.get_events(&conn, "b", s, e, None).unwrap().len(), 0);
         conn.execute_batch("ROLLBACK").unwrap();
-        // What the worker does when its commit fails.
-        ds.discard_duration_bounds();
 
         conn.execute_batch("BEGIN").unwrap();
         let found = ds.get_events(&conn, "b", s, e, None).unwrap();

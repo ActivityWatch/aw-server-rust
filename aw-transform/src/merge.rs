@@ -46,20 +46,12 @@ use aw_models::Event;
 ///   { duration: 1.0, data: { "a": 1, "b": 2 } }
 /// ```
 pub fn merge_events_by_keys(events: Vec<Event>, keys: Vec<String>) -> Vec<Event> {
-    merge_events_impl(events.into_iter().map(Cow::Owned), &keys)
+    merge_cow_events_by_keys(events.into_iter().map(Cow::Owned), &keys)
 }
 
-/// Like [`merge_events_by_keys`], but borrows the input events and only clones
-/// the first event of each distinct key group instead of requiring an owned
-/// copy of every input event.
-pub fn merge_events_by_keys_ref<'a, I>(events: I, keys: &[String]) -> Vec<Event>
-where
-    I: IntoIterator<Item = &'a Event>,
-{
-    merge_events_impl(events.into_iter().map(Cow::Borrowed), keys)
-}
-
-fn merge_events_impl<'a, I>(events: I, keys: &[String]) -> Vec<Event>
+/// Like [`merge_events_by_keys`], but takes borrowed or owned events. Only the
+/// first event of each key group is kept: cloned if borrowed, moved if owned.
+pub fn merge_cow_events_by_keys<'a, I>(events: I, keys: &[String]) -> Vec<Event>
 where
     I: IntoIterator<Item = Cow<'a, Event>>,
 {
@@ -227,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_ref_matches_owned() {
+    fn merge_borrowed_matches_owned() {
         let mk = |secs: &str, app: &str, title: &str, id: Option<i64>| Event {
             id,
             timestamp: DateTime::from_str(secs).unwrap(),
@@ -244,7 +236,8 @@ mod tests {
             mk("2000-01-01T00:00:04Z", "vim", "main.rs", Some(4)),
         ];
         let keys = vec!["app".to_string(), "title".to_string()];
-        let from_ref = super::merge_events_by_keys_ref(&events, &keys);
+        let from_ref =
+            super::merge_cow_events_by_keys(events.iter().map(super::Cow::Borrowed), &keys);
         let from_owned = merge_events_by_keys(events, keys);
         assert_eq!(from_ref, from_owned);
         assert!(from_ref.iter().all(|e| e.id.is_none()));

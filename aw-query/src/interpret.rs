@@ -170,28 +170,31 @@ fn mark_expr_last_uses(expr: &mut Expr, live: &mut HashSet<String>) {
                 }
                 return;
             }
-            let mut per_entry: Vec<(String, HashSet<String>)> = Vec::with_capacity(map.len());
+            let mut per_entry: Vec<(&mut Expr, HashSet<String>)> = Vec::with_capacity(map.len());
             let mut counts: HashMap<String, usize> = HashMap::new();
-            for (k, v) in map.iter() {
+            for val in map.values_mut() {
                 let mut reads = HashSet::new();
-                collect_reads(v, &mut reads);
+                collect_reads(val, &mut reads);
                 for name in &reads {
                     *counts.entry(name.clone()).or_insert(0) += 1;
                 }
-                per_entry.push((k.clone(), reads));
+                per_entry.push((val, reads));
             }
-            for (k, reads) in per_entry {
-                let mut entry_live = live.clone();
-                for (name, &count) in &counts {
-                    if count > usize::from(reads.contains(name)) {
-                        entry_live.insert(name.clone());
-                    }
+            // An entry may move a name only it reads. One shared live set serves
+            // all entries: take those names out, mark the entry, put them back.
+            let live_after = live.clone();
+            live.extend(counts.keys().cloned());
+            for (val, reads) in per_entry {
+                let sole_reads: Vec<String> = reads
+                    .into_iter()
+                    .filter(|name| counts[name] == 1 && !live_after.contains(name))
+                    .collect();
+                for name in &sole_reads {
+                    live.remove(name);
                 }
-                if let Some(v) = map.get_mut(&k) {
-                    mark_expr_last_uses(v, &mut entry_live);
-                }
+                mark_expr_last_uses(val, live);
+                live.extend(sole_reads);
             }
-            live.extend(counts.into_keys());
         }
         Expr_::Var(name) => {
             if name != "TIMEINTERVAL" && !live.contains(name.as_str()) {
@@ -475,9 +478,7 @@ fn interpret_expr(
                             .iter()
                             .map(|expr| eval_read_only_arg(expr, env))
                             .collect();
-                        let args = args?;
-                        let refs: Vec<_> = args.iter().map(|arg| arg.as_ref()).collect();
-                        return fun(&refs, env, ds);
+                        return fun(args?, env, ds);
                     }
                 }
             }
@@ -492,8 +493,7 @@ fn interpret_expr(
             match var {
                 DataType::Function(_, fun) => fun(args, env, ds),
                 DataType::ReadOnlyFunction(_, fun) => {
-                    let refs: Vec<_> = args.iter().collect();
-                    fun(&refs, env, ds)
+                    fun(args.into_iter().map(Cow::Owned).collect(), env, ds)
                 }
                 _ => Err(QueryError::InvalidType(fname.to_string())),
             }
@@ -564,8 +564,12 @@ mod tests {
 
     #[test]
     fn read_only_arguments_borrow_the_original_value_and_support_aliases() {
-        fn check(args: &[&DataType], env: &VarEnv, _: &Datastore) -> Result<DataType, QueryError> {
-            assert!(std::ptr::eq(args[0], env.get("events").unwrap()));
+        fn check(
+            args: Vec<Cow<'_, DataType>>,
+            env: &VarEnv,
+            _: &Datastore,
+        ) -> Result<DataType, QueryError> {
+            assert!(std::ptr::eq(args[0].as_ref(), env.get("events").unwrap()));
             Ok(DataType::Bool(true))
         }
         let ds = Datastore::new_in_memory(false);
@@ -587,8 +591,15 @@ mod tests {
 
     #[test]
     fn side_effecting_arguments_keep_snapshots_and_resolve_the_function_after_evaluation() {
-        fn check(args: &[&DataType], env: &VarEnv, _: &Datastore) -> Result<DataType, QueryError> {
-            assert_eq!(args[0], &DataType::List(vec![DataType::Number(1.0)]));
+        fn check(
+            args: Vec<Cow<'_, DataType>>,
+            env: &VarEnv,
+            _: &Datastore,
+        ) -> Result<DataType, QueryError> {
+            assert_eq!(
+                args[0].as_ref(),
+                &DataType::List(vec![DataType::Number(1.0)])
+            );
             assert_eq!(env["items"], DataType::List(vec![DataType::Number(2.0)]));
             Ok(DataType::Bool(true))
         }
@@ -799,44 +810,102 @@ mod tests {
         }
     }
 
+    fn app_event(secs: i64) -> DataType {
+        let mut event = aw_models::Event {
+            duration: chrono::Duration::seconds(secs),
+            ..Default::default()
+        };
+        event.data.insert("app".into(), serde_json::json!("vim"));
+        DataType::Event(event)
+    }
+
+    fn first_app_ptr(events: &DataType) -> *const u8 {
+        match events {
+            DataType::List(items) => match &items[0] {
+                DataType::Event(e) => e.data["app"].as_str().unwrap().as_ptr(),
+                other => panic!("expected Event, got {other:?}"),
+            },
+            other => panic!("expected List, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn merge_events_by_keys_borrows_events_without_cloning() {
-        // Verify that merge_events_by_keys is registered as ReadOnlyFunction
-        // and keeps `events` intact in `env` while accepting a list literal key arg.
+    fn merge_events_by_keys_borrows_a_variable_even_on_its_last_use() {
         let ds = Datastore::new_in_memory(false);
         let mut env = VarEnv::new();
         functions::fill_env(&mut env);
-        assert!(matches!(
-            env.get("merge_events_by_keys"),
-            Some(DataType::ReadOnlyFunction(..))
-        ));
-        let mut e1 = aw_models::Event {
-            duration: chrono::Duration::seconds(4),
-            ..Default::default()
-        };
-        e1.data.insert("app".into(), serde_json::json!("vim"));
-        let mut e2 = e1.clone();
-        e2.duration = chrono::Duration::seconds(6);
         env.insert(
             "events".into(),
-            DataType::List(vec![DataType::Event(e1), DataType::Event(e2)]),
+            DataType::List(vec![app_event(4), app_event(6)]),
         );
-        let merged = run(
-            r#"return merge_events_by_keys(events, ["app"]);"#,
-            &mut env,
-            &ds,
-        );
-        match merged {
-            DataType::List(items) => {
-                assert_eq!(items.len(), 1);
-                match &items[0] {
-                    DataType::Event(e) => assert_eq!(e.duration, chrono::Duration::seconds(10)),
-                    other => panic!("expected Event, got {other:?}"),
-                }
-            }
+        let code = r#"RETURN = merge_events_by_keys(events, ["app"]);"#;
+        let mut program = crate::parser::parse(crate::lexer::Lexer::new(code)).unwrap();
+        mark_last_uses(&mut program);
+        // The owned path would evaluate this node with `env.remove`.
+        assert!(format!("{program:?}").contains(r#"MoveVar("events")"#));
+        for stmt in program.stmts {
+            interpret_expr(&mut env, &ds, stmt, None).unwrap();
+        }
+        match &env["RETURN"] {
+            DataType::List(items) => match items.as_slice() {
+                [DataType::Event(e)] => assert_eq!(e.duration, chrono::Duration::seconds(10)),
+                other => panic!("expected one Event, got {other:?}"),
+            },
             other => panic!("expected List, got {other:?}"),
         }
-        assert!(env.contains_key("events"));
+        assert!(
+            env.contains_key("events"),
+            "argument was moved, not borrowed"
+        );
+    }
+
+    #[test]
+    fn merge_events_by_keys_moves_out_of_a_computed_argument() {
+        fn check(
+            args: Vec<Cow<'_, DataType>>,
+            env: &VarEnv,
+            ds: &Datastore,
+        ) -> Result<DataType, QueryError> {
+            let before = first_app_ptr(&args[0]);
+            let Some(DataType::ReadOnlyFunction(_, merge)) = env.get("merge_events_by_keys") else {
+                panic!("merge_events_by_keys is not read-only");
+            };
+            let merged = merge(args, env, ds)?;
+            assert_eq!(first_app_ptr(&merged), before, "event was cloned");
+            Ok(merged)
+        }
+        let ds = Datastore::new_in_memory(false);
+        let mut env = VarEnv::new();
+        functions::fill_env(&mut env);
+        env.insert(
+            "check".into(),
+            DataType::ReadOnlyFunction("check".into(), check),
+        );
+        env.insert("a".into(), DataType::List(vec![app_event(4)]));
+        env.insert("b".into(), DataType::List(vec![app_event(6)]));
+        run(r#"return check(a + b, ["app"]);"#, &mut env, &ds);
+    }
+
+    #[test]
+    fn a_wide_dict_is_marked_in_linear_time() {
+        let n = 20_000;
+        let vars: String = (0..n).map(|i| format!("v{i} = {i};")).collect();
+        let fields: Vec<String> = (0..n).map(|i| format!(r#""k{i}": v{i}"#)).collect();
+        let code = format!("{vars} RETURN = {{{}}};", fields.join(", "));
+        let mut program = crate::parser::parse(crate::lexer::Lexer::new(&code)).unwrap();
+        let start = Instant::now();
+        mark_last_uses(&mut program);
+        // Quadratic marking needs 4e8 name copies here, minutes in a debug build.
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        match &program.stmts.last().unwrap().node {
+            Expr_::Assign(_, rhs) => match &rhs.node {
+                Expr_::Dict(map) => {
+                    assert!(map.values().all(|v| matches!(v.node, Expr_::MoveVar(_))))
+                }
+                other => panic!("unexpected rhs: {other:?}"),
+            },
+            other => panic!("unexpected stmt: {other:?}"),
+        }
     }
 
     /// Randomized differential test: generated programs reuse a few variables

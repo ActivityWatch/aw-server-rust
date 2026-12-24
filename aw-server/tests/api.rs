@@ -1086,7 +1086,7 @@ mod api_tests {
             ]
         }}})
         .to_string();
-        let import = |file: &str| {
+        let import_field = |field: &str, file: &str| {
             let response = client
                 .post("/api/0/import")
                 .header(
@@ -1096,7 +1096,7 @@ mod api_tests {
                 )
                 .header(host.clone())
                 .body(format!(
-                    "--X\r\nContent-Disposition: form-data; name=\"buckets.json\"; \
+                    "--X\r\nContent-Disposition: form-data; name=\"{field}\"; \
                      filename=\"export.json\"\r\nContent-Type: application/json\r\n\r\n\
                      {file}\r\n--X--\r\n"
                 ))
@@ -1106,6 +1106,14 @@ mod api_tests {
                 response.into_string().unwrap_or_default(),
             )
         };
+
+        let import = |file: &str| import_field("buckets.json", file);
+
+        // The file is fine here, so the message must not blame it
+        let (status, body) = import_field("other", &export);
+        assert_eq!(status, Status::UnprocessableEntity);
+        assert!(body.contains("Could not read the import form"), "{body}");
+        assert!(body.contains("buckets"), "{body}");
 
         for file in [
             &export[..export.len() / 2],

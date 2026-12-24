@@ -221,10 +221,15 @@ mod test {
             r#"["#,
             r#"[{"data":"\ud83d x"},{"data":"test"}]"#,
         ] {
-            assert!(
-                serde_json::from_str::<TryVec<TestEvent>>(data).is_err(),
-                "{data}"
-            );
+            // In a thread, so that a loop fails this test instead of hanging it
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                sender.send(serde_json::from_str::<TryVec<TestEvent>>(data).is_err())
+            });
+            let is_err = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("no result for {data}"));
+            assert!(is_err, "{data}");
         }
     }
 

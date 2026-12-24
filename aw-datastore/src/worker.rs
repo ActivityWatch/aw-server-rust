@@ -1087,6 +1087,16 @@ impl Datastore {
         })?
     }
 
+    /// Wait until the worker has opened the database (migrations and legacy
+    /// import included). Returns `false` if it died doing so, which leaves a
+    /// datastore that fails every request. A worker that answers with an error
+    /// is alive.
+    pub fn wait_until_open(&self) -> bool {
+        self.requester
+            .request(Command::GetBuckets())
+            .is_ok_and(|receiver| receiver.collect().is_ok())
+    }
+
     pub fn create_bucket(&self, bucket: &Bucket) -> Result<(), DatastoreError> {
         let cmd = Command::CreateBucket(bucket.clone());
         _unwrap_empty_response(self.request(cmd)?)

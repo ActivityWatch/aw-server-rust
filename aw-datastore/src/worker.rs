@@ -623,6 +623,9 @@ impl DatastoreWorker {
                     // connection is not enough: if that read fails, keep-on-error would
                     // preserve the uncommitted engine (empty after a rolled-back delete).
                     self.privacy_engine = privacy_engine_at_tx_start;
+                    // A bound computed after a rolled-back delete would hide
+                    // the restored rows.
+                    ds.discard_duration_bounds();
                     if let Some((sender, _)) = deferred_ack.take() {
                         sender.respond(Err(DatastoreError::InternalError(format!(
                             "Failed to commit datastore transaction: {err}"

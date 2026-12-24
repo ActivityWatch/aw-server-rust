@@ -723,6 +723,14 @@ impl DatastoreInstance {
         Ok(ds)
     }
 
+    /// Forget every cached duration bound. Call after a transaction rolls
+    /// back: a bound computed inside it, after a delete, can be smaller than
+    /// the restored rows need, and a rollback moves neither `data_version`
+    /// nor `total_changes`.
+    pub fn discard_duration_bounds(&self) {
+        *self.duration_cache.borrow_mut() = DurationBoundCache::new();
+    }
+
     fn sync_duration_cache(&self, conn: &Connection) -> Option<RefMut<'_, DurationBoundCache>> {
         let dv = read_data_version(conn)?;
         let tc = read_total_changes(conn)?;
@@ -810,25 +818,8 @@ impl DatastoreInstance {
             .zip(bucket.metadata.end.and_then(|dt| dt.timestamp_nanos_opt()));
 
         let fallback_plan = || -> IntervalQueryPlan {
-            if self.db_version >= 6 {
-                if prefer_endtime_index(bucket, start, end, limit_opt) {
-                    return IntervalQueryPlan::EndtimeIndex;
-                }
-                // Sparse or empty recent limited query (e.g. incremental aw-sync):
-                // when `start` is within the last 0.1% of the bucket span, scanning
-                // `endtime >= start` touches only a tiny tail instead of potentially
-                // scanning the entire history backwards when fewer than `limit` rows match.
-                if limit_opt.is_some() {
-                    if let Some((first, last)) = span_bounds {
-                        let first = i128::from(first);
-                        let last = i128::from(last);
-                        let start_scan = (i128::from(end).min(last) - first).max(0);
-                        let end_scan = (last - i128::from(start).max(first)).max(0);
-                        if end_scan * 1000 < start_scan {
-                            return IntervalQueryPlan::EndtimeIndex;
-                        }
-                    }
-                }
+            if self.db_version >= 6 && prefer_endtime_index(bucket, start, end, limit_opt) {
+                return IntervalQueryPlan::EndtimeIndex;
             }
             IntervalQueryPlan::UnboundedStarttime
         };
@@ -924,9 +915,6 @@ impl DatastoreInstance {
                     (i128::from(end).min(last) - i128::from(lower_start_ns).max(first)).max(0);
                 let end_scan = (last - i128::from(start).max(first)).max(0);
                 if limit_opt.is_none() && end_scan * 4 < bounded_start_scan {
-                    return IntervalQueryPlan::EndtimeIndex;
-                }
-                if limit_opt.is_some() && end_scan * 1000 < bounded_start_scan {
                     return IntervalQueryPlan::EndtimeIndex;
                 }
             }
@@ -2544,31 +2532,202 @@ mod interval_bound_tests {
         );
     }
 
-    /// A cold sparse recent limited query (like incremental aw-sync) uses
-    /// `EndtimeIndex` directly without paying a full bucket duration scan.
+    fn ev0(start_s: i64, dur_s: i64) -> Event {
+        ev(start_s, dur_s, "")
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn range(&mut self, lo: i64, hi: i64) -> i64 {
+            lo + (self.next() % ((hi - lo) as u64 + 1)) as i64
+        }
+    }
+
+    fn reference_ids(conn: &Connection, bid: i64, s: i64, e: i64, limit: i64) -> Vec<i64> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM events NOT INDEXED
+                 WHERE bucketrow = ?1 AND endtime >= ?2 AND starttime <= ?3
+                 ORDER BY starttime DESC, endtime ASC, id ASC LIMIT ?4",
+            )
+            .unwrap();
+        stmt.query_map([bid, s, e, limit], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn check(ds: &mut DatastoreInstance, conn: &Connection, rng: &mut Rng, t0: i64, t1: i64) {
+        let bid = ds.get_bucket("b").unwrap().bid.unwrap();
+        for _ in 0..6 {
+            let a = rng.range(t0 - 86_400, t1 + 86_400);
+            let w = match rng.next() % 4 {
+                0 => rng.range(0, 3600),
+                1 => rng.range(0, 86_400),
+                2 => rng.range(0, 30 * 86_400),
+                _ => rng.range(0, t1 - t0),
+            };
+            let limit = match rng.next() % 3 {
+                0 => None,
+                1 => Some(rng.range(0, 5) as u64),
+                _ => Some(100),
+            };
+            let s = DateTime::from_timestamp(a, 0).unwrap();
+            let e = DateTime::from_timestamp(a + w, 0).unwrap();
+            let s_ns = a * 1_000_000_000;
+            let e_ns = (a + w) * 1_000_000_000;
+            let exp = reference_ids(conn, bid, s_ns, e_ns, limit.map_or(-1, |l| l as i64));
+            let got: Vec<i64> = ds
+                .get_events_unclipped(conn, "b", Some(s), Some(e), limit)
+                .unwrap()
+                .iter()
+                .map(|e| e.id.unwrap())
+                .collect();
+            assert_eq!(got, exp, "ids differ for [{a}, {}] limit {limit:?}", a + w);
+            let count = ds.get_event_count(conn, "b", Some(s), Some(e)).unwrap();
+            let exp_all = reference_ids(conn, bid, s_ns, e_ns, -1);
+            assert_eq!(
+                count as usize,
+                exp_all.len(),
+                "count differs for [{a}, {}]",
+                a + w
+            );
+        }
+    }
+
+    /// Random writes through the datastore, raw SQL on the same connection and
+    /// a second connection, each followed by random reads compared row-for-row
+    /// with an unindexed reference query.
     #[test]
-    fn cold_sparse_limited_query_uses_endtime_index() {
+    fn randomized_writes_and_reads_match_unindexed_reference() {
+        for seed in 1..=12u64 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.db");
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+            ds.create_bucket(&conn, make_bucket("b")).unwrap();
+            let conn2 = Connection::open(&path).unwrap();
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+            let t0 = 1_600_000_000i64;
+            let t1 = t0 + 400 * 86_400;
+
+            let mut batch = Vec::new();
+            for _ in 0..300 {
+                batch.push(ev0(rng.range(t0, t1), rng.range(1, 120)));
+            }
+            ds.insert_events(&conn, "b", batch).unwrap();
+            let mut hb = HashMap::new();
+
+            for step in 0..150 {
+                let bid = ds.get_bucket("b").unwrap().bid.unwrap();
+                match rng.next() % 8 {
+                    0 => {
+                        let d = if rng.next().is_multiple_of(4) {
+                            rng.range(86_400, 200 * 86_400)
+                        } else {
+                            rng.range(-60, 600)
+                        };
+                        ds.insert_events(&conn, "b", vec![ev0(rng.range(t0, t1), d)])
+                            .unwrap();
+                    }
+                    1 => {
+                        // Heartbeats extending the newest event.
+                        let start = t1 + step * 10;
+                        ds.heartbeat(&conn, "b", ev0(start, 0), 1e9, &mut hb)
+                            .unwrap();
+                        ds.heartbeat(
+                            &conn,
+                            "b",
+                            ev0(start + rng.range(0, 90 * 86_400), 0),
+                            1e9,
+                            &mut hb,
+                        )
+                        .unwrap();
+                    }
+                    2 => {
+                        let id: Option<i64> = conn
+                            .query_row(
+                                "SELECT id FROM events WHERE bucketrow = ?1 ORDER BY (endtime - starttime) DESC LIMIT 1",
+                                [bid],
+                                |r| r.get(0),
+                            )
+                            .ok();
+                        if let Some(id) = id {
+                            ds.delete_events_by_id(&conn, "b", vec![id]).unwrap();
+                            hb.clear();
+                        }
+                    }
+                    3 => {
+                        // Raw SQL on the same connection stretches one event.
+                        conn.execute(
+                            "UPDATE events SET endtime = endtime + ?2 WHERE id = (SELECT id FROM events WHERE bucketrow = ?1 ORDER BY random() LIMIT 1)",
+                            [bid, rng.range(1, 100 * 86_400) * 1_000_000_000],
+                        )
+                        .unwrap();
+                    }
+                    4 => {
+                        // Another connection commits a long event.
+                        let s = rng.range(t0, t1) * 1_000_000_000;
+                        let d = rng.range(1, 150 * 86_400) * 1_000_000_000;
+                        conn2
+                            .execute(
+                                "INSERT INTO events(bucketrow, starttime, endtime, data) VALUES (?1, ?2, ?3, '{}')",
+                                [bid, s, s + d],
+                            )
+                            .unwrap();
+                    }
+                    5 if rng.next().is_multiple_of(6) => {
+                        ds.delete_bucket(&conn, "b").unwrap();
+                        ds.create_bucket(&conn, make_bucket("b")).unwrap();
+                        hb.clear();
+                        let mut batch = Vec::new();
+                        for _ in 0..100 {
+                            batch.push(ev0(rng.range(t0, t1), rng.range(1, 120)));
+                        }
+                        ds.insert_events(&conn, "b", batch).unwrap();
+                    }
+                    _ => {}
+                }
+                check(&mut ds, &conn, &mut rng, t0, t1);
+            }
+        }
+    }
+
+    /// A delete that rolls back restores the longest event; a bound computed
+    /// inside that transaction must not survive the rollback.
+    #[test]
+    fn rolled_back_delete_does_not_leave_a_too_small_bound() {
         let conn = Connection::open_in_memory().unwrap();
         let mut ds = DatastoreInstance::new(&conn, true).unwrap();
         ds.create_bucket(&conn, make_bucket("b")).unwrap();
+        let t0 = 1_600_000_000i64;
+        let mut events: Vec<Event> = (0..200).map(|i| ev0(t0 + i * 86_400, 60)).collect();
+        events.push(ev0(t0 + 50 * 86_400, 100 * 86_400)); // the long one
+        let inserted = ds.insert_events(&conn, "b", events).unwrap();
+        let long_id = inserted.last().unwrap().id.unwrap();
 
-        let base = 1_700_000_000i64;
-        let span = 730 * 86_400i64;
-        ds.insert_events(
-            &conn,
-            "b",
-            vec![ev(base, 10, "old"), ev(base + span, 10, "new")],
-        )
-        .unwrap();
-        let bucket = ds.get_bucket("b").unwrap();
+        let s = Some(DateTime::from_timestamp(t0 + 120 * 86_400 + 7200, 0).unwrap());
+        let e = Some(DateTime::from_timestamp(t0 + 120 * 86_400 + 10_800, 0).unwrap());
+        assert_eq!(ds.get_events(&conn, "b", s, e, None).unwrap().len(), 1);
 
-        let plan = ds.plan_interval_query(
-            &conn,
-            &bucket,
-            (base + span - 300) * 1_000_000_000,
-            (base + span + 100) * 1_000_000_000,
-            Some(100),
-        );
-        assert_eq!(plan, IntervalQueryPlan::EndtimeIndex);
+        conn.execute_batch("BEGIN").unwrap();
+        ds.delete_events_by_id(&conn, "b", vec![long_id]).unwrap();
+        // Any other write in the batch (here a setting) invalidates the cache,
+        // so the next read computes a bound without the deleted long event.
+        ds.insert_key_value(&conn, "x", "y").unwrap();
+        assert_eq!(ds.get_events(&conn, "b", s, e, None).unwrap().len(), 0);
+        conn.execute_batch("ROLLBACK").unwrap();
+        // What the worker does when its commit fails.
+        ds.discard_duration_bounds();
+
+        let found = ds.get_events(&conn, "b", s, e, None).unwrap();
+        assert_eq!(found.len(), 1, "long event restored by rollback was hidden");
     }
 }

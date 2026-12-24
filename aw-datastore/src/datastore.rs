@@ -14,6 +14,7 @@ use aw_models::Event;
 
 use rusqlite::params;
 use rusqlite::types::ToSql;
+use rusqlite::OptionalExtension;
 
 use super::DatastoreError;
 
@@ -356,7 +357,7 @@ pub struct DatastoreInstance {
 /// express in nanoseconds (before 1677 or after 2262), so such a bound means "no limit"
 /// instead of panicking the datastore worker. Bounds that can't match anything are
 /// caught first by [`filter_excludes_everything`].
-fn filter_nanos(dt: DateTime<Utc>) -> i64 {
+pub(crate) fn filter_nanos(dt: DateTime<Utc>) -> i64 {
     dt.timestamp_nanos_opt().unwrap_or(if dt.timestamp() < 0 {
         i64::MIN
     } else {
@@ -381,9 +382,38 @@ fn event_nanos(event: &Event) -> Result<(i64, i64), DatastoreError> {
     Ok((start, end))
 }
 
+/// Explicit IDs may replace events only in their owning bucket. A new bucket
+/// has no row ID yet, so every existing event ID belongs to another bucket.
+fn validate_event_ids(
+    conn: &Connection,
+    bucket_id: &str,
+    bucketrow: Option<i64>,
+    events: &[Event],
+) -> Result<(), DatastoreError> {
+    for event in events {
+        let Some(id) = event.id else { continue };
+        let owner: Option<i64> = conn
+            .query_row("SELECT bucketrow FROM events WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|err| {
+                DatastoreError::InternalError(format!(
+                    "Failed to look up owner of event {id}: {err}"
+                ))
+            })?;
+        if owner.is_some() && owner != bucketrow {
+            return Err(DatastoreError::InvalidEvent(format!(
+                "Event id {id} belongs to a different bucket than '{bucket_id}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a time filter can't match any stored event: a start after 2262 or an end
 /// before 1677, beyond the range event times are stored in.
-fn filter_excludes_everything(
+pub(crate) fn filter_excludes_everything(
     starttime_opt: Option<DateTime<Utc>>,
     endtime_opt: Option<DateTime<Utc>>,
 ) -> bool {
@@ -785,6 +815,21 @@ impl DatastoreInstance {
             for event in events {
                 event_nanos(event)?;
             }
+            // A retry must report the existing bucket before treating its event IDs
+            // as foreign to a new bucket. Read SQLite rather than the bucket cache.
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM buckets WHERE name = ?1)",
+                    [&bucket.id],
+                    |row| row.get(0),
+                )
+                .map_err(|err| {
+                    DatastoreError::InternalError(format!("Failed to look up bucket: {err}"))
+                })?;
+            if exists {
+                return Err(DatastoreError::BucketAlreadyExists(bucket.id));
+            }
+            validate_event_ids(conn, &bucket.id, None, events)?;
         }
         let mut stmt = match conn.prepare_cached(
             "
@@ -933,6 +978,11 @@ impl DatastoreInstance {
             .iter()
             .map(event_nanos)
             .collect::<Result<Vec<_>, _>>()?;
+
+        // `events.id` is global to all buckets, so INSERT OR REPLACE would move (and so
+        // delete) another bucket's event when handed its id. Refuse that, up front for the
+        // same all-or-nothing reason as above.
+        validate_event_ids(conn, bucket_id, bucket.bid, &events)?;
 
         let mut stmt = match conn.prepare_cached(
             "

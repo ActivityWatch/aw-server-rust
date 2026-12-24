@@ -227,3 +227,39 @@ fn regression_notepad_escaped_plus_is_valid() {
         result
     );
 }
+
+#[test]
+fn classification_accepts_ordinary_rules_above_cache_budget() {
+    let ds = setup_datastore_with_bucket();
+    let interval = setup_interval();
+    let mut event = aw_models::Event::default();
+    event.data.insert("title".into(), json!("fooabcdefghijbar"));
+    ds.insert_events("testid", &[event]).unwrap();
+    for pattern in [r"foo.{0,300}bar", r"\w{10}", r"\w{0,100}"] {
+        for (code, key, expected) in [
+            (categorize_query(pattern), "$category", json!(["TestCat"])),
+            (tag_query(pattern), "$tags", json!(["testtag"])),
+        ] {
+            let result = aw_query::query(&code, &interval, &ds).unwrap();
+            let events = Vec::<aw_models::Event>::try_from(&result).unwrap();
+            assert_eq!(events.len(), 1, "ordinary rule {pattern}");
+            assert_eq!(events[0].data[key], expected, "ordinary rule {pattern}");
+        }
+    }
+}
+
+#[test]
+fn classification_rejects_oversized_compiled_rules() {
+    let ds = setup_datastore_with_bucket();
+    let interval = setup_interval();
+    for code in [
+        r#"return categorize([], [[["large"], {"type":"regex", "regex":"a{2000000}z"}]]);"#,
+        r#"return tag([], [["large", {"type":"regex", "regex":"a{2000000}z", "ignore_case":true, "select_keys":["title"]}]]);"#,
+    ] {
+        let result = aw_query::query(code, &interval, &ds);
+        assert!(
+            matches!(result, Err(QueryError::RegexCompileError(_))),
+            "oversized rule must report a compilation error: {result:?}"
+        );
+    }
+}

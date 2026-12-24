@@ -78,7 +78,7 @@ use std::time::Instant as CommitInstant;
 /// gated on `cfg!(windows)`, not path shape. A backslash is a legal POSIX
 /// filename character; rewriting it on Linux/macOS would make the probe
 /// target a different file.
-fn sqlite_readonly_uri(path: &str) -> String {
+pub fn sqlite_readonly_uri(path: &str) -> String {
     let encoded = path
         .replace('%', "%25")
         .replace('?', "%3F")

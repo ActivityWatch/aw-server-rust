@@ -100,7 +100,17 @@ pub fn sync_run(
     // creating `{peer_host}/{our_device_id}/sync.db` there breaks the
     // "each device only writes files it owns" invariant (see
     // ActivityWatch/aw-server-rust#682).
-    let ds_localremote = maybe_setup_local_remote(sync_spec.path.as_path(), device_id, mode)?;
+    let ds_localremote = match maybe_setup_local_remote(sync_spec.path.as_path(), device_id, mode) {
+        Ok(ds) => ds,
+        Err(e) => {
+            // Without this, `aw-sync status` keeps showing the last good pass.
+            let e = sync_dir_error(sync_spec.path.as_path(), e.as_ref());
+            report.capture_warnings([e.clone()]);
+            report.finish();
+            crate::report::persist_last_report_warn(&report);
+            return Err(e.into());
+        }
+    };
 
     // Peer discovery: union 3-level (Android / new desktop layout) and
     // 2-level (legacy desktop) walkers so the daemon finds the same peers
@@ -287,6 +297,19 @@ fn maybe_setup_local_remote(
         // on a fresh machine). Do not create `{path}/{device_id}/`.
         fs::create_dir_all(path)?;
         Ok(None)
+    }
+}
+
+/// Says which folder could not be used, and why if it is a link to nowhere: for
+/// that, `create_dir_all` only reports "File exists".
+fn sync_dir_error(path: &Path, err: &dyn Error) -> String {
+    match fs::read_link(path) {
+        Ok(target) if !path.exists() => format!(
+            "can't use the sync folder {}: it is a link to {}, which doesn't exist",
+            path.display(),
+            target.display()
+        ),
+        _ => format!("can't use the sync folder {}: {err}", path.display()),
     }
 }
 
@@ -1412,6 +1435,28 @@ mod pull_only_staging_tests {
         assert!(
             !dir.join("device-local").exists(),
             "pull-only must not create {{peer}}/{{our_device_id}}/"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_folder_that_links_nowhere_is_named_in_the_error() {
+        let dir = temp_dir();
+        let link = dir.join("ActivityWatchSync");
+        let target = dir.join("Dropbox");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = maybe_setup_local_remote(&link, "device-local", SyncMode::Push)
+            .err()
+            .unwrap();
+        let msg = sync_dir_error(&link, err.as_ref());
+        assert!(msg.contains(link.to_str().unwrap()), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "a link to {}, which doesn't exist",
+                target.display()
+            )),
+            "{msg}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

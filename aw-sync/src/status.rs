@@ -9,7 +9,7 @@ use std::io::{self, Write};
 
 use aw_client_rust::blocking::AwClient;
 use aw_models::Bucket;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 use crate::sync::sanitize_hostname;
 use crate::util::{
@@ -219,6 +219,7 @@ fn collect_warnings(
     config_label: &str,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
+    let now = Utc::now();
 
     // When pull is off, say so once at the top (if there are visible peers) instead
     // of emitting a per-peer "not imported locally" warning for every peer.
@@ -351,6 +352,14 @@ fn collect_warnings(
                     ));
                 }
             }
+        }
+        if let Some(newest) = info.newest_event.filter(|t| *t > now + Duration::days(1)) {
+            warnings.push(format!(
+                "{} has an event in the future ({}), probably from a time when that device's clock was wrong — \
+                 only newer events are synced, so its bucket stands still until then (ActivityWatch/aw-server-rust#696)",
+                entry.path.display(),
+                newest.to_rfc3339()
+            ));
         }
         if info.buckets.iter().any(|b| b.id.contains("-synced-from-")) {
             let fix = if entry.kind == SyncEntryKind::OwnStaging {
@@ -560,6 +569,36 @@ mod tests {
             !joined.contains("orphaned"),
             "must not warn about orphan when no 3-level successor exists: {joined}"
         );
+    }
+
+    #[test]
+    fn collect_warnings_names_a_database_with_an_event_in_the_future() {
+        let warnings_for = |newest: DateTime<Utc>| {
+            let entry = SyncDirEntry {
+                path: "/sync/dev/sync.db".into(),
+                db_path: Some("/sync/dev/sync.db".into()),
+                db_size: Some(1),
+                layout: Some(SyncLayout::TwoLevel),
+                kind: SyncEntryKind::OwnStaging,
+                hostname_folder: None,
+                device_id: Some("dev".to_string()),
+                not_visible_to_daemon: None,
+            };
+            let info = DbInspect {
+                hostname: Some("laptop".to_string()),
+                bucket_count: 1,
+                event_count: 1,
+                newest_event: Some(newest),
+                buckets: vec![],
+            };
+            collect_warnings(&[(entry, Some(Ok(info)))], None, &HashSet::new(), false, "")
+        };
+
+        // An AFK event may end a few minutes ahead.
+        assert!(warnings_for(Utc::now() + Duration::hours(1)).is_empty());
+        let warnings = warnings_for(Utc::now() + Duration::days(365));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("in the future"), "{}", warnings[0]);
     }
 
     #[test]

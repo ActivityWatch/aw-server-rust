@@ -21,7 +21,7 @@ use aw_datastore::{Datastore, DatastoreError};
 use aw_models::{Bucket, Event};
 
 use crate::accessmethod::AccessMethod;
-use crate::checkpoint::{self, Checkpoint};
+use crate::checkpoint::{self, Checkpoint, CheckpointedDestination};
 use crate::report::{BucketReport, PeerReport};
 use crate::util::{
     find_remotes_nonlocal_selection, list_remote_dbs, select_remote_dbs_detailed, RemoteDb,
@@ -1515,12 +1515,11 @@ fn sync_one(
         )
     });
     let resume_sync_at = state.resume;
-    // Save before reconciliation too: an older duration edit may advance the
-    // implicit cursor just as an incremental insert does. A failed pass keeps
-    // this cursor until all pages and deferred replacements are durable.
-    if !recovering {
-        state.save(ds_to, &checkpoint_key)?;
-    }
+    // Saves the cursor before the first write, including those of reconciliation: an older
+    // duration edit may advance the implicit cursor just as an incremental insert does. A failed
+    // pass keeps this cursor until all pages and deferred replacements are durable.
+    let checkpointed = CheckpointedDestination::new(ds_to, checkpoint_key, &state, recovering)?;
+    let ds_to: &dyn AccessMethod = &checkpointed;
 
     if let Some(resume_time) = resume_sync_at {
         info!("   + Resuming at {:?}", resume_time);
@@ -1693,7 +1692,7 @@ fn sync_one(
         }
     }
 
-    ds_to.set_sync_state(&checkpoint_key, &serde_json::Value::Null)?;
+    checkpointed.clear()?;
 
     Ok(BucketReport {
         bucket_id: bucket_to.id,

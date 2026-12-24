@@ -22,6 +22,7 @@ struct FaultDestination {
     fail_clear: Cell<bool>,
     fail_save: Cell<bool>,
     event_write_calls: Cell<usize>,
+    state_write_calls: Cell<usize>,
     inexact_point_bound: Cell<bool>,
 }
 
@@ -34,6 +35,7 @@ impl FaultDestination {
             fail_clear: Cell::new(false),
             fail_save: Cell::new(false),
             event_write_calls: Cell::new(0),
+            state_write_calls: Cell::new(0),
             inexact_point_bound: Cell::new(false),
         }
     }
@@ -71,6 +73,7 @@ impl AccessMethod for FaultDestination {
         AccessMethod::get_sync_state(&self.store, key)
     }
     fn set_sync_state(&self, key: &str, value: &Value) -> Result<(), String> {
+        self.state_write_calls.set(self.state_write_calls.get() + 1);
         if value.is_null() && self.fail_clear.replace(false) {
             return Err("injected checkpoint clear failure".into());
         }
@@ -328,6 +331,26 @@ fn checkpoint_clear_failure_replays_updates_without_changing_ids() {
         sync(&source, &dest, &SyncSpec::default()).unwrap();
         assert_same_rows_and_ids(&rows(&dest), &committed);
     }
+}
+
+#[test]
+fn a_pass_with_nothing_to_do_does_not_write_to_the_destination() {
+    // The destination can be a file in a shared folder, transferred again after every change.
+    let source = source();
+    let dest = FaultDestination::new(Datastore::new_in_memory(false));
+    let first = event(timestamp(), Duration::seconds(10), "first");
+    let last = event(
+        timestamp() + Duration::seconds(20),
+        Duration::seconds(5),
+        "last",
+    );
+    write(&source, vec![first, last]);
+    sync(&source, &dest, &SyncSpec::default()).unwrap();
+    assert_eq!(dest.state_write_calls.get(), 2, "one save and one clear");
+    let writes = dest.event_write_calls.get();
+    sync(&source, &dest, &SyncSpec::default()).unwrap();
+    assert_eq!(dest.event_write_calls.get(), writes);
+    assert_eq!(dest.state_write_calls.get(), 2);
 }
 
 #[test]

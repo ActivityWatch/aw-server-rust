@@ -2762,8 +2762,6 @@ mod interval_bound_tests {
         }
     }
 
-    /// A delete that rolls back restores the longest event; a bound computed
-    /// inside that transaction must not survive the rollback.
     /// Watchers write between reads, which must not restart the count of
     /// medium-range reads that leads to computing a bound.
     #[test]
@@ -2793,6 +2791,8 @@ mod interval_bound_tests {
         assert!(read(&ds), "the write reset the hit count");
     }
 
+    /// A delete that rolls back restores the longest event; a bound computed
+    /// inside that transaction must not survive the rollback.
     #[test]
     fn rolled_back_delete_does_not_leave_a_too_small_bound() {
         let conn = Connection::open_in_memory().unwrap();

@@ -262,7 +262,8 @@ pub enum Command {
     DeleteBucket(String),
     GetBucket(String),
     GetBuckets(),
-    InsertEvents(String, Vec<Event>),
+    /// Bucket, events, and whether to acknowledge only after the commit.
+    InsertEvents(String, Vec<Event>, bool),
     FilterEvents(String, Vec<Event>),
     Heartbeat(String, Event, f64),
     GetEvent(String, i64),
@@ -730,7 +731,7 @@ impl DatastoreWorker {
                 Err(e) => Err(e),
             },
             Command::GetBuckets() => Ok(Response::BucketMap(ds.get_buckets())),
-            Command::InsertEvents(bucketname, events) => {
+            Command::InsertEvents(bucketname, events, commit) => {
                 let filtered = self.privacy_engine.filter_events(&bucketname, events);
                 if filtered.is_empty() {
                     return Ok(Response::EventList(vec![]));
@@ -741,7 +742,8 @@ impl DatastoreWorker {
                         self.last_heartbeat.insert(bucketname.to_string(), None); // invalidate last_heartbeat cache
 
                         // Manual timer changes must be durable before the UI confirms them.
-                        self.commit |= ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
+                        self.commit |=
+                            commit || ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
                         Ok(Response::EventList(events))
                     }
                     Err(e) => Err(e),
@@ -1159,7 +1161,23 @@ impl Datastore {
         bucket_id: &str,
         events: &[Event],
     ) -> Result<Vec<Event>, DatastoreError> {
-        let cmd = Command::InsertEvents(bucket_id.to_string(), events.to_vec());
+        let cmd = Command::InsertEvents(bucket_id.to_string(), events.to_vec(), false);
+        match self.request(cmd)? {
+            Response::EventList(events) => Ok(events),
+            _ => panic!("Invalid response"),
+        }
+    }
+
+    /// Inserts events and acknowledges only after their transaction commits.
+    /// Unlike an insert/force_commit pair, a failed commit is returned here:
+    /// a large insert commits in its own batch, so the force_commit that
+    /// follows would commit an empty transaction and succeed.
+    pub fn insert_events_and_commit(
+        &self,
+        bucket_id: &str,
+        events: &[Event],
+    ) -> Result<Vec<Event>, DatastoreError> {
+        let cmd = Command::InsertEvents(bucket_id.to_string(), events.to_vec(), true);
         match self.request(cmd)? {
             Response::EventList(events) => Ok(events),
             _ => panic!("Invalid response"),

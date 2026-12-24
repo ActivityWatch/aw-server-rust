@@ -59,8 +59,10 @@ impl AccessMethod for Datastore {
         Ok(())
     }
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
-        Datastore::insert_events(self, bucket_id, &events[..]).map_err(|e| format!("{e:?}"))?;
-        self.force_commit().map_err(|e| format!("{e:?}"))?;
+        // Not insert_events + force_commit: a large insert commits in its own
+        // batch, and a failed commit there (disk full) would only be logged.
+        Datastore::insert_events_and_commit(self, bucket_id, &events[..])
+            .map_err(|e| format!("{e:?}"))?;
         Ok(())
     }
     fn get_event_count(&self, bucket_id: &str) -> Result<i64, String> {
@@ -122,5 +124,57 @@ impl AccessMethod for AwClient {
             AwClient::delete_event(self, bucket_id, event_id).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "cli"))]
+mod tests {
+    use super::AccessMethod;
+    use aw_datastore::Datastore;
+    use aw_models::{Bucket, Event};
+    use chrono::{Duration, Utc};
+
+    /// A full sync folder: the staging database cannot commit. The push must
+    /// fail instead of reporting the events as sent.
+    #[test]
+    fn insert_events_returns_a_failed_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        let path = path.to_str().unwrap().to_owned();
+        let ds = Datastore::new(path.clone(), false);
+        let bucket: Bucket = serde_json::from_value(serde_json::json!({
+            "id": "bucket-0", "type": "test", "hostname": "device-0", "client": "test"
+        }))
+        .unwrap();
+        AccessMethod::create_bucket(&ds, &bucket).unwrap();
+        ds.close();
+
+        // Every insert succeeds, but its deferred foreign key fails at COMMIT.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_commit AFTER INSERT ON events
+             BEGIN INSERT INTO child VALUES (1); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let ds = Datastore::new(path, false);
+        let start = Utc::now() - Duration::days(1);
+        // More than one batch (100 events): the batch commits on its own.
+        let events: Vec<Event> = (0..150)
+            .map(|i| {
+                Event::new(
+                    start + Duration::seconds(i),
+                    Duration::seconds(1),
+                    Default::default(),
+                )
+            })
+            .collect();
+        let result = AccessMethod::insert_events(&ds, "bucket-0", events);
+        assert!(result.is_err(), "a failed commit was reported as success");
+        assert_eq!(AccessMethod::get_event_count(&ds, "bucket-0").unwrap(), 0);
+        ds.close();
     }
 }

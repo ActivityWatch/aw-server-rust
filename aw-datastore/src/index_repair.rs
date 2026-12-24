@@ -99,12 +99,16 @@ fn problems_besides_unused_pages(conn: &Connection) -> rusqlite::Result<Vec<Stri
     Ok(rows
         .iter()
         .flat_map(|row| row.lines())
-        .filter(|line| {
-            *line != "ok" && !line.starts_with("*** in database") && !line.ends_with(": never used")
-        })
+        .filter(|line| is_other_problem(line))
         .take(20)
         .map(str::to_string)
         .collect())
+}
+
+/// SQLite before 3.42, which a build without `bundled` may use, writes
+/// "Page 5 is never used"; later versions write "Page 5: never used".
+fn is_other_problem(line: &str) -> bool {
+    line != "ok" && !line.starts_with("*** in database") && !line.ends_with(" never used")
 }
 
 /// Page by page, damage included. Reads through SQLite, because committed
@@ -120,5 +124,21 @@ fn copy_database(from: &str, to: &Path) -> Result<(), String> {
         Ok(StepResult::Done) => Ok(()),
         Ok(other) => Err(format!("could not copy the damaged file: {other:?}")),
         Err(e) => Err(format!("could not copy the damaged file: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_other_problem;
+
+    #[test]
+    fn unused_pages_are_no_problem_in_any_sqlite_version() {
+        assert!(!is_other_problem("ok"));
+        assert!(!is_other_problem("*** in database main ***"));
+        assert!(!is_other_problem("Page 5: never used"));
+        assert!(!is_other_problem("Page 5 is never used"));
+        assert!(is_other_problem(
+            "Tree 4 page 4: btreeInitPage() returns error code 11"
+        ));
     }
 }

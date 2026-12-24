@@ -5,11 +5,13 @@ use rocket::State;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use chrono::Duration;
+
 use aw_models::{BucketsExport, Event, TryVec};
 
 use aw_datastore::{Datastore, DatastoreError};
 
-use crate::endpoints::util::{reject_negative_durations, ApiJson};
+use crate::endpoints::util::ApiJson;
 use crate::endpoints::{HttpErrorJson, ServerState};
 
 /// An unstorable event in the export is the client's fault (400); anything
@@ -49,18 +51,28 @@ fn event_identity(
 }
 
 fn import(datastore: &Datastore, import: BucketsExport) -> Result<(), HttpErrorJson> {
-    // Check every bucket before writing any, so a rejected import leaves nothing behind.
-    for bucket in import.buckets.values() {
-        if let Some(events) = &bucket.events {
-            reject_negative_durations(&bucket.id, events.iter())?;
-        }
-    }
     for (_bucketname, mut bucket) in import.buckets {
         // Event ids are unique across all buckets in the datastore, and events are inserted
         // with INSERT OR REPLACE. An exported id (e.g. from another server) could therefore
         // overwrite an unrelated event, so imported events get new ids, except when merging into
         // an existing bucket, where an id may match that bucket's own event (see below).
-        let imported = bucket.events.take().map(|e| e.take_inner());
+        let imported = bucket.events.take().map(|e| {
+            // An event with a negative duration is not a valid time span and corrupts
+            // totals (#602, #239). POST /events refuses it, but refusing a whole backup
+            // over one such event would leave the user with nothing, so leave it out.
+            let mut events = e.take_inner();
+            let before = events.len();
+            events.retain(|event| event.duration >= Duration::zero());
+            let skipped = before - events.len();
+            if skipped > 0 {
+                // Debug-format the client-supplied ID so it cannot inject newlines.
+                warn!(
+                    "Import left out {skipped} event(s) with a negative duration in bucket {:?}",
+                    bucket.id
+                );
+            }
+            events
+        });
         // Attach a stripped clone so create_bucket inserts events in the same
         // datastore request (same SQLite transaction). Splitting create + insert
         // across two requests can persist an empty bucket if insert fails or the

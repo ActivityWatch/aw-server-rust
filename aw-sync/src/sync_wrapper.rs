@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::report::{PeerReport, SyncMode, SyncReport};
-use crate::sync::{sync_run, SyncSpec};
+use crate::sync::{other_folder_warnings, sync_run, OwnIdentity, SyncSpec};
 use aw_client_rust::blocking::AwClient;
 
 pub fn pull_all(client: &AwClient) -> Result<SyncReport, Box<dyn Error>> {
@@ -154,15 +154,25 @@ pub fn push(client: &AwClient) -> Result<SyncReport, Box<dyn Error>> {
 }
 
 pub fn push_with_hostname(client: &AwClient, hostname: &str) -> Result<SyncReport, Box<dyn Error>> {
-    let sync_dir = crate::dirs::get_sync_dir()
-        .map_err(|_| "Could not get sync dir")?
-        .join(hostname);
+    let sync_root = crate::dirs::get_sync_dir().map_err(|_| "Could not get sync dir")?;
+    let sync_dir = sync_root.join(hostname);
 
     let sync_spec = SyncSpec {
-        path: sync_dir,
+        path: sync_dir.clone(),
         path_db: None,
         buckets: None, // Sync all buckets by default
         start: None,
     };
-    sync_run(client, &sync_spec, SyncMode::Push)
+    let mut report = sync_run(client, &sync_spec, SyncMode::Push)?;
+    // `sync_run` only saw this host's folder.
+    match client.get_info() {
+        Ok(info) => report.capture_warnings(other_folder_warnings(
+            client,
+            &sync_root,
+            &sync_dir.join(&info.device_id),
+            &OwnIdentity::new(&info.hostname, &info.device_id),
+        )),
+        Err(e) => warn!("Could not check the other host folders: {e}"),
+    }
+    Ok(report)
 }

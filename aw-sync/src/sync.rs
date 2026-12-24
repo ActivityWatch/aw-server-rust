@@ -210,10 +210,14 @@ pub fn sync_run(
                 return Err(e.into());
             }
         }
-        report.capture_warnings(shared_folder_warning(
+        let written = sync_spec.path.join(device_id);
+        let own = OwnIdentity::new(&info.hostname, device_id);
+        report.capture_warnings(shared_folder_warning(client, ds_local, &own, &written));
+        report.capture_warnings(other_folder_warnings(
             client,
-            ds_local,
-            &sync_spec.path.join(device_id),
+            &sync_spec.path,
+            &written,
+            &own,
         ));
     }
 
@@ -233,69 +237,171 @@ pub fn sync_run(
     Ok(report)
 }
 
-/// Warn when this computer's staging database holds data it did not write.
+/// Who this computer is, for telling its data from that of a clone.
+pub(crate) struct OwnIdentity<'a> {
+    hostname: &'a str,
+    device_id: &'a str,
+    now: DateTime<Utc>,
+}
+
+impl<'a> OwnIdentity<'a> {
+    pub(crate) fn new(hostname: &'a str, device_id: &'a str) -> Self {
+        OwnIdentity {
+            hostname,
+            device_id,
+            now: Utc::now(),
+        }
+    }
+}
+
+/// Warn when a database under this computer's device ID holds data it did not
+/// write.
 ///
 /// Two computers with one device ID (a cloned disk, a copied data directory)
-/// and one host name write into the same database, and neither imports the
-/// other. A single writer only copies what it has, so no event there ends later
-/// than on the server; if one does, someone else wrote it.
+/// each take the other's database for their own, so neither imports the other.
 fn shared_folder_warning(
     local: &dyn AccessMethod,
-    staging: &dyn AccessMethod,
+    db: &dyn AccessMethod,
+    own: &OwnIdentity,
     folder: &Path,
 ) -> Option<String> {
-    match buckets_written_by_others(local, staging) {
+    match buckets_written_by_others(local, db, own) {
         Ok(others) if others.is_empty() => None,
         Ok(others) => Some(format!(
-            "{} holds newer data than this computer has ({}). If another \
-             computer uses this folder, the two share a device ID (a cloned disk \
-             or a copied data directory) and never import each other. On one of \
-             them, delete the device_id file in aw-server-rust's data directory \
-             and restart ActivityWatch. Then delete the folder; the next sync \
-             rebuilds it.",
+            "{} holds data that this computer does not have ({}). If another \
+             computer syncs here, the two share a device ID (a cloned disk or a \
+             copied data directory) and never import each other. On one of them, \
+             delete the device_id file in aw-server-rust's data directory and \
+             restart ActivityWatch. Then delete every folder named {} in the sync \
+             folder; the next sync on each computer rebuilds its own.",
             folder.display(),
             others.join(", "),
+            own.device_id,
         )),
         Err(e) => {
-            warn!("Could not check whether the sync folder is shared: {e}");
+            warn!("Could not check whether another computer writes to the sync folder: {e}");
             None
         }
     }
 }
 
+/// [`shared_folder_warning`] for the other folders with this device ID.
+///
+/// `aw-sync sync` writes `{sync_root}/{hostname}/{device_id}/`, the daemon
+/// `{sync_root}/{device_id}/`, so clones need not share a folder. Neither does
+/// one computer that was renamed or uses both commands; its other folders hold
+/// nothing that its server lacks.
+pub(crate) fn other_folder_warnings(
+    local: &dyn AccessMethod,
+    sync_root: &Path,
+    written: &Path,
+    own: &OwnIdentity,
+) -> Vec<String> {
+    let mut folders: Vec<PathBuf> = match list_remote_dbs(sync_root) {
+        Ok(dbs) => dbs
+            .into_iter()
+            .filter(|db| db.device_id == own.device_id)
+            .filter_map(|db| db.path.parent().map(Path::to_path_buf))
+            .collect(),
+        Err(e) => {
+            warn!("Could not look for other folders with this device ID: {e}");
+            return Vec::new();
+        }
+    };
+    folders.push(sync_root.join(own.device_id));
+    folders.sort_unstable();
+    folders.dedup();
+
+    let mut warnings = Vec::new();
+    for folder in folders.iter().filter(|folder| *folder != written) {
+        let Some(path) = ["sync.db", "test.db"]
+            .iter()
+            .map(|name| folder.join(name))
+            .find(|path| path.is_file())
+        else {
+            continue;
+        };
+        match open_peer_datastore(&path) {
+            Ok(OpenedPeer::Ready(db)) => {
+                warnings.extend(shared_folder_warning(local, &db, own, folder));
+                db.close();
+            }
+            Ok(OpenedPeer::Incompatible(_)) => {}
+            Err(e) => warn!("Could not check {}: {e}", path.display()),
+        }
+    }
+    warnings
+}
+
 fn buckets_written_by_others(
     local: &dyn AccessMethod,
-    staging: &dyn AccessMethod,
+    db: &dyn AccessMethod,
+    own: &OwnIdentity,
 ) -> Result<Vec<String>, String> {
     // Ends, not starts: a `--start-date` push clips the start forward.
     let newest_end = |ds: &dyn AccessMethod, id: &str| {
         ds.get_events(id, None, None, Some(1))
             .map(|events| events.first().map(|e| e.timestamp + e.duration))
     };
-    let staged = staging.get_buckets()?;
+    let staged = db.get_buckets()?;
     let local_buckets = local.get_buckets()?;
     let mut others = Vec::new();
-    // A bucket deleted here stays in staging, so only shared ones are compared.
-    for id in staged.keys().filter(|id| local_buckets.contains_key(*id)) {
-        // Staging is read first: the server only moves ahead meanwhile.
-        let Some(staged_end) = newest_end(staging, id)? else {
+    for bucket in staged.values().filter(|b| !is_synced_bucket(b)) {
+        // The database is read first: the server only moves ahead meanwhile.
+        let Some(staged_end) = newest_end(db, &bucket.id)? else {
             continue;
         };
-        // The margin absorbs durations rounded on their way through JSON.
-        let covered =
-            newest_end(local, id)?.is_some_and(|end| staged_end <= end + Duration::seconds(1));
-        if !covered {
-            others.push(id.clone());
+        let foreign = if local_buckets.contains_key(&bucket.id) {
+            // A single writer only copies what it has, so it never ends later
+            // than the server. The margin absorbs durations rounded in JSON.
+            !newest_end(local, &bucket.id)?
+                .is_some_and(|end| staged_end <= end + Duration::seconds(1))
+        } else {
+            recorded_beside_this_computer(bucket, staged_end, &local_buckets, own)
+        };
+        if foreign {
+            others.push(bucket.id.clone());
         }
     }
     others.sort_unstable();
     Ok(others)
 }
 
+/// Whether a bucket that the server lacks was recorded by another computer.
+///
+/// It may also be this computer's own: a deleted bucket stays in the database
+/// for good, under an older host name if the computer was renamed. But a
+/// computer records its windows and AFK status under one name at a time, so
+/// another name that was still in use after this one appeared is another
+/// computer. Only the last day counts, so that no warning stays forever.
+fn recorded_beside_this_computer(
+    bucket: &Bucket,
+    end: DateTime<Utc>,
+    local_buckets: &HashMap<String, Bucket>,
+    own: &OwnIdentity,
+) -> bool {
+    // Pushed buckets carry a sanitized host name, or the device ID when the
+    // source had none.
+    let own_names = [own.hostname, own.device_id, "unknown"].map(sanitize_hostname);
+    matches!(bucket._type.as_str(), "currentwindow" | "afkstatus")
+        && !own_names.contains(&sanitize_hostname(&bucket.hostname))
+        && end > own.now - Duration::days(1)
+        && local_buckets.values().any(|b| {
+            b._type == bucket._type
+                && b.hostname == own.hostname
+                && !is_synced_bucket(b)
+                && b.created.is_some_and(|created| created < end)
+        })
+}
+
 #[cfg(test)]
 mod shared_folder_tests {
     use super::*;
     use aw_models::BucketMetadata;
+
+    fn at(hour: u32) -> DateTime<Utc> {
+        format!("2026-01-01T{hour:02}:00:00Z").parse().unwrap()
+    }
 
     /// A server with one window bucket, holding an event at each given hour.
     fn computer(host: &str, hours: &[u32]) -> Datastore {
@@ -306,7 +412,7 @@ mod shared_folder_tests {
             _type: "currentwindow".to_string(),
             client: "aw-watcher-window".to_string(),
             hostname: host.to_string(),
-            created: None,
+            created: hours.first().map(|hour| at(*hour)),
             data: serde_json::Map::new(),
             metadata: BucketMetadata::default(),
             events: None,
@@ -321,7 +427,7 @@ mod shared_folder_tests {
 
     fn record(ds: &Datastore, host: &str, hour: u32) {
         let event: Event = serde_json::from_value(serde_json::json!({
-            "timestamp": format!("2026-01-01T{hour:02}:00:00Z"),
+            "timestamp": at(hour),
             "duration": 60.0,
             "data": {"hour": hour},
         }))
@@ -333,8 +439,16 @@ mod shared_folder_tests {
         sync_datastores(from, staging, true, Some("device"), &SyncSpec::default()).unwrap();
     }
 
-    fn warning(local: &Datastore, staging: &Datastore) -> Option<String> {
-        shared_folder_warning(local, staging, Path::new("sync/device"))
+    fn own(hostname: &str) -> OwnIdentity<'_> {
+        OwnIdentity {
+            hostname,
+            device_id: "device",
+            now: at(12),
+        }
+    }
+
+    fn warning(local: &Datastore, staging: &Datastore, host: &str) -> Option<String> {
+        shared_folder_warning(local, staging, &own(host), Path::new("sync/device"))
     }
 
     #[test]
@@ -343,10 +457,10 @@ mod shared_folder_tests {
         let copy = computer("fedora", &[9, 11]);
         let staging = Datastore::new_in_memory(false);
         push(&original, &staging);
-        assert_eq!(warning(&original, &staging), None);
+        assert_eq!(warning(&original, &staging, "fedora"), None);
 
         push(&copy, &staging);
-        let warned = warning(&original, &staging).unwrap();
+        let warned = warning(&original, &staging, "fedora").unwrap();
         assert!(warned.contains("aw-watcher-window_fedora"), "{warned}");
     }
 
@@ -360,17 +474,76 @@ mod shared_folder_tests {
             ..SyncSpec::default()
         };
         sync_datastores(&alone, &staging, true, Some("device"), &spec).unwrap();
-        assert_eq!(warning(&alone, &staging), None);
+        assert_eq!(warning(&alone, &staging, "laptop"), None);
         // The server moves ahead of staging between pushes.
         record(&alone, "laptop", 10);
-        assert_eq!(warning(&alone, &staging), None);
+        assert_eq!(warning(&alone, &staging, "laptop"), None);
+    }
+
+    #[test]
+    fn warns_when_a_renamed_copy_writes_into_the_folder() {
+        let (laptop, desktop) = (computer("laptop", &[9]), computer("desktop", &[10]));
+        let staging = Datastore::new_in_memory(false);
+        push(&laptop, &staging);
+        push(&desktop, &staging);
+        let warned = warning(&laptop, &staging, "laptop").unwrap();
+        assert!(warned.contains("(aw-watcher-window_desktop)"), "{warned}");
+
+        // Not for good: the other computer may be gone.
+        let mut later = own("laptop");
+        later.now = at(12) + Duration::days(1);
+        assert_eq!(
+            shared_folder_warning(&laptop, &staging, &later, Path::new("sync/device")),
+            None
+        );
     }
 
     #[test]
     fn a_bucket_deleted_on_the_server_does_not_warn() {
+        // Renamed at 10, then the bucket with the old name was deleted.
         let staging = Datastore::new_in_memory(false);
         push(&computer("old-name", &[9]), &staging);
-        assert_eq!(warning(&computer("new-name", &[9]), &staging), None);
+        let renamed = computer("new-name", &[10]);
+        assert_eq!(warning(&renamed, &staging, "new-name"), None);
+    }
+
+    /// Push `from` into `{folder}/device/sync.db`.
+    fn push_to(from: &Datastore, folder: &Path) {
+        let path = folder.join("device");
+        fs::create_dir_all(&path).unwrap();
+        let staging = create_datastore(&path.join("sync.db")).unwrap();
+        push(from, &staging);
+        staging.close();
+    }
+
+    #[test]
+    fn warns_about_a_copy_in_another_host_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (laptop, desktop) = (computer("laptop", &[9]), computer("desktop", &[10]));
+        push_to(&laptop, &root.join("laptop"));
+        push_to(&desktop, &root.join("desktop"));
+
+        let written = root.join("laptop").join("device");
+        let warned = other_folder_warnings(&laptop, root, &written, &own("laptop"));
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("aw-watcher-window_desktop"));
+        assert!(warned[0].contains(&*root.join("desktop").join("device").to_string_lossy()));
+    }
+
+    #[test]
+    fn other_folders_of_a_renamed_computer_do_not_warn() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let renamed = computer("old-name", &[9]);
+        push_to(&renamed, &root.join("old-name"));
+        // The daemon writes without a host folder.
+        push_to(&renamed, root);
+        record(&renamed, "old-name", 10);
+
+        let written = root.join("new-name").join("device");
+        let warned = other_folder_warnings(&renamed, root, &written, &own("new-name"));
+        assert!(warned.is_empty(), "{warned:?}");
     }
 }
 

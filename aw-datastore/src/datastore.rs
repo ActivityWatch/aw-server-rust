@@ -798,38 +798,63 @@ impl DatastoreInstance {
         }
     }
 
+    pub fn validate_event_times(&self, events: &[Event]) -> Result<(), DatastoreError> {
+        for event in events {
+            event_nanos(event)?;
+        }
+        Ok(())
+    }
+
+    pub fn bucket_exists(
+        &self,
+        conn: &Connection,
+        bucket_id: &str,
+    ) -> Result<bool, DatastoreError> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM buckets WHERE name = ?1)",
+            [bucket_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| DatastoreError::InternalError(format!("Failed to look up bucket: {err}")))
+    }
+
     pub fn create_bucket(
         &mut self,
         conn: &Connection,
         mut bucket: Bucket,
     ) -> Result<(), DatastoreError> {
+        // Reject unstorable events before the bucket row is written, so an
+        // import with a bad event doesn't leave an empty bucket behind.
+        // Taking them out also keeps them out of the bucket cache.
+        let events = bucket
+            .events
+            .take()
+            .map(|events| events.take_inner())
+            .unwrap_or_default();
+        self.create_bucket_with_events(conn, bucket, events)
+    }
+
+    pub fn create_bucket_with_events(
+        &mut self,
+        conn: &Connection,
+        mut bucket: Bucket,
+        events: Vec<Event>,
+    ) -> Result<(), DatastoreError> {
         bucket.created = match bucket.created {
             Some(created) => Some(created),
             None => Some(Utc::now()),
         };
-        // Reject unstorable events before the bucket row is written, so an
-        // import with a bad event doesn't leave an empty bucket behind.
-        // Taking them out also keeps them out of the bucket cache.
-        let events = bucket.events.take().map(|events| events.take_inner());
-        if let Some(events) = &events {
-            for event in events {
+        bucket.events = None;
+        if !events.is_empty() {
+            for event in &events {
                 event_nanos(event)?;
             }
             // A retry must report the existing bucket before treating its event IDs
             // as foreign to a new bucket. Read SQLite rather than the bucket cache.
-            let exists: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM buckets WHERE name = ?1)",
-                    [&bucket.id],
-                    |row| row.get(0),
-                )
-                .map_err(|err| {
-                    DatastoreError::InternalError(format!("Failed to look up bucket: {err}"))
-                })?;
-            if exists {
+            if self.bucket_exists(conn, &bucket.id)? {
                 return Err(DatastoreError::BucketAlreadyExists(bucket.id));
             }
-            validate_event_ids(conn, &bucket.id, None, events)?;
+            validate_event_ids(conn, &bucket.id, None, &events)?;
         }
         let mut stmt = match conn.prepare_cached(
             "
@@ -862,7 +887,7 @@ impl DatastoreInstance {
                 // Cache bucket
                 self.buckets_cache.insert(bucket.id.clone(), bucket.clone());
                 // Insert events
-                if let Some(events) = events {
+                if !events.is_empty() {
                     self.insert_events(conn, &bucket.id, events)?;
                 }
                 Ok(())

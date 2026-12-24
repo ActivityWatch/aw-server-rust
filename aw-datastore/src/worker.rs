@@ -245,6 +245,7 @@ pub enum Response {
     Count(i64),
     KeyValue(String),
     KeyValues(HashMap<String, String>),
+    CreateBucketConflict(Bucket, Vec<Event>),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -259,6 +260,7 @@ pub enum Command {
         File,
     ),
     CreateBucket(Bucket),
+    CreateBucketWithEvents(Bucket, Vec<Event>),
     DeleteBucket(String),
     GetBucket(String),
     GetBuckets(),
@@ -713,6 +715,24 @@ impl DatastoreWorker {
                     Err(e) => Err(e),
                 }
             }
+            Command::CreateBucketWithEvents(bucket, events) => {
+                ds.validate_event_times(&events)?;
+                if ds.bucket_exists(tx, &bucket.id)? {
+                    return Ok(Response::CreateBucketConflict(bucket, events));
+                }
+                let filtered = if events.is_empty() {
+                    events
+                } else {
+                    self.privacy_engine.filter_events(&bucket.id, events)
+                };
+                match ds.create_bucket_with_events(tx, bucket, filtered) {
+                    Ok(_) => {
+                        self.commit = true;
+                        Ok(Response::Empty())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Command::DeleteBucket(bucketname) => {
                 // A bucket re-created under this id must not merge into the
                 // deleted bucket's cached last event.
@@ -1090,6 +1110,24 @@ impl Datastore {
     pub fn create_bucket(&self, bucket: &Bucket) -> Result<(), DatastoreError> {
         let cmd = Command::CreateBucket(bucket.clone());
         _unwrap_empty_response(self.request(cmd)?)
+    }
+
+    /// Create a bucket with attached events without cloning them.
+    /// Returns `Ok(None)` if the bucket was created, or `Ok(Some((bucket, events)))`
+    /// with the untouched inputs if the bucket already exists.
+    pub fn create_bucket_with_events(
+        &self,
+        bucket: Bucket,
+        events: Vec<Event>,
+    ) -> Result<Option<(Bucket, Vec<Event>)>, DatastoreError> {
+        let cmd = Command::CreateBucketWithEvents(bucket, events);
+        match self.request(cmd)? {
+            Response::Empty() => Ok(None),
+            Response::CreateBucketConflict(bucket, events) => Ok(Some((bucket, events))),
+            e => Err(DatastoreError::InternalError(format!(
+                "Invalid response: {e:?}"
+            ))),
+        }
     }
 
     pub fn delete_bucket(&self, bucket_id: &str) -> Result<(), DatastoreError> {

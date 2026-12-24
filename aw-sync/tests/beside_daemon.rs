@@ -6,6 +6,8 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 fn aw_sync(home: &Path, port: u16, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_aw-sync"));
@@ -14,6 +16,7 @@ fn aw_sync(home: &Path, port: u16, args: &[&str]) -> Command {
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("LOG_LEVEL", "info")
         .env_remove("AW_PROFILE")
         .env_remove("AW_SYNC_DIR")
         .args(["--port", &port.to_string()])
@@ -51,8 +54,15 @@ fn status_works_while_the_daemon_runs() {
     );
     // It writes this line once it holds the lock. If it exits instead, its output ends.
     let mut log = BufReader::new(daemon.0.stdout.take().unwrap()).lines();
-    assert!(
-        log.any(|line| line.unwrap().contains("Starting daemon")),
+    let (sender, started) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(log.any(|line| line.unwrap().contains("Starting daemon")));
+        // Keep reading, so that the daemon can go on writing.
+        log.for_each(drop);
+    });
+    assert_eq!(
+        started.recv_timeout(Duration::from_secs(60)),
+        Ok(true),
         "the daemon didn't start"
     );
 

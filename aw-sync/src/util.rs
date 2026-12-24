@@ -973,7 +973,8 @@ fn remote_db_to_entry(
         Some("own device_id, excluded from pull".to_string())
     } else if !selected_paths.contains(&db.path) {
         Some(format!(
-            "duplicate device_id {}; pull keeps the largest db only (ActivityWatch/aw-server-rust#683)",
+            "duplicate device_id {}; pull takes one db per device: sync.db before other files \
+             in its folder, then the largest (ActivityWatch/aw-server-rust#683)",
             db.device_id
         ))
     } else {
@@ -1588,6 +1589,7 @@ mod scan_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn inspect_sync_db_reads_hostname_and_newest_event() {
         let root = temp_sync_dir();

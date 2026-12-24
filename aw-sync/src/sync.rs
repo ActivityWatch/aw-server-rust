@@ -303,13 +303,25 @@ fn maybe_setup_local_remote(
 /// Says which folder could not be used, and why if it is a link to nowhere: for
 /// that, `create_dir_all` only reports "File exists".
 fn sync_dir_error(path: &Path, err: &dyn Error) -> String {
-    match fs::read_link(path) {
-        Ok(target) if !path.exists() => format!(
-            "can't use the sync folder {}: it is a link to {}, which doesn't exist",
-            path.display(),
-            target.display()
-        ),
-        _ => format!("can't use the sync folder {}: {err}", path.display()),
+    // A push gets `<sync folder>/<hostname>`, so the link may be further up.
+    let broken = path
+        .ancestors()
+        .filter(|p| !p.exists())
+        .find_map(|p| fs::read_link(p).ok().map(|target| (p, target)));
+    match broken {
+        Some((link, target)) => {
+            let subject = if link == path {
+                "it".to_string()
+            } else {
+                link.display().to_string()
+            };
+            format!(
+                "can't use the sync folder {}: {subject} is a link to {}, which doesn't exist",
+                path.display(),
+                target.display()
+            )
+        }
+        None => format!("can't use the sync folder {}: {err}", path.display()),
     }
 }
 
@@ -1454,6 +1466,20 @@ mod pull_only_staging_tests {
         assert!(
             msg.contains(&format!(
                 "a link to {}, which doesn't exist",
+                target.display()
+            )),
+            "{msg}"
+        );
+        // What a push passes: a host folder below the broken link.
+        let host = link.join("host");
+        let err = maybe_setup_local_remote(&host, "device-local", SyncMode::Push)
+            .err()
+            .unwrap();
+        let msg = sync_dir_error(&host, err.as_ref());
+        assert!(
+            msg.contains(&format!(
+                "{} is a link to {}, which doesn't exist",
+                link.display(),
                 target.display()
             )),
             "{msg}"

@@ -838,4 +838,156 @@ mod tests {
         }
         assert!(env.contains_key("events"));
     }
+
+    /// Randomized differential test: generated programs reuse a few variables
+    /// across lists, dicts, nested calls, `if`/`elif`/`else`, aliases and
+    /// `return`. The marked program must return the same value or the same
+    /// error as an unmarked run of the identical (cloned) AST, so dict
+    /// iteration order is the same on both sides.
+    #[test]
+    fn last_use_moves_match_unmarked_on_random_programs() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self, n: u64) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 % n
+            }
+        }
+        fn var(r: &mut Rng) -> String {
+            // Mostly event lists, so calls succeed; `undef` exercises the error path.
+            [
+                "v0",
+                "v0",
+                "v1",
+                "v2",
+                "e",
+                "e",
+                "RETURN",
+                "TIMEINTERVAL",
+                "undef",
+            ][r.next(9) as usize]
+                .into()
+        }
+        fn expr(r: &mut Rng, depth: u32) -> String {
+            let n = if depth == 0 { 4 } else { 13 };
+            let d = depth.saturating_sub(1);
+            match r.next(n) {
+                0 | 1 => var(r),
+                2 => "[1]".into(),
+                3 => "\"s\"".into(),
+                4 => format!("[{}, {}]", expr(r, d), expr(r, d)),
+                5 => format!(
+                    "{{\"a\": {}, \"b\": {}, \"c\": {}}}",
+                    expr(r, d),
+                    expr(r, d),
+                    expr(r, d)
+                ),
+                6 | 7 => format!("{} + {}", expr(r, d), expr(r, d)),
+                8 => format!("flood({})", expr(r, d)),
+                9 => format!("merge_events_by_keys({}, [\"app\"])", expr(r, d)),
+                10 => format!("m({}, [\"app\"])", expr(r, d)),
+                11 => format!("sum_durations({})", expr(r, d)),
+                _ => "query_bucket(\"b\")".into(),
+            }
+        }
+        fn stmt(r: &mut Rng, depth: u32) -> String {
+            let n = if depth == 0 { 4 } else { 6 };
+            match r.next(n) {
+                0 | 1 => format!(
+                    "{} = {};",
+                    ["v0", "v1", "v2", "e"][r.next(4) as usize],
+                    expr(r, 2)
+                ),
+                2 => format!("return {};", expr(r, 2)),
+                3 => format!("RETURN = {};", expr(r, 2)),
+                4 => "m = merge_events_by_keys;".into(),
+                _ => {
+                    let mut s = format!(
+                        "if {} == {} {{ {} }}",
+                        expr(r, 1),
+                        expr(r, 1),
+                        block(r, depth - 1)
+                    );
+                    if r.next(2) == 0 {
+                        s += &format!(
+                            " elif {} == {} {{ {} }}",
+                            expr(r, 1),
+                            expr(r, 1),
+                            block(r, depth - 1)
+                        );
+                    }
+                    if r.next(2) == 0 {
+                        s += &format!(" else {{ {} }}", block(r, depth - 1));
+                    }
+                    s
+                }
+            }
+        }
+        fn block(r: &mut Rng, depth: u32) -> String {
+            (0..1 + r.next(3))
+                .map(|_| stmt(r, depth))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        let ds = Datastore::new_in_memory(false);
+        let bucket = aw_models::Bucket {
+            bid: None,
+            id: "b".to_string(),
+            _type: "t".to_string(),
+            client: "c".to_string(),
+            hostname: "h".to_string(),
+            created: Some(chrono::Utc::now()),
+            data: serde_json::Map::new(),
+            metadata: aw_models::BucketMetadata::default(),
+            events: None,
+            last_updated: None,
+        };
+        ds.create_bucket(&bucket).unwrap();
+        let mut e1 = aw_models::Event {
+            timestamp: "2000-01-01T01:00:00Z".parse().unwrap(),
+            duration: chrono::Duration::seconds(5),
+            ..Default::default()
+        };
+        e1.data.insert("app".into(), serde_json::json!("firefox"));
+        let mut e2 = e1.clone();
+        e2.timestamp = "2000-01-01T01:00:10Z".parse().unwrap();
+        ds.insert_events("b", &[e1, e2]).unwrap();
+        let ti =
+            TimeInterval::new_from_string("2000-01-01T00:00:00Z/2000-01-02T00:00:00Z").unwrap();
+
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut ok, mut err) = (0, 0);
+        for _ in 0..5000 {
+            let code = format!(
+                "e = query_bucket(\"b\"); v0 = e; v1 = [1]; v2 = e; RETURN = e; \
+                 m = merge_events_by_keys; {} {}",
+                block(&mut rng, 2),
+                block(&mut rng, 2)
+            );
+            let prog = crate::parser::parse(crate::lexer::Lexer::new(&code)).unwrap();
+            let plain_stmts = prog.stmts.clone();
+            let marked = interpret_prog(prog, &ti, &ds, None).map_err(|e| format!("{e:?}"));
+            let mut env = init_env(&ti);
+            let plain = plain_stmts
+                .into_iter()
+                .try_for_each(|s| interpret_expr(&mut env, &ds, s, None).map(|_| ()))
+                .and_then(|()| env.remove("RETURN").ok_or(QueryError::EmptyQuery()))
+                .map_err(|e| format!("{e:?}"));
+            match (&marked, &plain) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "value mismatch for:\n{code}"),
+                (Err(a), Err(b)) => assert_eq!(a, b, "error mismatch for:\n{code}"),
+                _ => panic!("outcome mismatch for:\n{code}\nmarked: {marked:?}\nplain: {plain:?}"),
+            }
+            if marked.is_ok() {
+                ok += 1;
+            } else {
+                err += 1;
+            }
+        }
+        // Keep the generator honest: both outcomes must be well represented.
+        assert!(ok > 400 && err > 400, "ok={ok} err={err}");
+    }
 }

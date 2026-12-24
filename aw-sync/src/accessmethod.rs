@@ -61,7 +61,7 @@ impl AccessMethod for Datastore {
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
         // Not insert_events + force_commit: a large insert commits in its own
         // batch, and a failed commit there (disk full) would only be logged.
-        Datastore::insert_events_and_commit(self, bucket_id, &events[..])
+        Datastore::insert_events_with_commit(self, bucket_id, &events[..], true)
             .map_err(|e| format!("{e:?}"))?;
         Ok(())
     }

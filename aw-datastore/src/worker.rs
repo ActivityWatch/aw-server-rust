@@ -1161,23 +1161,20 @@ impl Datastore {
         bucket_id: &str,
         events: &[Event],
     ) -> Result<Vec<Event>, DatastoreError> {
-        let cmd = Command::InsertEvents(bucket_id.to_string(), events.to_vec(), false);
-        match self.request(cmd)? {
-            Response::EventList(events) => Ok(events),
-            _ => panic!("Invalid response"),
-        }
+        self.insert_events_with_commit(bucket_id, events, false)
     }
 
-    /// Inserts events and acknowledges only after their transaction commits.
-    /// Unlike an insert/force_commit pair, a failed commit is returned here:
-    /// a large insert commits in its own batch, so the force_commit that
-    /// follows would commit an empty transaction and succeed.
-    pub fn insert_events_and_commit(
+    /// Like [`Self::insert_events`], optionally awaiting this write's own commit.
+    /// With `commit`, a failed commit is returned here. An insert/force_commit
+    /// pair cannot report it: an insert of more than 100 events commits in its
+    /// own batch, so the force_commit that follows commits an empty transaction.
+    pub fn insert_events_with_commit(
         &self,
         bucket_id: &str,
         events: &[Event],
+        commit: bool,
     ) -> Result<Vec<Event>, DatastoreError> {
-        let cmd = Command::InsertEvents(bucket_id.to_string(), events.to_vec(), true);
+        let cmd = Command::InsertEvents(bucket_id.to_string(), events.to_vec(), commit);
         match self.request(cmd)? {
             Response::EventList(events) => Ok(events),
             _ => panic!("Invalid response"),

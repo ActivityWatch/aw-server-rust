@@ -73,6 +73,21 @@ pub struct BucketReport {
     pub bucket_id: String,
     pub events_new: i64,
     pub resumed_at: Option<DateTime<Utc>>,
+    /// Set when this bucket's sync failed while the rest of the pass went on,
+    /// so a partial failure is not reported as a clean import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl BucketReport {
+    pub fn failed(bucket_id: String, error: String) -> Self {
+        Self {
+            bucket_id,
+            events_new: 0,
+            resumed_at: None,
+            error: Some(error),
+        }
+    }
 }
 
 impl SyncReport {
@@ -131,6 +146,18 @@ impl SyncReport {
     pub fn record_pull_failure(&mut self, host: &str, err: impl fmt::Display) {
         self.warnings
             .push(format!("pull from {host} failed: {err}"));
+    }
+
+    /// Turn per-bucket failures of an otherwise successful pass into report
+    /// warnings: `sync_datastores` keeps going past one bad bucket, so without
+    /// this the peer shows as `imported` with `0 failed`.
+    pub fn record_bucket_failures(&mut self, host: &str, buckets: &[BucketReport]) {
+        for b in buckets {
+            if let Some(err) = &b.error {
+                self.warnings
+                    .push(format!("{host}: bucket {} failed: {err}", b.bucket_id));
+            }
+        }
     }
 
     pub fn events_new(&self) -> i64 {
@@ -429,6 +456,7 @@ mod tests {
                 bucket_id: "aw-watcher-window".into(),
                 events_new: 10,
                 resumed_at: None,
+                error: None,
             }],
         ));
         report.peers.push(PeerReport {
@@ -444,6 +472,7 @@ mod tests {
             bucket_id: "aw-watcher-afk".into(),
             events_new: 3,
             resumed_at: None,
+            error: None,
         });
         report.finish();
 
@@ -626,6 +655,7 @@ mod tests {
                 bucket_id: "aw-watcher-window".into(),
                 events_new: 7,
                 resumed_at: None,
+                error: None,
             }],
         ));
         report.record_pull_failure("host-b", "no db found");

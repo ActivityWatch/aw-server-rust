@@ -201,7 +201,10 @@ pub fn sync_run(
     if let Some(ds_local) = &ds_localremote {
         info!("Pushing...");
         match sync_datastores(client, ds_local, true, Some(device_id), sync_spec) {
-            Ok(buckets) => report.pushed = buckets,
+            Ok(buckets) => {
+                report.record_bucket_failures("push", &buckets);
+                report.pushed = buckets;
+            }
             Err(e) => {
                 report.record_push_failure(&e);
                 report.finish();
@@ -511,6 +514,7 @@ fn pull_from_remotes(
             Ok(buckets) => {
                 succeeded += 1;
                 if record_peers {
+                    report.record_bucket_failures(&db.hostname, &buckets);
                     report.peers.push(PeerReport::imported(
                         db.device_id.clone(),
                         db.hostname.clone(),
@@ -911,6 +915,7 @@ pub fn sync_datastores(
             Ok(b) => b,
             Err(e) => {
                 warn!(" ! Skipping bucket '{}': {}", bucket_id, e);
+                buckets.push(BucketReport::failed(bucket_id, e.clone()));
                 last_err = Some(e);
                 continue;
             }
@@ -925,6 +930,7 @@ pub fn sync_datastores(
                     " ! Skipping sync for bucket '{bucket_id}': {e}. \
                      Destination may already contain a partial write; next pass resumes from dest newest"
                 );
+                buckets.push(BucketReport::failed(bucket_id, e.clone()));
                 last_err = Some(e);
             }
         }
@@ -1374,6 +1380,7 @@ fn sync_one(
         bucket_id: bucket_to.id,
         events_new: new_events_count,
         resumed_at: resume_sync_at,
+        error: None,
     })
 }
 
@@ -2106,6 +2113,45 @@ mod peer_isolation_tests {
         );
         broken.close();
         healthy.close();
+        dest.close();
+    }
+
+    /// One bucket failing while its sibling imports must not look like a clean
+    /// import: the peer stays `imported` (the sibling did), but the failed bucket
+    /// is on the report so `status` and the daemon log line show it
+    /// (ActivityWatch/aw-server-rust#875 item 13).
+    #[test]
+    fn per_bucket_failure_is_reported_as_a_warning() {
+        let src = Datastore::new_in_memory(false);
+        src.create_bucket(&bucket("aw-watcher-window", "host-ok"))
+            .unwrap();
+        // A punctuation-only hostname sanitizes to the unknown sentinel, which a
+        // pull refuses per bucket.
+        src.create_bucket(&bucket("aw-watcher-afk", "???")).unwrap();
+        let dest = Datastore::new_in_memory(false);
+
+        let db = peer_db("dev-a", "host-ok", PathBuf::from("/nonexistent-a.db"));
+        let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = vec![(&db, &src)];
+        let mut report = dummy_report();
+        pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report, true)
+            .expect("one bucket failing must stay Ok");
+
+        assert!(
+            dest.get_buckets()
+                .unwrap()
+                .contains_key("aw-watcher-window-synced-from-host-ok"),
+            "the healthy bucket still imports"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("host-ok") && w.contains("aw-watcher-afk failed")),
+            "the failed bucket must be on the report, got: {:?}",
+            report.warnings
+        );
+        assert!(report.summary_message().contains("aw-watcher-afk failed"));
+        src.close();
         dest.close();
     }
 

@@ -54,13 +54,15 @@ impl AccessMethod for Datastore {
         Datastore::get_events(self, bucket_id, start, end, limit).map_err(|e| format!("{e:?}"))
     }
     fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String> {
-        Datastore::heartbeat(self, bucket_id, event, duration).map_err(|e| format!("{e:?}"))?;
-        self.force_commit().map_err(|e| format!("{e:?}"))?;
+        Datastore::heartbeat_with_commit(self, bucket_id, event, duration, true)
+            .map_err(|e| format!("{e:?}"))?;
         Ok(())
     }
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
         // Not insert_events + force_commit: a large insert commits in its own
         // batch, and a failed commit there (disk full) would only be logged.
+        // The same holds for heartbeat and delete when the batch's commit
+        // interval runs out right after them.
         Datastore::insert_events_with_commit(self, bucket_id, &events[..], true)
             .map_err(|e| format!("{e:?}"))?;
         Ok(())
@@ -69,8 +71,8 @@ impl AccessMethod for Datastore {
         Datastore::get_event_count(self, bucket_id, None, None).map_err(|e| format!("{e:?}"))
     }
     fn delete_events_by_id(&self, bucket_id: &str, event_ids: Vec<i64>) -> Result<(), String> {
-        Datastore::delete_events_by_id(self, bucket_id, event_ids).map_err(|e| format!("{e:?}"))?;
-        self.force_commit().map_err(|e| format!("{e:?}"))?;
+        Datastore::delete_events_by_id_with_commit(self, bucket_id, event_ids, true)
+            .map_err(|e| format!("{e:?}"))?;
         Ok(())
     }
 }

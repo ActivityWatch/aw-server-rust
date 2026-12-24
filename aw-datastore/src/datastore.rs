@@ -929,7 +929,10 @@ impl DatastoreInstance {
                 Err(())
             }
             Err(panic) => {
-                self.mark_legacy_import_failed(conn);
+                // As above: another file's panic says nothing about the unfinished one.
+                if recorded_source.is_none_or(|source| source == import_source) {
+                    self.mark_legacy_import_failed(conn);
+                }
                 std::panic::resume_unwind(panic)
             }
         }

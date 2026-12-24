@@ -159,8 +159,15 @@ mod import {
         if events.is_empty() {
             return Ok(events);
         }
-        let start = events.iter().map(|e| e.timestamp).min().unwrap();
-        let end = events.iter().map(|e| e.calculate_endtime()).max().unwrap();
+        // An event with a negative duration ends before it starts, so its end can lie
+        // before every timestamp in the batch: span both ends of each event.
+        let bounds = || {
+            events
+                .iter()
+                .flat_map(|e| [e.timestamp, e.calculate_endtime()])
+        };
+        let start = bounds().min().unwrap();
+        let end = bounds().max().unwrap();
         let existing = ds
             .get_events_unclipped(conn, bucket_id, Some(start), Some(end), None)
             .map_err(|err| {
@@ -344,7 +351,13 @@ mod import {
                     let timestamp_str = timestamp_str.replace(' ', "T");
                     let timestamp = match DateTime::parse_from_rfc3339(&timestamp_str) {
                         Ok(timestamp) => timestamp.with_timezone(&Utc),
-                        Err(err) => panic!("Timestamp string {timestamp_str}: {err:?}"),
+                        Err(err) => {
+                            warn!(
+                                "Skipping event with invalid timestamp {} in bucket {}: {}",
+                                timestamp_str, bucket_key, err
+                            );
+                            continue;
+                        }
                     };
 
                     let duration_ns = match aw_models::seconds_to_nanos(duration_float) {
@@ -398,7 +411,21 @@ mod import {
                         );
                     }
                 }
-                Err(err) => panic!("Corrupt event in bucket {bucket_key}: {err}"),
+                // The row was read, but a column does not hold what it should.
+                Err(
+                    err @ (rusqlite::Error::InvalidColumnType(..)
+                    | rusqlite::Error::FromSqlConversionFailure(..)
+                    | rusqlite::Error::Utf8Error(..)),
+                ) => {
+                    warn!("Skipping corrupt event in bucket {}: {}", bucket_key, err);
+                }
+                // SQLite could not read on, so the rest of the bucket is missing:
+                // not a finished import.
+                Err(err) => {
+                    return Err(LegacyDatastoreImportError::SQLMapError(format!(
+                        "Failed to read legacy events in bucket {bucket_key}: {err}"
+                    )))
+                }
             }
         }
 
@@ -628,6 +655,13 @@ mod import {
                 )
                 .unwrap();
             }
+        }
+
+        /// An unreadable bucket (no client) makes the importer panic.
+        fn make_import_panic(path: &std::path::Path) {
+            let conn = Connection::open(path).unwrap();
+            conn.execute("UPDATE bucketmodel SET client = NULL", [])
+                .unwrap();
         }
 
         fn new_datastore() -> (Connection, DatastoreInstance) {
@@ -1175,8 +1209,8 @@ mod import {
 
             let tmp = tempfile::tempdir().unwrap();
             let legacy_path = tmp.path().join("legacy.db");
-            // One unparseable timestamp makes the importer panic.
-            write_fixture_legacy_db(&legacy_path, &[("not-a-timestamp", 5.0, "{}")]);
+            write_fixture_legacy_db(&legacy_path, &[]);
+            make_import_panic(&legacy_path);
             let legacy = legacy_path.to_str().unwrap();
             let (conn, mut ds) = new_datastore();
 
@@ -1390,6 +1424,91 @@ mod import {
                 ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
                 "in_progress"
             );
+        }
+
+        #[test]
+        fn panicking_forced_import_of_another_file_keeps_the_unfinished_import() {
+            use crate::{LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_KEY};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = tmp.path().join("archive.db");
+            let broken = tmp.path().join("broken.db");
+            write_fixture_legacy_db(&broken, &[]);
+            make_import_panic(&broken);
+            let (conn, ds) = new_datastore();
+            ds.insert_key_value(&conn, LEGACY_IMPORT_SOURCE_KEY, archive.to_str().unwrap())
+                .unwrap();
+            ds.insert_key_value(&conn, LEGACY_IMPORT_STATE_KEY, "in_progress")
+                .unwrap();
+            let mut ds = DatastoreInstance::new(&conn, false).unwrap();
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ds.ensure_legacy_import(&conn, Some(broken.to_str().unwrap()), true);
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(
+                ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
+                "in_progress"
+            );
+        }
+
+        #[test]
+        fn unreadable_events_are_skipped_and_the_rest_is_imported() {
+            use crate::{LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_KEY};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            write_fixture_legacy_db(
+                &legacy_path,
+                &[
+                    ("2026-01-01 10:00:00+00:00", 5.0, "{}"),
+                    ("not-a-timestamp", 5.0, "{}"),
+                    ("2026-01-01 11:00:00+00:00", 5.0, "{}"),
+                    ("2026-01-01 12:00:00+00:00", 5.0, "{}"),
+                ],
+            );
+            let legacy_conn = Connection::open(&legacy_path).unwrap();
+            legacy_conn
+                .execute(
+                    "UPDATE eventmodel SET duration = NULL WHERE timestamp LIKE '% 11:%'",
+                    [],
+                )
+                .unwrap();
+            drop(legacy_conn);
+
+            let (conn, mut ds) = new_datastore();
+            let result = ds.ensure_legacy_import(&conn, Some(legacy_path.to_str().unwrap()), false);
+            assert_eq!(result, Ok(true));
+            assert_eq!(
+                ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
+                LEGACY_IMPORT_STATE_DONE
+            );
+            let events = ds
+                .get_events(&conn, "aw-watcher-afk_testhost", None, None, None)
+                .unwrap();
+            assert_eq!(events.len(), 2);
+        }
+
+        #[test]
+        fn reimport_does_not_double_events_with_a_negative_duration() {
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            write_fixture_legacy_db(
+                &legacy_path,
+                &[
+                    ("2026-01-01 10:00:00+00:00", -5.0, "{}"),
+                    ("2026-01-01 11:00:00+00:00", 5.0, "{}"),
+                ],
+            );
+            let legacy = legacy_path.to_str().unwrap();
+            let (conn, mut ds) = new_datastore();
+            for _ in 0..2 {
+                assert_eq!(ds.ensure_legacy_import(&conn, Some(legacy), true), Ok(true));
+                let count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(count, 2);
+            }
         }
 
         #[test]

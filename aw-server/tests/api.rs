@@ -1073,6 +1073,60 @@ mod api_tests {
         assert_eq!(res.status(), rocket::http::Status::Ok);
     }
 
+    /// A half-copied export used to keep the server busy forever.
+    #[test]
+    fn test_import_of_a_broken_file_is_refused() {
+        let client = Client::untracked(setup_testserver()).expect("valid instance");
+        let host = Header::new("Host", "127.0.0.1:5600");
+        let export = json!({"buckets": {"imported": {
+            "id": "imported", "type": "test", "client": "test", "hostname": "test",
+            "events": [
+                {"timestamp": "2026-01-01T00:00:00Z", "duration": 1, "data": {"title": "a"}},
+                {"timestamp": "2026-01-01T00:01:00Z", "duration": 1, "data": {"title": "b"}}
+            ]
+        }}})
+        .to_string();
+        let import = |file: &str| {
+            let response = client
+                .post("/api/0/import")
+                .header(
+                    "multipart/form-data; boundary=X"
+                        .parse::<ContentType>()
+                        .unwrap(),
+                )
+                .header(host.clone())
+                .body(format!(
+                    "--X\r\nContent-Disposition: form-data; name=\"buckets.json\"; \
+                     filename=\"export.json\"\r\nContent-Type: application/json\r\n\r\n\
+                     {file}\r\n--X--\r\n"
+                ))
+                .dispatch();
+            (
+                response.status(),
+                response.into_string().unwrap_or_default(),
+            )
+        };
+
+        for file in [
+            &export[..export.len() / 2],
+            &export[..export.len() - 4],
+            "a,b",
+        ] {
+            let (status, body) = import(file);
+            assert_eq!(status, Status::UnprocessableEntity, "{file}");
+            assert!(
+                body.contains("not a complete ActivityWatch export"),
+                "{body}"
+            );
+            let response = client
+                .get("/api/0/buckets/imported")
+                .header(host.clone())
+                .dispatch();
+            assert_eq!(response.status(), Status::NotFound);
+        }
+        assert_eq!(import(&export).0, Status::Ok);
+    }
+
     #[test]
     fn test_import_existing_bucket_rejects_out_of_range_event_times() {
         let client = Client::untracked(setup_testserver()).expect("valid instance");

@@ -1,4 +1,4 @@
-use rocket::form::Form;
+use rocket::form::{Errors, Form};
 use rocket::http::Status;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -234,8 +234,18 @@ pub struct ImportForm {
 #[post("/", data = "<form>", format = "multipart/form-data")]
 pub fn bucket_import_form(
     state: &State<ServerState>,
-    form: Form<ImportForm>,
+    form: Result<Form<ImportForm>, Errors<'_>>,
 ) -> Result<(), HttpErrorJson> {
+    // Without this the web UI can only show "Unprocessable Entity".
+    let form = form.map_err(|errors| {
+        let reasons: Vec<String> = errors.iter().map(|e| e.kind.to_string()).collect();
+        let err_msg = format!(
+            "This file is not a complete ActivityWatch export: {}",
+            reasons.join(", ")
+        );
+        warn!("{}", err_msg);
+        HttpErrorJson::new(errors.status(), err_msg)
+    })?;
     let result = import(&state.datastore, form.into_inner().import.into_inner());
     // Same partial-import failure mode as the JSON handler above.
     state.bucket_list_changed();

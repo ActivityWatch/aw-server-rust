@@ -213,8 +213,6 @@ pub fn sync_run(
         report.capture_warnings(shared_folder_warning(
             client,
             ds_local,
-            &info.hostname,
-            device_id,
             &sync_spec.path.join(device_id),
         ));
     }
@@ -239,20 +237,17 @@ pub fn sync_run(
 ///
 /// Two computers with one device ID (a cloned disk, a copied data directory)
 /// and one host name write into the same database, and neither imports the
-/// other. A single writer only copies events it has, so the database never gets
-/// ahead of the server; newer events there, or another host's bucket, were
-/// written by someone else.
+/// other. A single writer only copies what it has, so no event there ends later
+/// than on the server; if one does, someone else wrote it.
 fn shared_folder_warning(
     local: &dyn AccessMethod,
     staging: &dyn AccessMethod,
-    hostname: &str,
-    device_id: &str,
     folder: &Path,
 ) -> Option<String> {
-    match buckets_written_by_others(local, staging, hostname, device_id) {
+    match buckets_written_by_others(local, staging) {
         Ok(others) if others.is_empty() => None,
         Ok(others) => Some(format!(
-            "{} holds data that this computer does not have ({}). If another \
+            "{} holds newer data than this computer has ({}). If another \
              computer uses this folder, the two share a device ID (a cloned disk \
              or a copied data directory) and never import each other. On one of \
              them, delete the device_id file in aw-server-rust's data directory \
@@ -271,34 +266,26 @@ fn shared_folder_warning(
 fn buckets_written_by_others(
     local: &dyn AccessMethod,
     staging: &dyn AccessMethod,
-    hostname: &str,
-    device_id: &str,
 ) -> Result<Vec<String>, String> {
-    let newest = |ds: &dyn AccessMethod, id: &str| {
+    // Ends, not starts: a `--start-date` push clips the start forward.
+    let newest_end = |ds: &dyn AccessMethod, id: &str| {
         ds.get_events(id, None, None, Some(1))
-            .map(|events| events.first().map(|e| e.timestamp))
+            .map(|events| events.first().map(|e| e.timestamp + e.duration))
     };
     let staged = staging.get_buckets()?;
     let local_buckets = local.get_buckets()?;
-    // Pushed buckets carry a sanitized host name, or the device ID when the
-    // source had none.
-    let own = [
-        sanitize_hostname(hostname),
-        sanitize_hostname(device_id),
-        sanitize_hostname("unknown"),
-    ];
     let mut others = Vec::new();
-    for bucket in staged.values().filter(|b| !is_synced_bucket(b)) {
-        let foreign = if local_buckets.contains_key(&bucket.id) {
-            // Staging is read first: the server only moves ahead meanwhile.
-            let staged_newest = newest(staging, &bucket.id)?;
-            staged_newest > newest(local, &bucket.id)?
-        } else {
-            // A bucket deleted here stays in staging under our own host name.
-            !own.contains(&sanitize_hostname(&bucket.hostname))
+    // A bucket deleted here stays in staging, so only shared ones are compared.
+    for id in staged.keys().filter(|id| local_buckets.contains_key(*id)) {
+        // Staging is read first: the server only moves ahead meanwhile.
+        let Some(staged_end) = newest_end(staging, id)? else {
+            continue;
         };
-        if foreign {
-            others.push(bucket.id.clone());
+        // The margin absorbs durations rounded on their way through JSON.
+        let covered =
+            newest_end(local, id)?.is_some_and(|end| staged_end <= end + Duration::seconds(1));
+        if !covered {
+            others.push(id.clone());
         }
     }
     others.sort_unstable();
@@ -346,8 +333,8 @@ mod shared_folder_tests {
         sync_datastores(from, staging, true, Some("device"), &SyncSpec::default()).unwrap();
     }
 
-    fn warning(local: &Datastore, staging: &Datastore, hostname: &str) -> Option<String> {
-        shared_folder_warning(local, staging, hostname, "device", Path::new("sync/device"))
+    fn warning(local: &Datastore, staging: &Datastore) -> Option<String> {
+        shared_folder_warning(local, staging, Path::new("sync/device"))
     }
 
     #[test]
@@ -356,31 +343,34 @@ mod shared_folder_tests {
         let copy = computer("fedora", &[9, 11]);
         let staging = Datastore::new_in_memory(false);
         push(&original, &staging);
-        assert_eq!(warning(&original, &staging, "fedora"), None);
+        assert_eq!(warning(&original, &staging), None);
 
         push(&copy, &staging);
-        let warned = warning(&original, &staging, "fedora").unwrap();
+        let warned = warning(&original, &staging).unwrap();
         assert!(warned.contains("aw-watcher-window_fedora"), "{warned}");
     }
 
     #[test]
-    fn warns_when_a_bucket_of_another_host_is_in_the_folder() {
-        let (laptop, desktop) = (computer("laptop", &[9]), computer("desktop", &[9]));
+    fn one_computer_alone_is_not_warned() {
+        let alone = computer("laptop", &[9]);
+        // A push from half-way into the event clips its start in staging.
         let staging = Datastore::new_in_memory(false);
-        push(&laptop, &staging);
-        push(&desktop, &staging);
-        let warned = warning(&laptop, &staging, "laptop").unwrap();
-        assert!(warned.contains("aw-watcher-window_desktop"), "{warned}");
+        let spec = SyncSpec {
+            start: Some("2026-01-01T09:00:30Z".parse().unwrap()),
+            ..SyncSpec::default()
+        };
+        sync_datastores(&alone, &staging, true, Some("device"), &spec).unwrap();
+        assert_eq!(warning(&alone, &staging), None);
+        // The server moves ahead of staging between pushes.
+        record(&alone, "laptop", 10);
+        assert_eq!(warning(&alone, &staging), None);
     }
 
     #[test]
-    fn one_computer_alone_is_not_warned() {
-        // Behind the server, and renamed since its buckets were created.
-        let renamed = computer("old-name", &[9]);
+    fn a_bucket_deleted_on_the_server_does_not_warn() {
         let staging = Datastore::new_in_memory(false);
-        push(&renamed, &staging);
-        record(&renamed, "old-name", 10);
-        assert_eq!(warning(&renamed, &staging, "new-name"), None);
+        push(&computer("old-name", &[9]), &staging);
+        assert_eq!(warning(&computer("new-name", &[9]), &staging), None);
     }
 }
 

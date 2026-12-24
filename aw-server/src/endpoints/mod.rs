@@ -236,6 +236,7 @@ fn server_info(config: &State<AWConfig>, state: &State<ServerState>) -> Json<Inf
         testing: config.testing,
         profile: crate::config::get_profile().to_string(),
         device_id: state.device_id.clone(),
+        writes_failing: state.datastore.writes_failing(),
     })
 }
 

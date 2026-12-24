@@ -65,6 +65,7 @@ fn answered_writes_survive_a_failed_commit() {
     );
     ds.heartbeat("watcher", event(0, "a"), 1.0).unwrap();
     ds.insert_events("watcher", &[event(10, "b")]).unwrap();
+    assert!(!ds.writes_failing());
     let error = ds
         .insert_events("timer", &[event(20, "broken")])
         .unwrap_err();
@@ -73,10 +74,13 @@ fn answered_writes_survive_a_failed_commit() {
         "{error:?}"
     );
 
+    assert!(ds.writes_failing());
+
     // Until a commit succeeds, a write is only answered after its own.
     assert!(ds.heartbeat("watcher", event(30, "broken"), 1.0).is_err());
 
     ds.heartbeat("watcher", event(40, "c"), 1.0).unwrap();
+    assert!(!ds.writes_failing());
     ds.force_commit().unwrap();
     assert_eq!(titles(&ds, "watcher"), ["a", "b", "c"]);
     assert!(titles(&ds, "timer").is_empty());
@@ -170,6 +174,7 @@ fn a_commit_that_writes_nothing_does_not_end_the_failure() {
     assert!(ds.insert_events("timer", &[event(0, "broken")]).is_err());
     // An empty commit works on a full disk too, and a query asks for one.
     ds.force_commit().unwrap();
+    assert!(ds.writes_failing());
     assert!(ds.heartbeat("watcher", event(10, "broken"), 1.0).is_err());
     ds.close();
 }

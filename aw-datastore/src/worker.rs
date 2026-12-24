@@ -264,6 +264,7 @@ pub struct Datastore {
     /// writable read-only instead. Reads still work; see [`Datastore::is_write_protected`].
     write_protected: Arc<AtomicBool>,
     repairs: Arc<AtomicU64>,
+    writes_failing: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for Datastore {
@@ -518,6 +519,8 @@ struct DatastoreWorker {
     /// The last commit failed. Until one succeeds, writes are answered only
     /// after their own commit, so a client knows to keep what was not saved.
     commit_failing: bool,
+    /// `commit_failing`, for [`Datastore::writes_failing`].
+    writes_failing: Arc<AtomicBool>,
     last_heartbeat: HashMap<String, Option<Event>>,
     /// Buckets whose latest heartbeat was dropped by a privacy filter. The next
     /// one starts a new event, so that the time of the dropped one isn't counted
@@ -552,6 +555,7 @@ impl DatastoreWorker {
             commit: false,
             unsaved: Vec::new(),
             commit_failing: false,
+            writes_failing: Arc::default(),
             last_heartbeat: HashMap::new(),
             dropped_heartbeat: HashSet::new(),
             beyond_repair: false,
@@ -964,7 +968,7 @@ impl DatastoreWorker {
                             "Writing to the database works again, {} kept writes saved",
                             self.unsaved.len()
                         );
-                        self.commit_failing = false;
+                        self.set_commit_failing(false);
                         if !self.unsaved.is_empty() {
                             // They were missing from reads until now.
                             self.repairs.fetch_add(1, Ordering::Release);
@@ -992,7 +996,7 @@ impl DatastoreWorker {
                     } else {
                         debug!("Still failing to commit datastore transaction: {err}");
                     }
-                    self.commit_failing = true;
+                    self.set_commit_failing(true);
                     if self.quit && !self.unsaved.is_empty() {
                         error!(
                             "Shutting down with {} writes that could not be saved",
@@ -1020,6 +1024,11 @@ impl DatastoreWorker {
             };
         }
         info!("DB Worker thread finished");
+    }
+
+    fn set_commit_failing(&mut self, failing: bool) {
+        self.commit_failing = failing;
+        self.writes_failing.store(failing, Ordering::Release);
     }
 
     /// Write the requests again that were answered before a commit that failed.
@@ -1530,15 +1539,19 @@ impl Datastore {
         let worker_repairs = repairs.clone();
         let write_protected = Arc::new(AtomicBool::new(false));
         let worker_flag = write_protected.clone();
+        let writes_failing = Arc::new(AtomicBool::new(false));
+        let worker_writes_failing = writes_failing.clone();
         let _thread = thread::spawn(move || {
             let mut di = DatastoreWorker::new(responder, legacy_import_opts, worker_flag);
             di.repairs = worker_repairs;
+            di.writes_failing = worker_writes_failing;
             di.work_loop(method);
         });
         Datastore {
             requester,
             write_protected,
             repairs,
+            writes_failing,
         }
     }
 
@@ -1547,6 +1560,12 @@ impl Datastore {
     /// were saved. Anything read before may lack them.
     pub fn repairs(&self) -> u64 {
         self.repairs.load(Ordering::Acquire)
+    }
+
+    /// Whether the last commit failed, as on a full disk. Until one succeeds,
+    /// new events are refused.
+    pub fn writes_failing(&self) -> bool {
+        self.writes_failing.load(Ordering::Acquire)
     }
 
     /// Send a command to the worker thread and wait for its response.

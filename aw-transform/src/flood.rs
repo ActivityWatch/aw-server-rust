@@ -21,7 +21,7 @@ use chrono::{DateTime, Duration, Utc};
 /// ActivityWatch/activitywatch#1369), and what is left of the earlier one after it is kept.
 /// Negative-duration
 /// events are discarded before pairing so invalid imports cannot gain activity time. Zero-duration
-/// markers inside the preceding retained event are skipped before pairing so they cannot
+/// markers inside an earlier event are skipped before pairing so they cannot take its time or
 /// block a short gap. Standalone and endpoint markers can still bridge nearby events.
 ///
 /// # Example
@@ -59,31 +59,19 @@ fn flood_pass(events: Vec<Event>, pulsetime: Duration) -> (Vec<Event>, bool) {
     // Sort by (timestamp, duration) so shorter same-timestamp events come first.
     events.sort_by_key(|e| (e.timestamp, e.duration));
     let zero = Duration::zero();
-    // Only skip zero markers inside the preceding retained span. Overlapping
-    // same-data events retain their union; different data resets the boundary
-    // because later events take precedence. Do not change the raw events here:
+    // Skip zero markers inside time that an earlier event covers. An outer event comes back once a
+    // nested one has ended, so its whole span counts. Do not change the raw events here:
     // the pairwise pass still owns positive-event midpoint/threshold semantics.
     let mut visible_events: Vec<Event> = Vec::with_capacity(events.len());
-    let mut retained_end = None;
+    let mut covered_until = None;
     for event in events {
         if event.duration < zero {
             continue;
         }
-        if event.duration == zero && retained_end.is_some_and(|end| event.timestamp < end) {
+        if event.duration == zero && covered_until.is_some_and(|end| event.timestamp < end) {
             continue;
         }
-        let event_end = event.calculate_endtime();
-        retained_end = Some(match retained_end {
-            Some(end)
-                if event.timestamp < end
-                    && visible_events
-                        .last()
-                        .is_some_and(|previous| previous.data == event.data) =>
-            {
-                max(end, event_end)
-            }
-            _ => event_end,
-        });
+        covered_until = max(covered_until, Some(event.calculate_endtime()));
         visible_events.push(event);
     }
     let mut events = visible_events;
@@ -617,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn test_flood_zero_marker_after_later_wins_event_still_bridges() {
+    fn test_flood_zero_marker_in_the_rest_of_an_outer_event_is_skipped() {
         let res = flood(
             vec![
                 ev(0., 10., "a"),
@@ -631,9 +619,9 @@ mod tests {
             res,
             vec![
                 ev(0., 5., "a"),
-                ev(5., 2., "nested"),
-                ev(7., 3., "marker"),
-                ev(10., 3., "b")
+                ev(5., 1., "nested"),
+                ev(6., 5., "a"),
+                ev(11., 2., "b")
             ]
         );
     }

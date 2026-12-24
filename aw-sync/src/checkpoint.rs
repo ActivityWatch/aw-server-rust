@@ -27,10 +27,11 @@ pub(crate) struct Checkpoint {
 
 pub(crate) fn key(destination: &Bucket) -> String {
     // Fixed-size API key, independent of bucket ID length or path characters.
-    format!(
-        "aw-sync.resume.{:x}",
-        Sha256::digest(destination.id.as_bytes())
-    )
+    let digest: String = Sha256::digest(destination.id.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("aw-sync.resume.{digest}")
 }
 
 impl Checkpoint {

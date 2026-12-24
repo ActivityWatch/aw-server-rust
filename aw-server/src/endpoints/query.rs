@@ -17,10 +17,23 @@ use crate::endpoints::{lock_ignoring_poison, HttpErrorJson, ServerState};
 /// trace in the log (ActivityWatch/aw-server-rust#805).
 const SLOW_QUERY_THRESHOLD: Duration = Duration::from_secs(1);
 
-/// Ask glibc to return freed heap arenas to the OS on a background thread
-/// after a large/slow query, so the HTTP response does not pay the `malloc_trim`
-/// walk cost. Without this, a single year-scale query leaves 1.8–3.3 GiB of
-/// RSS retained indefinitely in glibc's arenas.
+/// Schedules an allocator trim when a slow request ends, on every return path
+/// and after its results are freed.
+struct TrimAfterSlowRequest(Instant);
+
+impl Drop for TrimAfterSlowRequest {
+    fn drop(&mut self) {
+        if self.0.elapsed() >= SLOW_QUERY_THRESHOLD {
+            schedule_allocator_trim();
+        }
+    }
+}
+
+/// Ask glibc to return freed heap arenas to the OS. Without this, a single
+/// year-scale query leaves 1.8–3.3 GiB of RSS retained indefinitely.
+///
+/// Runs on a background thread, so the response doesn't wait for it. Other
+/// threads can briefly wait for an arena while it is being trimmed.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn schedule_allocator_trim() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -156,6 +169,8 @@ pub fn query(
     let use_cache = state.query_cache_enabled && cache.unwrap_or(true);
     let datastore = state.query_datastore();
     let request_start = Instant::now();
+    // Declared before anything large, so it is dropped after it.
+    let _trim = TrimAfterSlowRequest(request_start);
     // Write generation every cached result is checked against. Recorded
     // before the flush below: a write after this point may be missing from
     // what the reader returns (it was not flushed), so `put` must refuse to
@@ -215,13 +230,9 @@ pub fn query(
         match result {
             Ok(data) => match serde_json::to_string(&data) {
                 Ok(serialized) => {
-                    // Drop the query result before trimming so its allocations
-                    // can be returned to the OS.
-                    drop(data);
                     // Serialization of a large result is part of the cost.
                     let elapsed = started.elapsed();
                     if elapsed >= SLOW_QUERY_THRESHOLD {
-                        schedule_allocator_trim();
                         info!(
                             "Slow query ({:.1}s, {} bytes result) for timeperiod {interval}",
                             elapsed.as_secs_f64(),
@@ -236,10 +247,6 @@ pub fn query(
                     Ok(Arc::from(serialized.as_str()))
                 }
                 Err(e) => {
-                    drop(data);
-                    if started.elapsed() >= SLOW_QUERY_THRESHOLD {
-                        schedule_allocator_trim();
-                    }
                     warn!("Failed to serialize query result: {e}");
                     Err(HttpErrorJson::new(
                         Status::InternalServerError,
@@ -248,13 +255,9 @@ pub fn query(
                 }
             },
             Err(e) => {
-                let elapsed = started.elapsed();
-                if elapsed >= SLOW_QUERY_THRESHOLD {
-                    schedule_allocator_trim();
-                }
                 warn!(
                     "Query failed after {:.1}s for timeperiod {interval}: {:?}",
-                    elapsed.as_secs_f64(),
+                    started.elapsed().as_secs_f64(),
                     e
                 );
                 Err(HttpErrorJson::new(query_error_status(&e), e.to_string()))

@@ -1,10 +1,11 @@
-//! Reset of this device's own push staging database.
+//! Reset and repair of this device's own push staging database.
 //!
 //! The staging db under `{sync_root}/{hostname}/{device_id}/` is derived data:
 //! the local datastore is the source of truth and the next push rebuilds it.
 //! Dropping it is how a device discards copies written by older pushes (the
 //! pre-ActivityWatch/aw-server-rust#713 boundary duplicates, see
 //! ActivityWatch/aw-android#296) without deduping a peer-visible file in place.
+//! It is also why a damaged one can be replaced: nothing is lost with it.
 
 use std::fs;
 use std::io;
@@ -19,9 +20,14 @@ const STAGING_DB_NAMES: [&str; 2] = ["test.db", "sync.db"];
 /// leaves a WAL that a freshly created db would pick up.
 const SIDECAR_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
 
+/// Between the name of a damaged staging db and the time it was moved aside.
+/// The result doesn't end in `.db`, so no device takes it for a database.
+const DAMAGED_INFIX: &str = ".damaged-";
+
 /// `name` must be exactly one ordinary path component: no separators, `.`,
 /// `..`, root, or prefix. Anything else could steer the reset out of the
 /// device's own directory.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn single_component(name: &str, what: &str) -> Result<(), String> {
     let mut components = Path::new(name).components();
     match (components.next(), components.next()) {
@@ -43,6 +49,92 @@ fn remove_if_present(path: &Path, removed: &mut Vec<PathBuf>) -> Result<(), Stri
     }
 }
 
+/// Move this device's own staging db out of the way if it is damaged, so that
+/// the push writes a new one. Without this the device never publishes again,
+/// while everything else goes on working (a crash, a full disk or a file
+/// syncer can leave a file that is cut short).
+///
+/// `own_dir` must be the directory of this device: a damaged file of another
+/// device is that device's to replace. `thorough` reads the whole file, for
+/// after a push that failed. Returns what happened, for the log and the report.
+pub(crate) fn set_aside_damaged(own_dir: &Path, thorough: bool) -> Option<String> {
+    // The one a push uses: `sync.db`, or a `test.db` it is about to rename.
+    let db = ["sync.db", "test.db"]
+        .map(|name| own_dir.join(name))
+        .into_iter()
+        .find(|db| db.is_file())?;
+    let damage = match aw_datastore::find_damage(db.to_str()?, thorough) {
+        Ok(damage) => damage?,
+        Err(e) => {
+            // Locked or not readable. The push says so if it is still true.
+            debug!("Not replacing {}: {e:?}", db.display());
+            return None;
+        }
+    };
+    Some(match move_aside(own_dir, &db) {
+        Ok(copy) => format!(
+            "this device's own sync file {} was damaged ({damage}). It was moved to {}, and a \
+             new one is written from the local database",
+            db.display(),
+            copy.display()
+        ),
+        Err(e) => format!(
+            "this device's own sync file {} is damaged ({damage}), and moving it aside failed: \
+             {e}. Other devices get nothing new from this one until it is deleted",
+            db.display()
+        ),
+    })
+}
+
+/// Only the newest copy is kept, so that a folder on a failing disk doesn't
+/// fill up with them, here and on every other device.
+fn move_aside(own_dir: &Path, db: &Path) -> io::Result<PathBuf> {
+    let older = damaged_copies(own_dir);
+    let time = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let with_suffix = |path: &Path, suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let copy = with_suffix(db, &format!("{DAMAGED_INFIX}{time}"));
+
+    // The WAL first: a new db must never find the one of the damaged file.
+    let wal = with_suffix(db, "-wal");
+    match fs::metadata(&wal) {
+        Ok(m) if m.len() > 0 => fs::rename(&wal, with_suffix(&copy, "-wal"))?,
+        _ => remove_if_present(&wal, &mut Vec::new()).map_err(io::Error::other)?,
+    }
+    remove_if_present(&with_suffix(db, "-shm"), &mut Vec::new()).map_err(io::Error::other)?;
+    fs::rename(db, &copy)?;
+
+    for path in older {
+        if let Err(e) = fs::remove_file(&path) {
+            warn!("Could not remove {}: {e}", path.display());
+        }
+    }
+    Ok(copy)
+}
+
+/// What [`set_aside_damaged`] left in this device's own directory.
+pub(crate) fn damaged_copies(own_dir: &Path) -> Vec<PathBuf> {
+    let Ok(files) = fs::read_dir(own_dir) else {
+        return Vec::new();
+    };
+    let mut copies: Vec<PathBuf> = files
+        .flatten()
+        .filter(|file| {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            STAGING_DB_NAMES
+                .iter()
+                .any(|db| name.starts_with(&format!("{db}{DAMAGED_INFIX}")))
+        })
+        .map(|file| file.path())
+        .collect();
+    copies.sort();
+    copies
+}
+
 /// Delete the staging db files in `{sync_root}/{hostname}/{device_id}/`.
 ///
 /// Only this device's own directory is touched: peer directories, other device
@@ -50,6 +142,7 @@ fn remove_if_present(path: &Path, removed: &mut Vec<PathBuf>) -> Result<(), Stri
 /// resolved directory must lie under `sync_root` after symlinks are resolved.
 /// A missing directory or file is not an error, so repeating the reset is a
 /// no-op. Returns the paths that were removed.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn reset_own_staging(
     sync_root: &Path,
     hostname: &str,
@@ -97,6 +190,7 @@ pub(crate) fn reset_own_staging(
 /// `aw_server::device_id::get_device_id` writes a fresh id when the file is
 /// missing, which here would point the reset at a directory no push ever
 /// wrote. A missing or empty id is therefore an error, not a new id.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn read_device_id(data_dir: &Path) -> Result<String, String> {
     let path = data_dir.join("device_id");
     let id = fs::read_to_string(&path)
@@ -155,6 +249,136 @@ mod tests {
         assert!(unrelated.exists());
         assert!(sibling.exists());
         assert!(peer.exists());
+    }
+
+    /// A device directory with a closed staging db of about 50 kB.
+    fn own_dir_with_db(root: &Path) -> (PathBuf, PathBuf) {
+        let dir = root.join("dev-a");
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("sync.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE events (data TEXT);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+             INSERT INTO events SELECT printf('%0100d', i) FROM n;",
+        )
+        .unwrap();
+        conn.close().unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn a_damaged_own_file_is_moved_aside() {
+        for damage in ["cut", "cut to a few bytes", "zeros", "garbage"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (dir, db) = own_dir_with_db(tmp.path());
+            let whole = fs::read(&db).unwrap();
+            assert!(whole.len() > 20_000);
+            let content = match damage {
+                "cut" => whole[..9000].to_vec(),
+                "cut to a few bytes" => whole[..50].to_vec(),
+                "zeros" => vec![0; whole.len()],
+                _ => vec![7; whole.len()],
+            };
+            fs::write(&db, &content).unwrap();
+            fs::write(dir.join("sync.db-wal"), b"of the damaged file").unwrap();
+            let peer = tmp.path().join("dev-b").join("sync.db");
+            fs::create_dir_all(peer.parent().unwrap()).unwrap();
+            fs::write(&peer, &content).unwrap();
+
+            let message = set_aside_damaged(&dir, false).expect(damage);
+
+            assert!(message.contains("was damaged"), "{damage}: {message}");
+            assert!(!db.exists() && !dir.join("sync.db-wal").exists());
+            let copies = damaged_copies(&dir);
+            assert_eq!(copies.len(), 2, "{damage}: {copies:?}");
+            assert_eq!(fs::read(&copies[0]).unwrap(), content);
+            assert!(copies[1].to_string_lossy().ends_with("-wal"));
+            assert_eq!(fs::read(&peer).unwrap(), content, "not ours to touch");
+            assert_eq!(set_aside_damaged(&dir, false), None);
+        }
+    }
+
+    #[test]
+    fn only_the_newest_damaged_copy_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, db) = own_dir_with_db(tmp.path());
+        let old = "sync.db.damaged-20260101T000000Z";
+        touch(&dir.join(old));
+        touch(&dir.join(format!("{old}-wal")));
+        touch(&dir.join("notes.txt"));
+        fs::write(&db, [7; 9000]).unwrap();
+
+        set_aside_damaged(&dir, false).unwrap();
+
+        let copies = damaged_copies(&dir);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(fs::read(&copies[0]).unwrap(), [7; 9000]);
+        assert!(dir.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn damage_further_in_is_found_by_the_thorough_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, db) = own_dir_with_db(tmp.path());
+        let mut content = fs::read(&db).unwrap();
+        content[8192..16384].fill(7);
+        fs::write(&db, content).unwrap();
+
+        assert_eq!(set_aside_damaged(&dir, false), None);
+        assert!(set_aside_damaged(&dir, true).is_some());
+        assert!(!db.exists());
+    }
+
+    #[test]
+    fn what_is_no_damage_stays_where_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        for thorough in [false, true] {
+            assert_eq!(
+                set_aside_damaged(&tmp.path().join("no-folder"), thorough),
+                None
+            );
+        }
+
+        let (dir, db) = own_dir_with_db(tmp.path());
+        assert_eq!(set_aside_damaged(&dir, true), None, "healthy");
+
+        // A pass that was interrupted before its first write.
+        let fresh = tmp.path().join("fresh");
+        touch(&fresh.join("sync.db"));
+        fs::write(fresh.join("sync.db"), b"").unwrap();
+        assert_eq!(set_aside_damaged(&fresh, true), None, "empty");
+
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM events;")
+            .unwrap();
+        assert!(
+            aw_datastore::find_damage(db.to_str().unwrap(), false).is_err(),
+            "the test must really lock the file"
+        );
+        assert_eq!(set_aside_damaged(&dir, false), None, "locked");
+        other.execute_batch("ROLLBACK").unwrap();
+        drop(other);
+        assert!(db.exists());
+        assert!(damaged_copies(&dir).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_own_file_is_not_damage() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, db) = own_dir_with_db(tmp.path());
+        fs::write(&db, [7; 9000]).unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway, and then it is damaged.
+        if fs::read(&db).is_err() {
+            assert_eq!(set_aside_damaged(&dir, false), None);
+            assert_eq!(set_aside_damaged(&dir, true), None);
+            assert!(db.exists());
+        }
     }
 
     #[test]

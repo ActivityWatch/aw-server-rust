@@ -439,7 +439,7 @@ impl AwClient {
 
     /// Categorization classes from the server's `classes` setting, like `get_classes()` in
     /// the Python client. Falls back to [`classes::default_classes`] when the request fails
-    /// or the setting is unset, empty or invalid.
+    /// or the setting is unset or invalid; an empty list means no categories.
     pub async fn get_classes(&self) -> Vec<(classes::CategoryId, classes::CategorySpec)> {
         match self.get_setting("classes").await {
             Ok(value) => classes::classes_from_settings_json(&value),

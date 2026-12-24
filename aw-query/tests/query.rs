@@ -96,6 +96,39 @@ mod query_tests {
     }
 
     #[test]
+    fn test_android_schemeless_domain_aggregation() {
+        let ds = setup_datastore_with_bucket();
+        for (index, url) in [
+            "example.com/path",
+            "https://example.com/path",
+            "http://example.com/other",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let event: Event = serde_json::from_value(json!({
+                "timestamp": format!("2026-11-02T00:00:{}Z", index * 10),
+                "duration": 10,
+                "data": {"url": url}
+            }))
+            .unwrap();
+            ds.insert_events(BUCKET_ID, &[event]).unwrap();
+        }
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+        let code = format!(
+            r#"
+            events = split_url_events(query_bucket("{BUCKET_ID}"));
+            events = merge_events_by_keys(events, ["$domain"]);
+            return sum_durations(filter_keyvals(events, "$domain", ["example.com"]));
+        "#
+        );
+        match aw_query::query(&code, &interval, &ds).unwrap() {
+            DataType::Number(n) => assert_eq!(n, 30.0),
+            ref data => panic!("Wrong datatype, {data:?}"),
+        }
+    }
+
+    #[test]
     fn test_sum_durations_precision() {
         // Repro from ActivityWatch/aw-server-rust#745: sum_durations came out 1 ms low
         let ds = setup_datastore_with_bucket();
@@ -134,6 +167,45 @@ mod query_tests {
             aw_query::DataType::Number(n) => assert_eq!(n, 1.1),
             ref data => panic!("Wrong datatype, {data:?}"),
         };
+    }
+
+    #[test]
+    fn test_non_finite_numbers_are_errors_not_panics() {
+        let ds = setup_datastore_empty();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        // Modulo by zero is a MathError, like division by zero (it used to yield NaN).
+        let res = aw_query::query("return 5 % 0;", &interval, &ds);
+        match res {
+            Err(QueryError::MathError(message)) => assert!(message.contains("zero divisor")),
+            other => panic!("Expected a zero-divisor error, got {other:?}"),
+        }
+        let res = aw_query::query("return filter_keyvals([], \"k\", [0 % 0]);", &interval, &ds);
+        assert_err_type!(res, QueryError::MathError(_));
+
+        let res = aw_query::query("return 0 % 5;", &interval, &ds).unwrap();
+        assert_eq!(res, DataType::Number(0.0));
+
+        // A literal too large for f64 is infinite; converting it to a JSON value
+        // used to unwrap None and panic the request.
+        let code = format!("return filter_keyvals([], \"k\", [1{}]);", "0".repeat(400));
+        let res = aw_query::query(&code, &interval, &ds);
+        assert_err_type!(res, QueryError::InvalidType(_));
+    }
+
+    #[test]
+    fn test_returning_a_function_is_an_error() {
+        // A function value can't be serialized; the endpoint used to panic on it.
+        let ds = setup_datastore_empty();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+        for code in [
+            "return print;",
+            "return [query_bucket];",
+            "return {\"f\": sum_durations};",
+        ] {
+            let res = aw_query::query(code, &interval, &ds);
+            assert_err_type!(res, QueryError::InvalidType(_));
+        }
     }
 
     #[test]
@@ -442,6 +514,58 @@ mod query_tests {
     }
 
     #[test]
+    fn test_filter_period_intersect_overlapping_events() {
+        use chrono::{DateTime, Utc};
+        use std::str::FromStr;
+
+        let ds = setup_datastore_with_bucket();
+        let mut bucket = ds.get_bucket(BUCKET_ID).unwrap();
+        for id in ["b2", "f"] {
+            bucket.id = id.to_string();
+            bucket.bid = None;
+            ds.create_bucket(&bucket).unwrap();
+        }
+        let t0: DateTime<Utc> = DateTime::from_str("2000-01-01T00:00:00Z").unwrap();
+        let ev = |start: i64, duration: i64, app: &str| Event {
+            id: None,
+            timestamp: t0 + Duration::seconds(start),
+            duration: Duration::seconds(duration),
+            data: json_map! {"app": json!(app)},
+        };
+        ds.insert_events(BUCKET_ID, &[ev(0, 10, "a")]).unwrap();
+        ds.insert_events("b2", &[ev(1, 1, "b")]).unwrap();
+        ds.insert_events("f", &[ev(0, 5, ""), ev(6, 2, "")])
+            .unwrap();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        let code = format!(
+            r#"return filter_period_intersect(concat(query_bucket("{BUCKET_ID}"), query_bucket("b2")), query_bucket("f"));"#
+        );
+        let res: Vec<(i64, i64, String)> = match aw_query::query(&code, &interval, &ds).unwrap() {
+            aw_query::DataType::List(l) => l
+                .into_iter()
+                .map(|e| match e {
+                    aw_query::DataType::Event(e) => (
+                        (e.timestamp - t0).num_seconds(),
+                        e.duration.num_seconds(),
+                        e.data["app"].as_str().unwrap().to_string(),
+                    ),
+                    ref data => panic!("Wrong datatype, {data:?}"),
+                })
+                .collect(),
+            ref data => panic!("Wrong datatype, {data:?}"),
+        };
+        assert_eq!(
+            res,
+            vec![
+                (0, 5, "a".to_string()),
+                (1, 1, "b".to_string()),
+                (6, 2, "a".to_string())
+            ]
+        );
+    }
+
+    #[test]
     fn test_all_functions() {
         let ds = setup_datastore_populated();
         let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
@@ -476,6 +600,54 @@ mod query_tests {
             ref data => panic!("Wrong datatype, {data:?}"),
         };
         // TODO: assert_eq result
+    }
+
+    #[test]
+    fn test_filter_keyvals_numbers() {
+        // Numbers in a query are floats, while watchers usually store integers
+        let ds = setup_datastore_with_bucket();
+        let events: Vec<Event> = serde_json::from_str(
+            r#"[
+                {"timestamp": "2026-01-01T10:00:00Z", "duration": 1, "data": {"a": 1}},
+                {"timestamp": "2026-01-01T10:00:01Z", "duration": 1, "data": {"a": 2.0}},
+                {"timestamp": "2026-01-01T10:00:02Z", "duration": 1, "data": {"a": 2.5}},
+                {"timestamp": "2026-01-01T10:00:03Z", "duration": 1, "data": {"a": [1, 2]}},
+                {"timestamp": "2026-01-01T10:00:04Z", "duration": 1, "data": {"a": 3}},
+                {"timestamp": "2026-01-01T10:00:05Z", "duration": 1, "data": {"a": 9007199254740992}},
+                {"timestamp": "2026-01-01T10:00:06Z", "duration": 1, "data": {"a": 9007199254740993}}
+            ]"#,
+        )
+        .unwrap();
+        ds.insert_events(BUCKET_ID, &events).unwrap();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        let values = |function: &str| {
+            let code = format!(
+                r#"events = sort_by_timestamp(query_bucket("{BUCKET_ID}"));
+                return {function}(events, "a", [1, 2, 2.5, [1, 2], 9007199254740992]);"#
+            );
+            let result = aw_query::query(&code, &interval, &ds).unwrap();
+            let events: Vec<Event> = Vec::try_from(&result).unwrap();
+            events
+                .into_iter()
+                .map(|e| e.data["a"].clone())
+                .collect::<Vec<_>>()
+        };
+        // 2^53 + 1 rounds to 2^53 as a float, so it must not match the 2^53 query value
+        assert_eq!(
+            values("filter_keyvals"),
+            [
+                json!(1),
+                json!(2.0),
+                json!(2.5),
+                json!([1, 2]),
+                json!(9007199254740992_u64)
+            ]
+        );
+        assert_eq!(
+            values("exclude_keyvals"),
+            [json!(3), json!(9007199254740993_u64)]
+        );
     }
 
     #[test]
@@ -760,6 +932,24 @@ mod query_tests {
     }
 
     #[test]
+    fn test_unlexable_character_is_a_parse_error() {
+        // A character no token matches used to end the token stream silently,
+        // so everything after it was dropped and the query still succeeded.
+        let ds = setup_datastore_empty();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        for code in [
+            "return 1;\n@ return 2;",
+            "return 1;\u{a0}return 2;",
+            "return 1;\u{201c}x\u{201d}",
+            "return 1; \"unterminated;",
+        ] {
+            let res = aw_query::query(code, &interval, &ds);
+            assert_err_type!(res, QueryError::ParsingError(_));
+        }
+    }
+
+    #[test]
     fn test_list() {
         let ds = setup_datastore_empty();
         let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
@@ -825,6 +1015,100 @@ mod query_tests {
         let code = String::from(r#"return "a"+"b";"#);
         let res = aw_query::query(&code, &interval, &ds).unwrap();
         assert_eq!(res, DataType::String("ab".to_string()));
+    }
+
+    #[test]
+    fn test_type_errors_do_not_dump_values() {
+        let ds = setup_datastore_with_bucket();
+        let title = "x".repeat(1000);
+        let events: Vec<Event> = (0..50)
+            .map(|i| Event {
+                id: None,
+                timestamp: chrono::Utc::now() - Duration::minutes(i),
+                duration: Duration::seconds(1),
+                data: json_map! {"title": json!(title)},
+            })
+            .collect();
+        ds.insert_events(BUCKET_ID, &events).unwrap();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        let cases = [
+            (
+                "return find_bucket(e);",
+                r#"InvalidFunctionParameters("Expected function parameter of type String, list contains List of 50 items")"#,
+            ),
+            (
+                "return sum_durations([e]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type List of Events, list contains List of 50 items")"#,
+            ),
+            (
+                "return sum_durations(1);",
+                r#"InvalidFunctionParameters("Expected function parameter of type List, got Number")"#,
+            ),
+            (
+                "return merge_events_by_keys([e], [\"title\"]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type List of Events, list contains List of 50 items")"#,
+            ),
+            (
+                "return contains(1, \"a\");",
+                r#"InvalidFunctionParameters("function contains got first argument Number, expected type List or Dict")"#,
+            ),
+            (
+                "return contains({\"a\": e}, e);",
+                r#"InvalidFunctionParameters("function contains got second argument List of 50 items, expected type String")"#,
+            ),
+            (
+                "return e == 1;",
+                r#"InvalidType("Cannot compare values of different types List of 50 items and Number")"#,
+            ),
+            (
+                "if e { RETURN = 1; }",
+                r#"InvalidType("if condition must be a boolean, got List of 50 items")"#,
+            ),
+            (
+                "if False { RETURN = 1; } elif {\"a\": e} { RETURN = 2; }",
+                r#"InvalidType("if condition must be a boolean, got Dict of 1 entry")"#,
+            ),
+            (
+                "if 1 { RETURN = 1; }",
+                r#"InvalidType("if condition must be a boolean, got Number")"#,
+            ),
+            (
+                "return tag(e, [[\"a\"]]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (tag, rule) tuples, got List of 1 item")"#,
+            ),
+            (
+                "return tag(e, [\"a\"]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (tag, rule) tuples, got String")"#,
+            ),
+            (
+                "return tag(e, [[\"a\", e]]);",
+                r#"InvalidFunctionParameters("Expected rule dict, got List of 50 items")"#,
+            ),
+            (
+                "return categorize(e, [[[\"a\"]]]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (category, rule) tuples, got List of 1 item")"#,
+            ),
+            (
+                "return categorize(e, [\"a\"]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (category, rule) tuples, got String")"#,
+            ),
+            (
+                "return categorize(e, [[e, {\"type\": \"none\"}]]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type String, list contains Event")"#,
+            ),
+            (
+                "return limit_events(e, e);",
+                r#"InvalidFunctionParameters("Expected function parameter of type Number, got List of 50 items")"#,
+            ),
+        ];
+        for (body, expected) in cases {
+            let code = format!(r#"e = query_bucket("{BUCKET_ID}"); {body}"#);
+            match aw_query::query(&code, &interval, &ds) {
+                Ok(ok) => panic!("Expected an error for {body}, got {ok:?}"),
+                Err(e) => assert_eq!(format!("{e:?}"), expected, "for {body}"),
+            }
+        }
     }
 
     #[test]
@@ -986,5 +1270,46 @@ mod query_tests {
             BUCKET_ID
         );
         assert!(aw_query::query(&code, &interval, &ds).is_err());
+    }
+
+    #[test]
+    fn test_assigns_timeinterval_deep_tree_cleanup() {
+        // Run in a child process: a stack overflow aborts rather than unwinds.
+        const CHILD: &str = "AW_TEST_ASSIGNMENT_DEEP_TREE";
+        if std::env::var_os(CHILD).is_some() {
+            for assignment in [false, true] {
+                // The last statement is visited first, so the assignment case
+                // also covers cleanup after what used to be an early return.
+                let suffix = if assignment { "TIMEINTERVAL = 1;" } else { "" };
+                let code = format!("RETURN = {}1; {suffix}", "1 + ".repeat(100_000));
+                assert_eq!(aw_query::assigns_timeinterval(&code), assignment);
+            }
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "query_tests::test_assigns_timeinterval_deep_tree_cleanup",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "deep AST inspection aborted: {status}");
+    }
+
+    #[test]
+    fn test_assigns_timeinterval() {
+        assert!(!aw_query::assigns_timeinterval(
+            "events = query_bucket(\"x\"); RETURN = events;"
+        ));
+        // Reading it is fine; only assignment counts.
+        assert!(!aw_query::assigns_timeinterval("RETURN = TIMEINTERVAL;"));
+        assert!(aw_query::assigns_timeinterval(
+            "TIMEINTERVAL = \"2000-01-01T00:00:00Z/2001-01-01T00:00:00Z\"; RETURN = 1;"
+        ));
+        assert!(aw_query::assigns_timeinterval(
+            "if True { if True { TIMEINTERVAL = \"x\"; } } RETURN = 1;"
+        ));
+        assert!(!aw_query::assigns_timeinterval("this does not parse ("));
     }
 }

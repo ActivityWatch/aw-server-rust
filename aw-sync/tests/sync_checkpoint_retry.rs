@@ -17,6 +17,8 @@ struct FaultDestination {
     // Commit at most this many rows, then lose the response. Zero also tests
     // failure after an earlier heartbeat has already committed the first row.
     fail_insert: Cell<Option<usize>>,
+    // Let this many inserts through before `fail_insert` applies.
+    inserts_before_failure: Cell<usize>,
     fail_clear: Cell<bool>,
     fail_save: Cell<bool>,
     event_write_calls: Cell<usize>,
@@ -28,6 +30,7 @@ impl FaultDestination {
         Self {
             store,
             fail_insert: Cell::new(None),
+            inserts_before_failure: Cell::new(0),
             fail_clear: Cell::new(false),
             fail_save: Cell::new(false),
             event_write_calls: Cell::new(0),
@@ -78,7 +81,10 @@ impl AccessMethod for FaultDestination {
     }
     fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
         self.event_write_calls.set(self.event_write_calls.get() + 1);
-        if let Some(count) = self.fail_insert.take() {
+        let before = self.inserts_before_failure.get();
+        if before > 0 {
+            self.inserts_before_failure.set(before - 1);
+        } else if let Some(count) = self.fail_insert.take() {
             let committed: Vec<_> = events.into_iter().take(count).collect();
             if !committed.is_empty() {
                 AccessMethod::insert_events(&self.store, bucket_id, committed)?;
@@ -273,14 +279,16 @@ fn first_import_retry_after_committed_page_response_failure_stays_bounded() {
     };
     let dest = FaultDestination::new(Datastore::new_in_memory(false));
     dest.fail_insert.set(Some(usize::MAX));
+    dest.inserts_before_failure.set(1);
     let error = sync(&source, &dest, &SyncSpec::default()).unwrap_err();
     assert!(
         error.contains("injected insert response failure"),
         "{error}"
     );
+    // Pages are written oldest first, and the oldest one has the remainder.
     assert_eq!(
         rows(&dest).len(),
-        4_999,
+        4 + 4_999,
         "fault must follow the first full page"
     );
     source.recovering.set(true);

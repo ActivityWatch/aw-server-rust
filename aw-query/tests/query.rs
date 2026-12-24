@@ -514,6 +514,58 @@ mod query_tests {
     }
 
     #[test]
+    fn test_filter_period_intersect_overlapping_events() {
+        use chrono::{DateTime, Utc};
+        use std::str::FromStr;
+
+        let ds = setup_datastore_with_bucket();
+        let mut bucket = ds.get_bucket(BUCKET_ID).unwrap();
+        for id in ["b2", "f"] {
+            bucket.id = id.to_string();
+            bucket.bid = None;
+            ds.create_bucket(&bucket).unwrap();
+        }
+        let t0: DateTime<Utc> = DateTime::from_str("2000-01-01T00:00:00Z").unwrap();
+        let ev = |start: i64, duration: i64, app: &str| Event {
+            id: None,
+            timestamp: t0 + Duration::seconds(start),
+            duration: Duration::seconds(duration),
+            data: json_map! {"app": json!(app)},
+        };
+        ds.insert_events(BUCKET_ID, &[ev(0, 10, "a")]).unwrap();
+        ds.insert_events("b2", &[ev(1, 1, "b")]).unwrap();
+        ds.insert_events("f", &[ev(0, 5, ""), ev(6, 2, "")])
+            .unwrap();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        let code = format!(
+            r#"return filter_period_intersect(concat(query_bucket("{BUCKET_ID}"), query_bucket("b2")), query_bucket("f"));"#
+        );
+        let res: Vec<(i64, i64, String)> = match aw_query::query(&code, &interval, &ds).unwrap() {
+            aw_query::DataType::List(l) => l
+                .into_iter()
+                .map(|e| match e {
+                    aw_query::DataType::Event(e) => (
+                        (e.timestamp - t0).num_seconds(),
+                        e.duration.num_seconds(),
+                        e.data["app"].as_str().unwrap().to_string(),
+                    ),
+                    ref data => panic!("Wrong datatype, {data:?}"),
+                })
+                .collect(),
+            ref data => panic!("Wrong datatype, {data:?}"),
+        };
+        assert_eq!(
+            res,
+            vec![
+                (0, 5, "a".to_string()),
+                (1, 1, "b".to_string()),
+                (6, 2, "a".to_string())
+            ]
+        );
+    }
+
+    #[test]
     fn test_all_functions() {
         let ds = setup_datastore_populated();
         let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
@@ -548,6 +600,54 @@ mod query_tests {
             ref data => panic!("Wrong datatype, {data:?}"),
         };
         // TODO: assert_eq result
+    }
+
+    #[test]
+    fn test_filter_keyvals_numbers() {
+        // Numbers in a query are floats, while watchers usually store integers
+        let ds = setup_datastore_with_bucket();
+        let events: Vec<Event> = serde_json::from_str(
+            r#"[
+                {"timestamp": "2026-01-01T10:00:00Z", "duration": 1, "data": {"a": 1}},
+                {"timestamp": "2026-01-01T10:00:01Z", "duration": 1, "data": {"a": 2.0}},
+                {"timestamp": "2026-01-01T10:00:02Z", "duration": 1, "data": {"a": 2.5}},
+                {"timestamp": "2026-01-01T10:00:03Z", "duration": 1, "data": {"a": [1, 2]}},
+                {"timestamp": "2026-01-01T10:00:04Z", "duration": 1, "data": {"a": 3}},
+                {"timestamp": "2026-01-01T10:00:05Z", "duration": 1, "data": {"a": 9007199254740992}},
+                {"timestamp": "2026-01-01T10:00:06Z", "duration": 1, "data": {"a": 9007199254740993}}
+            ]"#,
+        )
+        .unwrap();
+        ds.insert_events(BUCKET_ID, &events).unwrap();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        let values = |function: &str| {
+            let code = format!(
+                r#"events = sort_by_timestamp(query_bucket("{BUCKET_ID}"));
+                return {function}(events, "a", [1, 2, 2.5, [1, 2], 9007199254740992]);"#
+            );
+            let result = aw_query::query(&code, &interval, &ds).unwrap();
+            let events: Vec<Event> = Vec::try_from(&result).unwrap();
+            events
+                .into_iter()
+                .map(|e| e.data["a"].clone())
+                .collect::<Vec<_>>()
+        };
+        // 2^53 + 1 rounds to 2^53 as a float, so it must not match the 2^53 query value
+        assert_eq!(
+            values("filter_keyvals"),
+            [
+                json!(1),
+                json!(2.0),
+                json!(2.5),
+                json!([1, 2]),
+                json!(9007199254740992_u64)
+            ]
+        );
+        assert_eq!(
+            values("exclude_keyvals"),
+            [json!(3), json!(9007199254740993_u64)]
+        );
     }
 
     #[test]
@@ -915,6 +1015,100 @@ mod query_tests {
         let code = String::from(r#"return "a"+"b";"#);
         let res = aw_query::query(&code, &interval, &ds).unwrap();
         assert_eq!(res, DataType::String("ab".to_string()));
+    }
+
+    #[test]
+    fn test_type_errors_do_not_dump_values() {
+        let ds = setup_datastore_with_bucket();
+        let title = "x".repeat(1000);
+        let events: Vec<Event> = (0..50)
+            .map(|i| Event {
+                id: None,
+                timestamp: chrono::Utc::now() - Duration::minutes(i),
+                duration: Duration::seconds(1),
+                data: json_map! {"title": json!(title)},
+            })
+            .collect();
+        ds.insert_events(BUCKET_ID, &events).unwrap();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        let cases = [
+            (
+                "return find_bucket(e);",
+                r#"InvalidFunctionParameters("Expected function parameter of type String, list contains List of 50 items")"#,
+            ),
+            (
+                "return sum_durations([e]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type List of Events, list contains List of 50 items")"#,
+            ),
+            (
+                "return sum_durations(1);",
+                r#"InvalidFunctionParameters("Expected function parameter of type List, got Number")"#,
+            ),
+            (
+                "return merge_events_by_keys([e], [\"title\"]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type List of Events, list contains List of 50 items")"#,
+            ),
+            (
+                "return contains(1, \"a\");",
+                r#"InvalidFunctionParameters("function contains got first argument Number, expected type List or Dict")"#,
+            ),
+            (
+                "return contains({\"a\": e}, e);",
+                r#"InvalidFunctionParameters("function contains got second argument List of 50 items, expected type String")"#,
+            ),
+            (
+                "return e == 1;",
+                r#"InvalidType("Cannot compare values of different types List of 50 items and Number")"#,
+            ),
+            (
+                "if e { RETURN = 1; }",
+                r#"InvalidType("if condition must be a boolean, got List of 50 items")"#,
+            ),
+            (
+                "if False { RETURN = 1; } elif {\"a\": e} { RETURN = 2; }",
+                r#"InvalidType("if condition must be a boolean, got Dict of 1 entry")"#,
+            ),
+            (
+                "if 1 { RETURN = 1; }",
+                r#"InvalidType("if condition must be a boolean, got Number")"#,
+            ),
+            (
+                "return tag(e, [[\"a\"]]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (tag, rule) tuples, got List of 1 item")"#,
+            ),
+            (
+                "return tag(e, [\"a\"]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (tag, rule) tuples, got String")"#,
+            ),
+            (
+                "return tag(e, [[\"a\", e]]);",
+                r#"InvalidFunctionParameters("Expected rule dict, got List of 50 items")"#,
+            ),
+            (
+                "return categorize(e, [[[\"a\"]]]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (category, rule) tuples, got List of 1 item")"#,
+            ),
+            (
+                "return categorize(e, [\"a\"]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (category, rule) tuples, got String")"#,
+            ),
+            (
+                "return categorize(e, [[e, {\"type\": \"none\"}]]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type String, list contains Event")"#,
+            ),
+            (
+                "return limit_events(e, e);",
+                r#"InvalidFunctionParameters("Expected function parameter of type Number, got List of 50 items")"#,
+            ),
+        ];
+        for (body, expected) in cases {
+            let code = format!(r#"e = query_bucket("{BUCKET_ID}"); {body}"#);
+            match aw_query::query(&code, &interval, &ds) {
+                Ok(ok) => panic!("Expected an error for {body}, got {ok:?}"),
+                Err(e) => assert_eq!(format!("{e:?}"), expected, "for {body}"),
+            }
+        }
     }
 
     #[test]

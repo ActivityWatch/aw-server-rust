@@ -111,13 +111,24 @@ impl RegexRule {
         let regex = if let Some(re) = cache.get(&full_regex_str) {
             re.clone()
         } else {
-            let re = Arc::new(
-                RegexBuilder::new(&full_regex_str)
-                    .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
-                    .build()?,
-            );
-            cache.put(full_regex_str.clone(), re.clone());
-            re
+            match RegexBuilder::new(&full_regex_str)
+                .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
+                .build()
+            {
+                Ok(regex) => {
+                    let re = Arc::new(regex);
+                    cache.put(full_regex_str.clone(), re.clone());
+                    re
+                }
+                Err(_) => {
+                    // The cache budget is not a validity limit: ordinary Unicode
+                    // classes and bounded repetitions can exceed it. Compile with
+                    // the crate's default limit, but keep larger rules query-local.
+                    // Do not block cache users during this more expensive compile.
+                    drop(cache);
+                    Arc::new(Regex::new(&full_regex_str)?)
+                }
+            }
         };
 
         Ok(RegexRule {
@@ -799,6 +810,36 @@ fn test_valid_regex_patterns_are_accepted() {
             pattern,
             result.err()
         );
+    }
+}
+
+#[test]
+fn test_small_regex_rules_are_cached() {
+    let first = RegexRule::new("small-cache-rule", false, None).unwrap();
+    let second = RegexRule::new("small-cache-rule", false, None).unwrap();
+    assert!(Arc::ptr_eq(&first.regex, &second.regex));
+}
+
+#[test]
+fn test_large_regex_rules_are_not_cached() {
+    // The original amplification example can compile, but is no longer retained
+    // in the global LRU. A live rule set still owns its compiled regexes.
+    let first = RegexRule::new("a{200000}z", false, None).unwrap();
+    let second = RegexRule::new("a{200000}z", false, None).unwrap();
+    assert!(!Arc::ptr_eq(&first.regex, &second.regex));
+}
+
+// Large Unicode classes and bounded repetitions still work, but must not
+// remain resident in the process-wide cache after the rule set is dropped.
+#[test]
+fn test_large_ordinary_regex_rules_are_not_cached() {
+    for pattern in [r"foo.{0,300}bar", r"\w{10}", r"\w{0,100}"] {
+        for ignore_case in [false, true] {
+            let first = RegexRule::new(pattern, ignore_case, None).unwrap();
+            let second = RegexRule::new(pattern, ignore_case, None).unwrap();
+            assert!(!Arc::ptr_eq(&first.regex, &second.regex), "{pattern}");
+            assert!(first.regex.is_match("fooabcdefghijbar").unwrap());
+        }
     }
 }
 

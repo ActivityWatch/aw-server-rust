@@ -395,10 +395,9 @@ mod api_tests {
             )
             .dispatch();
         assert_eq!(res.status(), rocket::http::Status::NotModified);
-        assert_eq!(
-            res.into_string().unwrap(),
-            r#"{"message":"Bucket 'id' already exists"}"#
-        );
+        // A 304 response cannot carry a body (RFC 9110, section 15.4.5).
+        // Rocket 0.5.4 drops it before it reaches the client.
+        assert_eq!(res.into_string().unwrap_or_default(), "");
 
         // Get list of buckets (1 bucket)
         res = client

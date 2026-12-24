@@ -974,6 +974,32 @@ fn python_source_oversized_group_advances_without_repeating_or_losing_older_rows
 }
 
 #[test]
+fn python_source_page_of_distinct_starts_within_a_rounded_end_makes_progress() {
+    // The first page ends between these starts. Rounded up, that end selects a full page that
+    // begins no earlier, although its events have different timestamps.
+    let (store, _, timestamp) = setup();
+    let mut expected: Vec<_> = (0..6000)
+        .map(|i| {
+            event(
+                floor_ms(timestamp) + Duration::nanoseconds(150 * i),
+                Duration::seconds(2),
+                &i.to_string(),
+            )
+        })
+        .collect();
+    expected.push(event(
+        timestamp - Duration::seconds(1),
+        Duration::seconds(3),
+        "overlapping",
+    ));
+    write(&store, &expected);
+    let source = PythonDestination(store, Cell::new(Some(20)));
+    let dest = Datastore::new_in_memory(false);
+    sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+    assert_multiset(dest.get_events(DEST, None, None, None).unwrap(), &expected);
+}
+
+#[test]
 fn python_source_mixed_page_at_precise_resume_keeps_overlapping_arrival() {
     let (store, _, timestamp) = setup();
     let old = event(timestamp, Duration::microseconds(500), "old");

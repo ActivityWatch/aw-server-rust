@@ -1396,6 +1396,93 @@ fn reconcile_retry_page(
     Ok(page.deleted_rows)
 }
 
+/// One page of the source's events: those starting in `(older_end, end]`, where `end` is the
+/// bound it was fetched with. The page after it takes over exactly at `older_end`, so every event
+/// is in one page only, including those with the same timestamp as others.
+struct Page {
+    /// Oldest first, with the source's IDs
+    events: Vec<Event>,
+    /// The `end` of the next older page, or `None` if there's nothing older left
+    older_end: Option<DateTime<Utc>>,
+    /// The events are not cut off at `end`
+    whole: bool,
+}
+
+/// Fetches the newest page of events up to `end`.
+///
+/// A full page usually ends in the middle of a run of events with one timestamp, so it leaves that
+/// whole run to the next older page, whose `end` is inclusive.
+fn fetch_page(
+    ds_from: &dyn AccessMethod,
+    bucket_id: &str,
+    resume: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+) -> Result<Page, String> {
+    let mut events = ds_from.get_events(bucket_id, resume, end, Some(BATCH_SIZE as u64))?;
+    // Oldest first. This also preserves consistent ID assignment across source and
+    // destination, which the sync tests rely on.
+    events.reverse();
+    let bounds = events.first().zip(events.last());
+    let (oldest, newest) = match bounds {
+        Some((oldest, newest)) if events.len() >= BATCH_SIZE => {
+            (oldest.timestamp, newest.timestamp)
+        }
+        _ => {
+            // Python rounds `end` up to a millisecond. What starts after it is in the newer page.
+            events.retain(|e| end.is_none_or(|end| e.timestamp <= end));
+            return Ok(Page {
+                events,
+                older_end: None,
+                whole: false,
+            });
+        }
+    };
+    if oldest < newest && end.is_none_or(|end| oldest < end) {
+        events.retain(|e| e.timestamp > oldest && end.is_none_or(|end| e.timestamp <= end));
+        return Ok(Page {
+            events,
+            older_end: Some(oldest),
+            whole: false,
+        });
+    }
+
+    // More events than fit in a page share one timestamp (or, with an `end` that was rounded up,
+    // one millisecond), so `end` alone can't get past them. Fetch their complete millisecond, then
+    // go on from the one before: that bound is aligned, so Python doesn't round it back up.
+    let boundary = end.map_or(oldest, |end| oldest.min(end));
+    let older_end = start_cohort(boundary) - Duration::milliseconds(1);
+    // Python rounds the resume bound down, and cuts events off there
+    let at_resume =
+        resume.is_some_and(|start| boundary <= start && boundary >= start_cohort(start));
+    let mut events =
+        ds_from.get_events_unclipped(bucket_id, Some(older_end), Some(boundary), None)?;
+    events.reverse();
+    events.retain_mut(|event| {
+        if let Some(start) = resume {
+            if event.timestamp + event.duration < start {
+                return false;
+            }
+            if event.timestamp < start {
+                event.duration -= start - event.timestamp;
+                event.timestamp = start;
+            }
+        }
+        event.timestamp > older_end && (event.timestamp <= boundary || at_resume)
+    });
+    Ok(Page {
+        events,
+        // Nothing older than the resume bound is left. Rounded, it would select these events again.
+        older_end: Some(older_end).filter(|end| resume.is_none_or(|start| *end >= start)),
+        whole: true,
+    })
+}
+
+/// A page that `sync_one` found on its way back and fetches again when it is its turn.
+struct PlannedPage {
+    end: DateTime<Utc>,
+    older_end: Option<DateTime<Utc>>,
+}
+
 /// Syncs a single bucket from one datastore to another
 fn sync_one(
     ds_from: &dyn AccessMethod,
@@ -1458,189 +1545,113 @@ fn sync_one(
         )?
     };
 
-    // Fetch events in bounded chunks to avoid OOM on devices with limited RAM (e.g. Android).
-    // get_events returns events in descending order (newest first), so we paginate backwards
-    // using the `end` parameter. Each chunk is written to `ds_to` as soon as it is fetched,
-    // so ordinary pages use O(BATCH_SIZE) memory. A timestamp tie larger than
-    // one page requires the complete tied group (no offset cursor is available).
+    // Fetch events in bounded pages to avoid OOM on devices with limited RAM (e.g. Android).
+    // get_events returns the newest events first, so the pages can only be found by walking
+    // backwards from the newest event, using the `end` parameter.
     //
-    // Each chunk is reversed before writing so events are inserted oldest-first (matching the
-    // insertion order in the source DB). This preserves consistent ID assignment across source
-    // and destination, which the sync tests rely on.
+    // They must be *written* oldest first, though. The next pass resumes at the newest event in
+    // `ds_to`, so whatever is there has to be complete up to that event. If the newest page were
+    // written first and this pass stopped halfway (device switched off, server gone), or a peer
+    // imported a copy of the file taken halfway, all the older events would never be fetched
+    // again (ActivityWatch/aw-server-rust#875). The checkpoint covers the first case only: it
+    // stays in `ds_to`'s settings, which a peer doesn't read.
     //
-    // Heartbeat semantics at the resume boundary: we use heartbeat() for the globally-oldest
-    // new event ONLY in the single-page case (pages_written == 0 when is_last_fetch fires).
-    // In that case dest's "last event" is still the pre-sync resume-boundary row, so
-    // heartbeat() can correctly merge an adjacent new event into it.
-    //
-    // In the multi-page case (pages_written > 0), newer pages have already been inserted and
-    // dest's "last event" is no longer the resume boundary — heartbeat() would compare against
-    // the wrong row and skip the merge anyway. Inserting the oldest event directly is correct.
-    let mut fetch_end: Option<DateTime<Utc>> = None;
-    let mut events_sent = 0usize;
-    let mut pages_written = 0u32;
+    // So walk back once and note where each page ends, then write from the oldest page to the
+    // newest. The two pages at the ends are kept and only those in between are fetched again, so
+    // peak memory stays O(BATCH_SIZE), not O(total events in the bucket). Only a run of events
+    // with one timestamp that is longer than a page has to be loaded as a whole.
+    let fetch = |end| fetch_page(ds_from, &bucket_from.id, resume_sync_at, end);
+    let mut newest_page: Option<Page> = None;
+    let mut pages_between: Vec<PlannedPage> = Vec::new(); // newest page first
+    let mut oldest_page = fetch(None)?;
+    let mut oldest_page_end: Option<DateTime<Utc>> = None;
+    while let Some(end) = oldest_page.older_end {
+        let newer = std::mem::replace(&mut oldest_page, fetch(Some(end))?);
+        match oldest_page_end.replace(end) {
+            None => newest_page = Some(newer),
+            Some(newer_end) => pages_between.push(PlannedPage {
+                end: newer_end,
+                older_end: newer.older_end,
+            }),
+        }
+    }
+
     let mut deleted_rows = reconciliation.deleted_rows;
-
-    loop {
-        let raw = ds_from.get_events(
-            bucket_from.id.as_str(),
-            resume_sync_at,
-            fetch_end,
-            Some(BATCH_SIZE as u64),
-        )?;
-
-        if raw.is_empty() {
-            break;
+    // Leaves only what is still missing in the destination.
+    let mut prepare_page = |page: Page, end: Option<DateTime<Utc>>| -> Result<Vec<Event>, String> {
+        let mut events = page.events;
+        // These source IDs were already matched or copied as complete rows. Filtering by ID avoids
+        // rounding fingerprints, or consuming a genuine point event that happens to share another
+        // event's end and payload.
+        events.retain(|e| {
+            !e.id
+                .is_some_and(|id| reconciliation.source_ids.contains(&id))
+        });
+        // get_events cuts events off at `end`, those that start there to nothing
+        // (ActivityWatch/aw-server-rust#874). Get their duration back.
+        if let Some(end) = end.filter(|_| !page.whole) {
+            for event in &mut events {
+                if event.timestamp + event.duration >= end {
+                    let id = event
+                        .id
+                        .ok_or("Cannot recover a clipped event without an ID")?;
+                    let full = ds_from.get_event(&bucket_from.id, id)?;
+                    event.duration = full.timestamp + full.duration - event.timestamp;
+                }
+            }
         }
-
-        // Fewer events than requested means there's nothing older left to fetch.
-        let is_last_fetch = raw.len() < BATCH_SIZE;
-
-        let mut chunk = raw;
-
-        if !is_last_fetch {
-            // chunk is in DESC order (newest first); chunk.last() = oldest in this (full) page.
-            // Naively setting the next `end` to `oldest.timestamp - 1ns` silently drops events
-            // if the page happens to end mid-run of same-timestamp events: anything else at
-            // that exact timestamp would fall outside the next page's range. Guard against that
-            // by dropping ALL trailing events at `boundary_ts` from this page and leaving them
-            // for the next fetch (whose `end = boundary_ts` is inclusive, so it re-fetches
-            // the whole tied run at once).
-            //
-            // Note: we must drop the boundary event itself, not just its duplicates. Keeping
-            // one copy in this chunk while also setting `fetch_end = Some(boundary_ts)` (inclusive)
-            // would cause that event to be fetched again next page, producing a duplicate row.
-            // `raw` was non-empty and `chunk` is a 1:1 map of it, so both ends exist.
-            let (Some(oldest), Some(newest)) = (chunk.last(), chunk.first()) else {
-                return Err(format!(
-                    "Empty event page while syncing bucket '{}'",
-                    bucket_from.id
-                ));
-            };
-            let boundary_ts = oldest.timestamp;
-            let complete_boundary = newest.timestamp == boundary_ts;
-            if !complete_boundary {
-                // Safe to pop all boundary_ts events: the `if` guard ensures at least one
-                // earlier event (with a different timestamp) remains in the chunk.
-                while chunk.last().is_some_and(|e| e.timestamp == boundary_ts) {
-                    chunk.pop();
-                }
-                fetch_end = Some(boundary_ts);
-            } else {
-                // Python ceils an end bound: boundary-1ns can select this same
-                // oversized group forever. Recover the intervening millisecond
-                // too, then advance to an exactly aligned bound. Leave rows at
-                // that bound to the next page, preserving native sub-ms starts.
-                let next_end = start_cohort(boundary_ts) - Duration::milliseconds(1);
-                let at_resume = resume_sync_at.is_some_and(|start| {
-                    boundary_ts <= start && boundary_ts >= start_cohort(start)
-                });
-                chunk = ds_from.get_events_unclipped(
-                    bucket_from.id.as_str(),
-                    Some(next_end),
-                    Some(boundary_ts),
-                    None,
-                )?;
-                chunk.retain(|event| {
-                    let effective_start =
-                        resume_sync_at.map_or(event.timestamp, |start| event.timestamp.max(start));
-                    (effective_start > next_end && (effective_start <= boundary_ts || at_resume))
-                        && resume_sync_at
-                            .is_none_or(|start| event.timestamp + event.duration >= start)
-                });
-                for event in &mut chunk {
-                    if let Some(start) = resume_sync_at {
-                        if event.timestamp < start {
-                            event.duration -= start - event.timestamp;
-                            event.timestamp = start;
-                        }
-                    }
-                    if let Some(end) = fetch_end {
-                        if event.timestamp + event.duration > end {
-                            event.duration = end - event.timestamp;
-                        }
-                    }
-                }
-                fetch_end = Some(next_end);
-            }
-
-            chunk.retain(|e| {
-                !e.id
-                    .is_some_and(|id| reconciliation.source_ids.contains(&id))
-            });
-            if recovering && !chunk.is_empty() {
-                deleted_rows +=
-                    reconcile_retry_page(ds_from, ds_to, &bucket_from, &bucket_to, &mut chunk)?;
-            }
-            for event in &mut chunk {
-                event.id = None;
-            }
-            // Reverse to ASC order (oldest first) before inserting.
-            chunk.reverse();
-            events_sent += chunk.len();
-            pages_written += 1;
-            for batch in chunk.chunks(BATCH_SIZE) {
-                print!("({}/…)\r", events_sent);
-                ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
-            }
-            // Rounded HTTP bounds can keep returning the same pre-cursor
-            // millisecond. Once its complete group is handled, there is no
-            // earlier overlap left to fetch.
-            if complete_boundary
-                && fetch_end.is_some_and(|end| resume_sync_at.is_some_and(|start| end < start))
-            {
-                break;
-            }
-        } else {
-            // These source IDs were already matched or copied as complete rows.
-            // Filtering by ID avoids rounding fingerprints or consuming a genuine
-            // point event that happens to share another event's end and payload.
-            chunk.retain(|e| {
-                !e.id
-                    .is_some_and(|id| reconciliation.source_ids.contains(&id))
-            });
-            if recovering && !chunk.is_empty() {
-                deleted_rows +=
-                    reconcile_retry_page(ds_from, ds_to, &bucket_from, &bucket_to, &mut chunk)?;
-            }
-            for event in &mut chunk {
-                event.id = None;
-            }
-            // Last (oldest) page: process oldest-first to preserve ID ordering.
-            chunk.reverse(); // chunk is now ASC (oldest first)
-
-            // Use heartbeat() for the oldest event only in the single-page case:
-            // dest's "last event" is still the pre-sync resume-boundary row, so heartbeat()
-            // can correctly merge an adjacent new event into it (delta=0.0 → exact adjacency).
-            // In multi-page syncs, newer pages are already in dest, so heartbeat() would
-            // compare against the wrong row — insert directly instead.
-            // A reconciled tail already has its own source row accounted for.
-            // Every remaining row is distinct; heartbeat would collapse a new
-            // same-payload point at the old cursor into that tail.
-            // After a failed pass the destination can already hold a new
-            // occurrence. Heartbeat would merge a missing identical sibling
-            // into it; recovery must preserve counted source multiplicity.
-            if !chunk.is_empty()
-                && pages_written == 0
-                && !reconciliation.tail_reconciled
-                && !recovering
-            {
-                let oldest = chunk.remove(0);
-                ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
-                events_sent += 1;
-            }
-
-            // Insert the remaining events from the last page in ASC order.
-            if !chunk.is_empty() {
-                events_sent += chunk.len();
-                for batch in chunk.chunks(BATCH_SIZE) {
-                    print!("({}/…)\r", events_sent);
-                    ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
-                }
-            }
-
-            break;
+        if recovering && !events.is_empty() {
+            deleted_rows +=
+                reconcile_retry_page(ds_from, ds_to, &bucket_from, &bucket_to, &mut events)?;
         }
+        // Unset ID on events, as they are not globally unique
+        events.iter_mut().for_each(|e| e.id = None);
+        Ok(events)
+    };
+    let mut events_sent = 0usize;
+    let mut write_events = |events: Vec<Event>| -> Result<(), String> {
+        for batch in events.chunks(BATCH_SIZE) {
+            events_sent += batch.len();
+            print!("({}/…)\r", events_sent);
+            ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
+        }
+        Ok(())
+    };
+
+    // Use heartbeat() for the oldest event in the single-page case: the destination's last
+    // event is the resume-boundary row, so heartbeat() can merge an adjacent new event into it
+    // (delta=0.0 → exact adjacency). Longer syncs insert it as an event of its own.
+    //
+    // A reconciled tail already has its own source row accounted for. Every remaining row is
+    // distinct; heartbeat would collapse a new same-payload point at the old cursor into that
+    // tail. After a failed pass the destination can already hold a new occurrence. Heartbeat would
+    // merge a missing identical sibling into it; recovery must preserve counted multiplicity.
+    let use_heartbeat = newest_page.is_none()
+        && !oldest_page.whole
+        && !reconciliation.tail_reconciled
+        && !recovering;
+    let mut oldest_events = prepare_page(oldest_page, oldest_page_end)?;
+    if use_heartbeat && !oldest_events.is_empty() {
+        let oldest = oldest_events.remove(0);
+        ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
+    }
+    write_events(oldest_events)?;
+    for planned in pages_between.iter().rev() {
+        let page = fetch(Some(planned.end))?;
+        // Events may have been added to the source since this page was planned (e.g. by an
+        // importer), or deleted. If the page now begins later than it did, there is a gap before
+        // it; if it begins earlier, it repeats what is written already. So stop here: that much
+        // is complete, and the next pass continues from there.
+        if page.older_end != planned.older_end {
+            return Err(format!(
+                "Bucket '{}' changed during sync, the next pass will continue",
+                bucket_from.id
+            ));
+        }
+        write_events(prepare_page(page, Some(planned.end))?)?;
+    }
+    if let Some(page) = newest_page {
+        write_events(prepare_page(page, None)?)?;
     }
 
     if !reconciliation.tail_replacements.is_empty() {
@@ -2053,6 +2064,309 @@ mod boundary_dedup_multipage_tests {
             8,
             "third sync must not re-import the boundary or the collider"
         );
+    }
+}
+
+#[cfg(test)]
+mod interrupted_sync_tests {
+    //! A pass that stops halfway has to leave a complete beginning of the source's history
+    //! behind: the next pass resumes at the newest event it finds in the destination, and so
+    //! does a peer that imports a copy of the staging file taken halfway
+    //! (ActivityWatch/aw-server-rust#875). BATCH_SIZE is 5 under `#[cfg(test)]`.
+    use super::*;
+    use std::cell::Cell;
+
+    const EVENTS: i64 = 23; // five pages
+    const SYNCED: &str = "bucket-0-synced-from-device-0";
+
+    /// Passes everything on to `ds`, but fails from the write number `fails_at` on, and calls
+    /// `before_fetch` with the number of every fetch.
+    struct Proxy<'a> {
+        ds: &'a Datastore,
+        writes: Cell<usize>,
+        fails_at: usize,
+        fetches: Cell<usize>,
+        before_fetch: Box<dyn Fn(usize) + 'a>,
+    }
+
+    impl<'a> Proxy<'a> {
+        fn new(ds: &'a Datastore) -> Self {
+            Proxy {
+                ds,
+                writes: Cell::new(0),
+                fails_at: usize::MAX,
+                fetches: Cell::new(0),
+                before_fetch: Box::new(|_| ()),
+            }
+        }
+        fn write(&self) -> Result<(), String> {
+            if self.writes.get() >= self.fails_at {
+                return Err("the destination is gone".to_string());
+            }
+            self.writes.set(self.writes.get() + 1);
+            Ok(())
+        }
+    }
+
+    impl std::fmt::Debug for Proxy<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Proxy({:?})", self.ds)
+        }
+    }
+
+    impl AccessMethod for Proxy<'_> {
+        fn get_buckets(&self) -> Result<HashMap<String, Bucket>, String> {
+            AccessMethod::get_buckets(self.ds)
+        }
+        fn get_bucket(&self, bucket_id: &str) -> Result<Bucket, DatastoreError> {
+            AccessMethod::get_bucket(self.ds, bucket_id)
+        }
+        fn create_bucket(&self, bucket: &Bucket) -> Result<(), DatastoreError> {
+            AccessMethod::create_bucket(self.ds, bucket)
+        }
+        fn get_events(
+            &self,
+            bucket_id: &str,
+            start: Option<DateTime<Utc>>,
+            end: Option<DateTime<Utc>>,
+            limit: Option<u64>,
+        ) -> Result<Vec<Event>, String> {
+            (self.before_fetch)(self.fetches.replace(self.fetches.get() + 1));
+            AccessMethod::get_events(self.ds, bucket_id, start, end, limit)
+        }
+        fn get_event(&self, bucket_id: &str, event_id: i64) -> Result<Event, String> {
+            (self.before_fetch)(self.fetches.replace(self.fetches.get() + 1));
+            AccessMethod::get_event(self.ds, bucket_id, event_id)
+        }
+        fn get_sync_state(&self, key: &str) -> Result<serde_json::Value, String> {
+            AccessMethod::get_sync_state(self.ds, key)
+        }
+        fn set_sync_state(&self, key: &str, value: &serde_json::Value) -> Result<(), String> {
+            AccessMethod::set_sync_state(self.ds, key, value)
+        }
+        fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
+            self.write()?;
+            AccessMethod::insert_events(self.ds, bucket_id, events)
+        }
+        fn get_event_count(&self, bucket_id: &str) -> Result<i64, String> {
+            AccessMethod::get_event_count(self.ds, bucket_id)
+        }
+        fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String> {
+            self.write()?;
+            AccessMethod::heartbeat(self.ds, bucket_id, event, duration)
+        }
+        fn delete_events_by_id(&self, bucket_id: &str, ids: Vec<i64>) -> Result<(), String> {
+            AccessMethod::delete_events_by_id(self.ds, bucket_id, ids)
+        }
+    }
+
+    fn event(at: DateTime<Utc>, seconds: i64, label: &str) -> Event {
+        serde_json::from_value(serde_json::json!({
+            "timestamp": at.to_rfc3339(), "duration": seconds, "data": {"label": label}
+        }))
+        .unwrap()
+    }
+
+    /// A source with `EVENTS` events of eight seconds, one every ten from the returned time on.
+    fn source() -> (Datastore, DateTime<Utc>) {
+        let ds = Datastore::new_in_memory(false);
+        let bucket: Bucket = serde_json::from_value(serde_json::json!({
+            "id": "bucket-0", "type": "test", "hostname": "device-0", "client": "test"
+        }))
+        .unwrap();
+        ds.create_bucket(&bucket).unwrap();
+        let first = Utc::now() - Duration::hours(1);
+        let events: Vec<Event> = (0..EVENTS)
+            .map(|i| event(first + Duration::seconds(i * 10), 8, &format!("e{i}")))
+            .collect();
+        ds.insert_events("bucket-0", &events).unwrap();
+        ds.force_commit().unwrap();
+        (ds, first)
+    }
+
+    /// Time, duration and label of the events in a bucket, oldest first.
+    fn events(ds: &Datastore, bucket_id: &str) -> Vec<(DateTime<Utc>, Duration, String)> {
+        let mut events: Vec<_> = ds
+            .get_events(bucket_id, None, None, None)
+            .unwrap_or_default()
+            .iter()
+            .map(|e| (e.timestamp, e.duration, e.data["label"].to_string()))
+            .collect();
+        events.sort();
+        events
+    }
+
+    fn times(ds: &Datastore, bucket_id: &str) -> Vec<DateTime<Utc>> {
+        events(ds, bucket_id).into_iter().map(|e| e.0).collect()
+    }
+
+    #[test]
+    fn interrupted_sync_leaves_no_gap() {
+        let mut partial_passes = 0;
+        for fails_at in 0.. {
+            let (src, first) = source();
+            let all = events(&src, "bucket-0");
+            let dest = Datastore::new_in_memory(false);
+            let mut proxy = Proxy::new(&dest);
+            proxy.fails_at = fails_at;
+            let first_pass = sync_datastores(&src, &proxy, false, None, &SyncSpec::default());
+
+            let written = events(&dest, SYNCED);
+            assert_eq!(
+                written,
+                all[..written.len()],
+                "stopped at write {fails_at}: what is there must be complete up to its newest event"
+            );
+            if !written.is_empty() && written.len() < all.len() {
+                partial_passes += 1;
+            }
+
+            // The source goes on recording, so the next pass splits its pages elsewhere.
+            let more: Vec<Event> = (EVENTS..EVENTS + 7)
+                .map(|i| event(first + Duration::seconds(i * 10), 8, &format!("e{i}")))
+                .collect();
+            src.insert_events("bucket-0", &more).unwrap();
+            src.force_commit().unwrap();
+            sync_datastores(&src, &dest, false, None, &SyncSpec::default()).unwrap();
+            assert_eq!(
+                events(&dest, SYNCED),
+                events(&src, "bucket-0"),
+                "stopped at write {fails_at}: the next pass must bring the rest, once and whole"
+            );
+            if first_pass.is_ok() {
+                break;
+            }
+        }
+        assert!(
+            partial_passes >= 3,
+            "the passes were not interrupted halfway"
+        );
+    }
+
+    #[test]
+    fn a_page_of_events_with_one_timestamp_between_others_is_synced() {
+        // The page in the middle is fetched twice, and must not be taken for one that changed in
+        // the meantime.
+        let ds = Datastore::new_in_memory(false);
+        ds.create_bucket(&source().0.get_bucket("bucket-0").unwrap())
+            .unwrap();
+        let first = Utc::now() - Duration::hours(1);
+        let mut events = vec![event(first, 8, "before")];
+        for i in 0..BATCH_SIZE as i64 {
+            events.push(event(first + Duration::minutes(1), 0, &format!("tied {i}")));
+            events.push(event(first + Duration::minutes(2 + i), 8, "after"));
+        }
+        ds.insert_events("bucket-0", &events).unwrap();
+        ds.force_commit().unwrap();
+
+        let dest = Datastore::new_in_memory(false);
+        for _ in 0..2 {
+            sync_datastores(&ds, &dest, false, None, &SyncSpec::default()).unwrap();
+            assert_eq!(times(&dest, SYNCED), times(&ds, "bucket-0"));
+        }
+    }
+
+    #[test]
+    fn overlapping_and_tied_events_are_whole_wherever_a_page_ends() {
+        // Pages can end inside an event, and between events with one timestamp. One such run is
+        // longer than two pages.
+        let first = Utc::now() - Duration::hours(1);
+        let mut events_in = Vec::new();
+        for i in 0..EVENTS {
+            let ties = if i == 9 {
+                2 * BATCH_SIZE as i64 + 1
+            } else {
+                1 + i % 3
+            };
+            for tie in 0..ties {
+                let at = first + Duration::seconds(i * 10);
+                events_in.push(event(at, 25 + tie, &format!("e{i} {tie}")));
+            }
+        }
+        let (bucket, _) = source();
+        let bucket = bucket.get_bucket("bucket-0").unwrap();
+        for skip in 0..=BATCH_SIZE {
+            let ds = Datastore::new_in_memory(false);
+            ds.create_bucket(&bucket).unwrap();
+            ds.insert_events("bucket-0", &events_in[skip..]).unwrap();
+            ds.force_commit().unwrap();
+
+            let dest = Datastore::new_in_memory(false);
+            for _ in 0..2 {
+                sync_datastores(&ds, &dest, false, None, &SyncSpec::default()).unwrap();
+                assert_eq!(
+                    events(&dest, SYNCED),
+                    events(&ds, "bucket-0"),
+                    "without the first {skip} events"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_that_changes_during_a_sync_leaves_no_gap_and_no_double() {
+        // While the pages are written, an importer adds six older events to the source, more than
+        // a page, or somebody deletes one. A page that was planned before then no longer reaches
+        // down to the one before it, or it reaches into it.
+        const DELETED: i64 = 12;
+        for (delete, at) in [false, true]
+            .into_iter()
+            .flat_map(|delete| (0..20).map(move |at| (delete, at)))
+        {
+            let (src, first) = source();
+            let time = |i: i64| first + Duration::seconds(i * 10);
+            let change = || {
+                if delete {
+                    let id = src
+                        .get_events("bucket-0", None, None, None)
+                        .unwrap()
+                        .iter()
+                        .find(|e| e.timestamp == time(DELETED))
+                        .and_then(|e| e.id)
+                        .unwrap();
+                    src.delete_events_by_id("bucket-0", vec![id]).unwrap();
+                } else {
+                    let imported: Vec<Event> = (0..6)
+                        .map(|i| time(12) + Duration::milliseconds(8_500 + i * 100))
+                        .map(|at| event(at, 0, "imported"))
+                        .collect();
+                    src.insert_events("bucket-0", &imported).unwrap();
+                }
+                src.force_commit().unwrap();
+            };
+            let dest = Datastore::new_in_memory(false);
+            let mut proxy = Proxy::new(&src);
+            proxy.before_fetch = Box::new(|n| {
+                if n == at {
+                    change();
+                }
+            });
+            let how_often = || -> Vec<usize> {
+                let got = times(&dest, SYNCED);
+                (0..EVENTS)
+                    .map(|i| got.iter().filter(|t| **t == time(i)).count())
+                    .collect()
+            };
+            // The pass may end early, but it must not write anything twice: in a longer history
+            // than this one, no later pass looks so far back.
+            let _ = sync_datastores(&proxy, &dest, false, None, &SyncSpec::default());
+            let counts = how_often();
+            assert!(
+                counts.iter().all(|n| *n <= 1),
+                "delete: {delete}, before fetch {at}: {counts:?}"
+            );
+
+            // A pass that takes over a deletion reports an error, too.
+            for _ in 0..2 {
+                let _ = sync_datastores(&src, &dest, false, None, &SyncSpec::default());
+            }
+            for (i, count) in (0..).zip(how_often()) {
+                assert!(
+                    count == 1 || (delete && i == DELETED && count == 0),
+                    "delete: {delete}, before fetch {at}: event {i} is there {count} times"
+                );
+            }
+        }
     }
 }
 

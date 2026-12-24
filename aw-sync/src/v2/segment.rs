@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use aw_models::{Bucket, Event};
 
@@ -206,9 +205,7 @@ impl SegmentWriter {
                         .iter_mut()
                         .find(|s| s.generation == self.generation)
                     {
-                        let mut h = Sha256::new();
-                        h.update(&bytes);
-                        s.sha256 = format!("{:x}", h.finalize());
+                        s.sha256 = super::sha256_hex(&bytes);
                         s.sealed = true;
                     }
                 }
@@ -339,9 +336,7 @@ impl SegmentWriter {
         let compressed_size = compressed.len() as u64;
 
         // SHA-256 of compressed bytes
-        let mut hasher = Sha256::new();
-        hasher.update(&compressed);
-        let sha256_hex = format!("{:x}", hasher.finalize());
+        let sha256_hex = super::sha256_hex(&compressed);
 
         // Atomic write
         {

@@ -84,3 +84,19 @@ fn stops_when_the_file_is_not_a_database() {
     assert_stops(root.path(), &file);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
 }
+
+#[test]
+fn stops_when_the_database_is_write_protected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("events.db");
+    let datastore = aw_datastore::Datastore::new(file.to_str().unwrap().to_string(), false);
+    datastore.get_buckets().unwrap();
+    datastore.close();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&file).is_ok() {
+        return; // root can write it anyway
+    }
+    assert_stops(root.path(), &file);
+}

@@ -14,6 +14,7 @@ use aw_models::Event;
 
 use rusqlite::params;
 use rusqlite::types::ToSql;
+use rusqlite::OptionalExtension;
 
 use super::DatastoreError;
 
@@ -356,7 +357,7 @@ pub struct DatastoreInstance {
 /// express in nanoseconds (before 1677 or after 2262), so such a bound means "no limit"
 /// instead of panicking the datastore worker. Bounds that can't match anything are
 /// caught first by [`filter_excludes_everything`].
-fn filter_nanos(dt: DateTime<Utc>) -> i64 {
+pub(crate) fn filter_nanos(dt: DateTime<Utc>) -> i64 {
     dt.timestamp_nanos_opt().unwrap_or(if dt.timestamp() < 0 {
         i64::MIN
     } else {
@@ -364,9 +365,55 @@ fn filter_nanos(dt: DateTime<Utc>) -> i64 {
     })
 }
 
+/// Start and end of an event as stored: nanoseconds since the epoch. An event
+/// that starts or ends outside that range (1677-2262) can't be stored and is
+/// rejected, instead of panicking the datastore worker.
+fn event_nanos(event: &Event) -> Result<(i64, i64), DatastoreError> {
+    let invalid = || {
+        DatastoreError::InvalidEvent(format!(
+            "Event at {} with duration {}s is outside the supported time range (1677-2262)",
+            event.timestamp,
+            event.duration.num_milliseconds() as f64 / 1000.0
+        ))
+    };
+    let start = event.timestamp.timestamp_nanos_opt().ok_or_else(invalid)?;
+    let duration = event.duration.num_nanoseconds().ok_or_else(invalid)?;
+    let end = start.checked_add(duration).ok_or_else(invalid)?;
+    Ok((start, end))
+}
+
+/// Explicit IDs may replace events only in their owning bucket. A new bucket
+/// has no row ID yet, so every existing event ID belongs to another bucket.
+fn validate_event_ids(
+    conn: &Connection,
+    bucket_id: &str,
+    bucketrow: Option<i64>,
+    events: &[Event],
+) -> Result<(), DatastoreError> {
+    for event in events {
+        let Some(id) = event.id else { continue };
+        let owner: Option<i64> = conn
+            .query_row("SELECT bucketrow FROM events WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|err| {
+                DatastoreError::InternalError(format!(
+                    "Failed to look up owner of event {id}: {err}"
+                ))
+            })?;
+        if owner.is_some() && owner != bucketrow {
+            return Err(DatastoreError::InvalidEvent(format!(
+                "Event id {id} belongs to a different bucket than '{bucket_id}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a time filter can't match any stored event: a start after 2262 or an end
 /// before 1677, beyond the range event times are stored in.
-fn filter_excludes_everything(
+pub(crate) fn filter_excludes_everything(
     starttime_opt: Option<DateTime<Utc>>,
     endtime_opt: Option<DateTime<Utc>>,
 ) -> bool {
@@ -760,6 +807,30 @@ impl DatastoreInstance {
             Some(created) => Some(created),
             None => Some(Utc::now()),
         };
+        // Reject unstorable events before the bucket row is written, so an
+        // import with a bad event doesn't leave an empty bucket behind.
+        // Taking them out also keeps them out of the bucket cache.
+        let events = bucket.events.take().map(|events| events.take_inner());
+        if let Some(events) = &events {
+            for event in events {
+                event_nanos(event)?;
+            }
+            // A retry must report the existing bucket before treating its event IDs
+            // as foreign to a new bucket. Read SQLite rather than the bucket cache.
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM buckets WHERE name = ?1)",
+                    [&bucket.id],
+                    |row| row.get(0),
+                )
+                .map_err(|err| {
+                    DatastoreError::InternalError(format!("Failed to look up bucket: {err}"))
+                })?;
+            if exists {
+                return Err(DatastoreError::BucketAlreadyExists(bucket.id));
+            }
+            validate_event_ids(conn, &bucket.id, None, events)?;
+        }
         let mut stmt = match conn.prepare_cached(
             "
                 INSERT INTO buckets (name, type, client, hostname, created, data)
@@ -788,15 +859,11 @@ impl DatastoreInstance {
                 // Get and set rowid
                 let rowid: i64 = conn.last_insert_rowid();
                 bucket.bid = Some(rowid);
-                // Take out events from struct before caching
-                let events = bucket.events;
-                bucket.events = None;
                 // Cache bucket
                 self.buckets_cache.insert(bucket.id.clone(), bucket.clone());
                 // Insert events
                 if let Some(events) = events {
-                    self.insert_events(conn, &bucket.id, events.take_inner())?;
-                    bucket.events = None;
+                    self.insert_events(conn, &bucket.id, events)?;
                 }
                 Ok(())
             }
@@ -904,6 +971,18 @@ impl DatastoreInstance {
         mut events: Vec<Event>,
     ) -> Result<Vec<Event>, DatastoreError> {
         let mut bucket = self.get_bucket(bucket_id)?;
+        // Check every event before writing any: the worker shares one
+        // transaction across requests, so a failure halfway through would
+        // leave the earlier events of this request stored.
+        let nanos = events
+            .iter()
+            .map(event_nanos)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // `events.id` is global to all buckets, so INSERT OR REPLACE would move (and so
+        // delete) another bucket's event when handed its id. Refuse that, up front for the
+        // same all-or-nothing reason as above.
+        validate_event_ids(conn, bucket_id, bucket.bid, &events)?;
 
         let mut stmt = match conn.prepare_cached(
             "
@@ -917,17 +996,7 @@ impl DatastoreInstance {
                 )))
             }
         };
-        for event in &mut events {
-            let starttime_nanos = event.timestamp.timestamp_nanos_opt().unwrap();
-            let duration_nanos = match event.duration.num_nanoseconds() {
-                Some(nanos) => nanos,
-                None => {
-                    return Err(DatastoreError::InternalError(
-                        "Failed to convert duration to nanoseconds".to_string(),
-                    ))
-                }
-            };
-            let endtime_nanos = starttime_nanos + duration_nanos;
+        for (event, (starttime_nanos, endtime_nanos)) in events.iter_mut().zip(nanos) {
             let data = serde_json::to_string(&event.data).unwrap();
             let res = stmt.execute([
                 &bucket.bid.unwrap(),
@@ -1086,16 +1155,7 @@ impl DatastoreInstance {
                 )))
             }
         };
-        let starttime_nanos = event.timestamp.timestamp_nanos_opt().unwrap();
-        let duration_nanos = match event.duration.num_nanoseconds() {
-            Some(nanos) => nanos,
-            None => {
-                return Err(DatastoreError::InternalError(
-                    "Failed to convert duration to nanoseconds".to_string(),
-                ))
-            }
-        };
-        let endtime_nanos = starttime_nanos + duration_nanos;
+        let (starttime_nanos, endtime_nanos) = event_nanos(event)?;
         let data = serde_json::to_string(&event.data).unwrap();
         match stmt.execute([
             &bucket.bid.unwrap(),
@@ -1128,6 +1188,8 @@ impl DatastoreInstance {
         last_heartbeat: &mut HashMap<String, Option<Event>>,
     ) -> Result<Event, DatastoreError> {
         self.get_bucket(bucket_id)?;
+        // Reject an unstorable heartbeat before merging it into the last event.
+        event_nanos(&heartbeat)?;
         if !last_heartbeat.contains_key(bucket_id) {
             last_heartbeat.insert(bucket_id.to_string(), None);
         }

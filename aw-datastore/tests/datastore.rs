@@ -1757,9 +1757,9 @@ mod datastore_tests {
         assert_eq!(stored_seconds(&ds, new_id), vec![(0, 0), (4, 0), (8, 0)]);
     }
 
-    /// The dropped heartbeat and the one after it are in the batch that fails:
-    /// the new event is gone, and the next heartbeat must not merge into the
-    /// event from before the private time.
+    /// The dropped heartbeat and the one after it are in the batch that fails.
+    /// They are written again with the next heartbeat, which must not merge into
+    /// the event from before the private time.
     #[test]
     fn test_gap_survives_a_failed_commit() {
         let dir = tempfile::tempdir().unwrap();
@@ -1789,7 +1789,7 @@ mod datastore_tests {
         assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 0)]);
 
         heartbeat_at(&ds, &bucket.id, 9, "a.py");
-        assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 0), (9, 0)]);
+        assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 0), (6, 3)]);
         ds.close();
     }
 

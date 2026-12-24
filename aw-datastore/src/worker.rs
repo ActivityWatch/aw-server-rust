@@ -357,7 +357,57 @@ impl Command {
             _ => None,
         }
     }
+
+    /// Whether an `Ok` answer to this command says something was saved.
+    fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Command::CreateBucket(_)
+                | Command::CreateBucketWithEvents(..)
+                | Command::DeleteBucket(_)
+                | Command::InsertEvents(..)
+                | Command::Heartbeat(..)
+                | Command::DeleteEventsById(..)
+                | Command::ForceCommit()
+                | Command::SetKeyValue(..)
+                | Command::SetKeyValueAndCommit(..)
+                | Command::SetJsonFieldAndCommit(..)
+                | Command::DeleteKeyValue(_)
+                | Command::RenameBucket(..)
+                | Command::MigrateHostname(_)
+                | Command::MigrateTestBucketNames()
+                | Command::Close()
+        )
+    }
+
+    /// A copy of a write that is answered before its commit, to write again if
+    /// that commit fails. Every other write waits for the commit.
+    fn copy_for_retry(&self) -> Option<Command> {
+        match self {
+            Command::InsertEvents(bucket, events, false)
+                if events.len() <= MAX_UNCOMMITTED_EVENTS =>
+            {
+                Some(Command::InsertEvents(bucket.clone(), events.clone(), false))
+            }
+            Command::Heartbeat(bucket, event, pulsetime, false) => Some(Command::Heartbeat(
+                bucket.clone(),
+                event.clone(),
+                *pulsetime,
+                false,
+            )),
+            Command::DeleteEventsById(bucket, ids, false) => Some(Command::DeleteEventsById(
+                bucket.clone(),
+                ids.clone(),
+                false,
+            )),
+            _ => None,
+        }
+    }
 }
+
+/// A batch with more events than this is committed, and the request that got it
+/// there is answered only after that.
+const MAX_UNCOMMITTED_EVENTS: usize = 100;
 
 /// Key the webui writes via POST /0/settings/privacy_filters.
 /// The worker's in-memory PrivacyFilterEngine is the only thing that actually
@@ -369,9 +419,8 @@ const STOPWATCH_BUCKET_TYPE: &str = "general.stopwatch";
 /// Resync the in-memory caches with the database after a failed commit.
 ///
 /// Requests in the batch updated the bucket cache (creates, deletes, renames,
-/// bucket bounds) and the last-heartbeat cache as they ran. A failed `COMMIT`
-/// is retried once on drop and otherwise rolled back, so the database may hold
-/// either outcome: re-read it instead of undoing the changes by hand.
+/// bucket bounds) and the last-heartbeat cache as they ran. The database rolled
+/// the batch back, so re-read it instead of undoing the changes by hand.
 fn resync_after_failed_commit(
     ds: &mut DatastoreInstance,
     last_heartbeat: &mut HashMap<String, Option<Event>>,
@@ -381,6 +430,18 @@ fn resync_after_failed_commit(
     if let Err(err) = ds.reload_buckets(conn) {
         error!("Failed to reload buckets after a failed commit: {err:?}");
     }
+}
+
+/// Rows this connection has inserted, updated or deleted since it was opened.
+fn total_changes(conn: &Connection) -> i64 {
+    conn.query_row("SELECT total_changes()", [], |row| row.get(0))
+        .unwrap_or(0)
+}
+
+fn commit_error(reason: &str) -> Result<Response, DatastoreError> {
+    Err(DatastoreError::InternalError(format!(
+        "Failed to commit datastore transaction: {reason}"
+    )))
 }
 
 fn _unwrap_empty_response(response: Response) -> Result<(), DatastoreError> {
@@ -451,6 +512,12 @@ struct DatastoreWorker {
     quit: bool,
     uncommitted_events: usize,
     commit: bool,
+    /// Writes of the open batch that were answered before their commit. After a
+    /// failed commit they are kept here and written again until one succeeds.
+    unsaved: Vec<Command>,
+    /// The last commit failed. Until one succeeds, writes are answered only
+    /// after their own commit, so a client knows to keep what was not saved.
+    commit_failing: bool,
     last_heartbeat: HashMap<String, Option<Event>>,
     /// Buckets whose latest heartbeat was dropped by a privacy filter. The next
     /// one starts a new event, so that the time of the dropped one isn't counted
@@ -461,9 +528,6 @@ struct DatastoreWorker {
     /// Buckets whose last heartbeat failed in such a database, most likely
     /// because the event before it can't be read.
     failed_heartbeat: HashSet<String>,
-    /// Buckets taken out of `dropped_heartbeat` since the last commit. They go
-    /// back in if the commit fails, because the new event is gone then.
-    uncommitted_gaps: HashSet<String>,
     privacy_engine: PrivacyFilterEngine,
     /// `FileReader`: a bucket missing from the cache may have been created by
     /// the writer since we loaded it, so reload once before failing.
@@ -486,11 +550,12 @@ impl DatastoreWorker {
             quit: false,
             uncommitted_events: 0,
             commit: false,
+            unsaved: Vec::new(),
+            commit_failing: false,
             last_heartbeat: HashMap::new(),
             dropped_heartbeat: HashSet::new(),
             beyond_repair: false,
             failed_heartbeat: HashSet::new(),
-            uncommitted_gaps: HashSet::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
             reader: false,
             repairs: Arc::default(),
@@ -767,6 +832,7 @@ impl DatastoreWorker {
             // view) and not a durable re-query (a read error would leave the
             // uncommitted engine in place: fail-open after a rolled-back delete).
             let privacy_engine_at_tx_start = self.privacy_engine.clone();
+            let dropped_heartbeat_at_tx_start = self.dropped_heartbeat.clone();
             tx.set_drop_behavior(DropBehavior::Commit);
 
             self.uncommitted_events = 0;
@@ -774,7 +840,17 @@ impl DatastoreWorker {
             // Commands that force a commit are acknowledged only after it
             // succeeds. Other commands can return before the batch commits.
             let mut deferred_ack = None;
-            let mut batch_open = false;
+            // Kept writes are retried after the commit interval also when no
+            // request arrives.
+            let mut batch_open = !self.unsaved.is_empty();
+            // After a failed commit the kept writes go in first, ahead of
+            // anything newer.
+            let mut replayed = !self.commit_failing;
+            // To tell whether this commit shows that writing works again: an
+            // empty one succeeds on a full disk too.
+            let changes_at_start = self.commit_failing.then(|| total_changes(&tx));
+            // Why this transaction cannot be committed any more.
+            let mut aborted: Option<String> = None;
             loop {
                 // Once the batch holds a request, wait no longer than the
                 // commit interval: with no further request the worker would
@@ -796,10 +872,43 @@ impl DatastoreWorker {
                     }
                 };
                 batch_open = true;
+                let writes = request.is_write();
+                if writes && !replayed {
+                    replayed = true;
+                    if let Err(err) = self.write_unsaved(&mut ds, &tx) {
+                        deferred_ack = Some((response_sender, commit_error(&err)));
+                        aborted = Some(err);
+                        break;
+                    }
+                }
+                let retry_copy = if self.commit_failing {
+                    None
+                } else {
+                    request.copy_for_retry()
+                };
                 let response = self.handle_request(request, &mut ds, &tx);
-                if self.commit || self.quit {
+                // Some errors, a full disk among them, make SQLite roll back the
+                // whole transaction. What followed would be committed one
+                // statement at a time, and written a second time from `unsaved`.
+                if writes && tx.is_autocommit() {
+                    aborted = Some(match &response {
+                        Err(err) => format!("{err:?}"),
+                        Ok(_) => "the transaction was rolled back".to_string(),
+                    });
                     deferred_ack = Some((response_sender, response));
                     break;
+                }
+                if self.commit
+                    || self.quit
+                    || (writes
+                        && (self.commit_failing
+                            || self.uncommitted_events > MAX_UNCOMMITTED_EVENTS))
+                {
+                    deferred_ack = Some((response_sender, response));
+                    break;
+                }
+                if response.is_ok() {
+                    self.unsaved.extend(retry_copy);
                 }
                 response_sender.respond(response);
 
@@ -820,20 +929,50 @@ impl DatastoreWorker {
                 let commit_interval_passed: bool = last_commit_time.elapsed() > COMMIT_INTERVAL;
                 if self.commit
                     || commit_interval_passed
-                    || self.uncommitted_events > 100
+                    || self.uncommitted_events > MAX_UNCOMMITTED_EVENTS
                     || self.quit
                     || damaged.load(Ordering::Acquire)
                 {
                     break;
                 };
             }
+            if !replayed && aborted.is_none() {
+                aborted = self.write_unsaved(&mut ds, &tx).err();
+            }
             debug!(
                 "Committing DB! Force commit {}, {} uncommitted events",
                 self.commit, self.uncommitted_events
             );
-            match tx.commit() {
-                Ok(_) => {
-                    self.uncommitted_gaps.clear();
+            let wrote = changes_at_start.is_some_and(|before| total_changes(&tx) > before);
+            let committed = match aborted {
+                Some(reason) => {
+                    // Fails if SQLite already rolled back, which is fine.
+                    let _ = tx.rollback();
+                    Err(reason)
+                }
+                None => {
+                    // By default a failed COMMIT is tried once more on drop. If
+                    // that worked, the kept writes would be written twice.
+                    tx.set_drop_behavior(DropBehavior::Rollback);
+                    tx.commit().map_err(|err| err.to_string())
+                }
+            };
+            match committed {
+                Ok(()) => {
+                    if wrote {
+                        info!(
+                            "Writing to the database works again, {} kept writes saved",
+                            self.unsaved.len()
+                        );
+                        self.commit_failing = false;
+                        if !self.unsaved.is_empty() {
+                            // They were missing from reads until now.
+                            self.repairs.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                    if !self.commit_failing {
+                        self.unsaved.clear();
+                    }
                     // Before acking Close: the caller may exit right after.
                     if self.quit && !read_only {
                         checkpoint_wal(&conn);
@@ -843,27 +982,36 @@ impl DatastoreWorker {
                     }
                 }
                 Err(err) => {
-                    error!(
-                        "Failed to commit datastore transaction ({} events lost): {err}",
-                        self.uncommitted_events
-                    );
-                    // Continue instead of panicking — the worker thread survives this
-                    // transient failure (e.g. SQLITE_FULL on disk full). Note: clients
-                    // already received success responses before the commit, so they won't
-                    // know to retry. Rolled-back events create a gap in the timeline;
-                    // watchers will resume sending heartbeats from current state, but the
-                    // specific batch of events is permanently lost.
-                    //
+                    if !self.commit_failing {
+                        error!(
+                            "Failed to commit datastore transaction: {err}. Writes are refused \
+                             until a commit succeeds, and {} already answered will be written \
+                             again then",
+                            self.unsaved.len()
+                        );
+                    } else {
+                        debug!("Still failing to commit datastore transaction: {err}");
+                    }
+                    self.commit_failing = true;
+                    if self.quit && !self.unsaved.is_empty() {
+                        error!(
+                            "Shutting down with {} writes that could not be saved",
+                            self.unsaved.len()
+                        );
+                    }
                     // Restore the pre-transaction engine. Reloading from the durable
                     // connection is not enough: if that read fails, keep-on-error would
                     // preserve the uncommitted engine (empty after a rolled-back delete).
                     self.privacy_engine = privacy_engine_at_tx_start;
+                    // Writing the kept heartbeats again marks the same gaps again.
+                    self.dropped_heartbeat = dropped_heartbeat_at_tx_start;
                     resync_after_failed_commit(&mut ds, &mut self.last_heartbeat, &conn);
-                    self.dropped_heartbeat.extend(self.uncommitted_gaps.drain());
-                    if let Some((sender, _)) = deferred_ack.take() {
-                        sender.respond(Err(DatastoreError::InternalError(format!(
-                            "Failed to commit datastore transaction: {err}"
-                        ))));
+                    if let Some((sender, response)) = deferred_ack.take() {
+                        sender.respond(match response {
+                            // Refused before the commit, and for another reason.
+                            Err(e) if !matches!(e, DatastoreError::InternalError(_)) => Err(e),
+                            _ => commit_error(&err),
+                        });
                     }
                 }
             }
@@ -872,6 +1020,31 @@ impl DatastoreWorker {
             };
         }
         info!("DB Worker thread finished");
+    }
+
+    /// Write the requests again that were answered before a commit that failed.
+    fn write_unsaved(
+        &mut self,
+        ds: &mut DatastoreInstance,
+        tx: &Transaction,
+    ) -> Result<(), String> {
+        let unsaved = std::mem::take(&mut self.unsaved);
+        let mut result = Ok(());
+        for command in unsaved.iter().filter_map(Command::copy_for_retry) {
+            match self.handle_request(command, ds, tx) {
+                // Storage still fails: try all of them again later.
+                Err(err @ DatastoreError::InternalError(_)) => result = Err(format!("{err:?}")),
+                // Would fail every time, and must not hold back all writes.
+                Err(err) if !tx.is_autocommit() => warn!("Could not write an event again: {err:?}"),
+                Ok(_) if !tx.is_autocommit() => {}
+                _ => result = Err("the transaction was rolled back".to_string()),
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+        self.unsaved = unsaved;
+        result
     }
 
     fn set_key_value(
@@ -1053,9 +1226,7 @@ impl DatastoreWorker {
                 };
                 match result {
                     Ok(e) => {
-                        if self.dropped_heartbeat.remove(&bucketname) {
-                            self.uncommitted_gaps.insert(bucketname.clone());
-                        }
+                        self.dropped_heartbeat.remove(&bucketname);
                         self.uncommitted_events += 1;
                         self.commit |= ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
                         Ok(Response::Event(e))
@@ -1163,8 +1334,7 @@ impl DatastoreWorker {
                 self.last_heartbeat.remove(&new_id);
                 match ds.rename_bucket(tx, &old_id, &new_id) {
                     Ok(()) => {
-                        // The old name stays marked in case the commit fails.
-                        if self.dropped_heartbeat.contains(&old_id) {
+                        if self.dropped_heartbeat.remove(&old_id) {
                             self.dropped_heartbeat.insert(new_id);
                         }
                         self.commit = true;
@@ -1372,9 +1542,9 @@ impl Datastore {
         }
     }
 
-    /// How often this datastore has repaired its file since it was opened.
-    /// Anything read before the last repair may lack events, although no
-    /// event was written since.
+    /// How often events came back since this datastore was opened without a
+    /// new write: its file was repaired, or writes held back by a failed commit
+    /// were saved. Anything read before may lack them.
     pub fn repairs(&self) -> u64 {
         self.repairs.load(Ordering::Acquire)
     }

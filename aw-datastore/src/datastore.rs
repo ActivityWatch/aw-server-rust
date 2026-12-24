@@ -764,7 +764,7 @@ impl DatastoreInstance {
         durations: impl IntoIterator<Item = Option<i64>>,
     ) {
         let mut cache = self.duration_cache.borrow_mut();
-        if cache.max_duration_ns.is_empty() {
+        if cache.max_duration_ns.is_empty() && cache.recent_queries.is_empty() {
             return;
         }
         if let Some(entry) = cache.max_duration_ns.get_mut(&bid) {
@@ -791,7 +791,7 @@ impl DatastoreInstance {
 
     fn on_delete_rows(&self, remove_bid: Option<i64>, rows_changed: i64) {
         let mut cache = self.duration_cache.borrow_mut();
-        if cache.max_duration_ns.is_empty() {
+        if cache.max_duration_ns.is_empty() && cache.recent_queries.is_empty() {
             return;
         }
         if let Some(bid) = remove_bid {
@@ -2764,6 +2764,35 @@ mod interval_bound_tests {
 
     /// A delete that rolls back restores the longest event; a bound computed
     /// inside that transaction must not survive the rollback.
+    /// Watchers write between reads, which must not restart the count of
+    /// medium-range reads that leads to computing a bound.
+    #[test]
+    fn heartbeat_between_medium_range_reads_keeps_the_hit_count() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        ds.create_bucket(&conn, make_bucket("b")).unwrap();
+        let t0 = 1_600_000_000i64;
+        let events = (0..200).map(|i| ev0(t0 + i * 86_400, 60)).collect();
+        let inserted = ds.insert_events(&conn, "b", events).unwrap();
+        let last_id = inserted.last().unwrap().id.unwrap();
+
+        let ns = |day: i64| (t0 + day * 86_400) * 1_000_000_000;
+        let read = |ds: &DatastoreInstance| {
+            let bucket = ds.get_bucket("b").unwrap();
+            conn.execute_batch("BEGIN").unwrap();
+            let plan = ds.plan_interval_query(&conn, &bucket, ns(189), ns(190), None);
+            conn.execute_batch("COMMIT").unwrap();
+            matches!(plan, IntervalQueryPlan::BoundedStarttime { .. })
+        };
+        assert!(
+            !read(&ds),
+            "one medium-range read must not scan for a bound"
+        );
+        ds.replace_last_event(&conn, "b", last_id, &ev0(t0 + 199 * 86_400, 65))
+            .unwrap();
+        assert!(read(&ds), "the write reset the hit count");
+    }
+
     #[test]
     fn rolled_back_delete_does_not_leave_a_too_small_bound() {
         let conn = Connection::open_in_memory().unwrap();

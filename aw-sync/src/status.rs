@@ -137,8 +137,10 @@ pub fn collect_status(
     };
     out.push('\n');
 
+    let mut pass_warnings = 0;
     match crate::report::load_last_report() {
         Ok(Some(report)) => {
+            pass_warnings = report.warnings.len();
             out.push_str(&report.to_string());
             out.push('\n');
         }
@@ -176,7 +178,10 @@ pub fn collect_status(
         &config_label,
     );
     out.push('\n');
-    if warnings.is_empty() {
+    if warnings.is_empty() && pass_warnings > 0 {
+        // A bare "none" under a pass that warned reads as all clear.
+        out.push_str("Warnings: none about the folder; see 'Last pass' above for more\n");
+    } else if warnings.is_empty() {
         out.push_str("Warnings: none\n");
     } else {
         out.push_str("Warnings:\n");

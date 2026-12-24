@@ -201,7 +201,16 @@ pub fn sync_run(
     if let Some(ds_local) = &ds_localremote {
         info!("Pushing...");
         match sync_datastores(client, ds_local, true, Some(device_id), sync_spec) {
-            Ok(buckets) => report.pushed = buckets,
+            Ok(buckets) => {
+                report.pushed = buckets;
+                report.capture_warnings(shared_folder_warning(
+                    client,
+                    ds_local,
+                    &info.hostname,
+                    device_id,
+                    &sync_spec.path.join(device_id),
+                ));
+            }
             Err(e) => {
                 report.record_push_failure(&e);
                 report.finish();
@@ -226,6 +235,76 @@ pub fn sync_run(
 
     report.finish();
     Ok(report)
+}
+
+/// Warn when this computer's staging database holds data it did not write.
+///
+/// Two computers with one device ID (a cloned disk, a copied data directory)
+/// and one host name write into the same database, and neither imports the
+/// other. A single writer only copies events it has, so the database never gets
+/// ahead of the server; newer events there, or another host's bucket, were
+/// written by someone else.
+fn shared_folder_warning(
+    local: &dyn AccessMethod,
+    staging: &dyn AccessMethod,
+    hostname: &str,
+    device_id: &str,
+    folder: &Path,
+) -> Option<String> {
+    match buckets_written_by_others(local, staging, hostname, device_id) {
+        Ok(others) if others.is_empty() => None,
+        Ok(others) => Some(format!(
+            "{} holds data that this computer does not have ({}). If another \
+             computer uses this folder, the two share a device ID (a cloned disk \
+             or a copied data directory) and never import each other. On one of \
+             them, delete the device_id file in aw-server-rust's data directory \
+             and restart ActivityWatch. Then delete the folder; the next sync \
+             rebuilds it.",
+            folder.display(),
+            others.join(", "),
+        )),
+        Err(e) => {
+            warn!("Could not check whether the sync folder is shared: {e}");
+            None
+        }
+    }
+}
+
+fn buckets_written_by_others(
+    local: &dyn AccessMethod,
+    staging: &dyn AccessMethod,
+    hostname: &str,
+    device_id: &str,
+) -> Result<Vec<String>, String> {
+    let newest = |ds: &dyn AccessMethod, id: &str| {
+        ds.get_events(id, None, None, Some(1))
+            .map(|events| events.first().map(|e| e.timestamp))
+    };
+    let staged = staging.get_buckets()?;
+    let local_buckets = local.get_buckets()?;
+    // Pushed buckets carry a sanitized host name, or the device ID when the
+    // source had none.
+    let own = [
+        sanitize_hostname(hostname),
+        sanitize_hostname(device_id),
+        sanitize_hostname("unknown"),
+    ];
+    let mut others = Vec::new();
+    for bucket in staged.values().filter(|b| !is_synced_bucket(b)) {
+        let foreign = if local_buckets.contains_key(&bucket.id) {
+            // Staging is read first: the server only moves ahead meanwhile.
+            let staged_newest = newest(staging, &bucket.id)?;
+            staged_newest > newest(local, &bucket.id)?
+        } else {
+            // A bucket deleted here stays in staging under our own host name.
+            !own.contains(&sanitize_hostname(&bucket.hostname))
+        };
+        if foreign {
+            others.push(bucket.id.clone());
+        }
+    }
+    others.sort_unstable();
+    Ok(others)
 }
 
 /// Stop datastore worker threads. Drop alone does not wait for the sqlite
@@ -2597,5 +2676,84 @@ mod daemon_peer_discovery_tests {
         );
 
         let _ = fs::remove_dir_all(&sync_root);
+    }
+}
+
+#[cfg(test)]
+mod shared_folder_tests {
+    use super::*;
+    use aw_models::BucketMetadata;
+
+    /// A server with one window bucket, holding an event at each given hour.
+    fn computer(host: &str, hours: &[u32]) -> Datastore {
+        let ds = Datastore::new_in_memory(false);
+        ds.create_bucket(&Bucket {
+            bid: None,
+            id: format!("aw-watcher-window_{host}"),
+            _type: "currentwindow".to_string(),
+            client: "aw-watcher-window".to_string(),
+            hostname: host.to_string(),
+            created: None,
+            data: serde_json::Map::new(),
+            metadata: BucketMetadata::default(),
+            events: None,
+            last_updated: None,
+        })
+        .unwrap();
+        for hour in hours {
+            record(&ds, host, *hour);
+        }
+        ds
+    }
+
+    fn record(ds: &Datastore, host: &str, hour: u32) {
+        let event: Event = serde_json::from_value(serde_json::json!({
+            "timestamp": format!("2026-01-01T{hour:02}:00:00Z"),
+            "duration": 60.0,
+            "data": {"hour": hour},
+        }))
+        .unwrap();
+        AccessMethod::insert_events(ds, &format!("aw-watcher-window_{host}"), vec![event]).unwrap();
+    }
+
+    fn push(from: &Datastore, staging: &Datastore) {
+        sync_datastores(from, staging, true, Some("device"), &SyncSpec::default()).unwrap();
+    }
+
+    fn warning(local: &Datastore, staging: &Datastore, hostname: &str) -> Option<String> {
+        shared_folder_warning(local, staging, hostname, "device", Path::new("sync/device"))
+    }
+
+    #[test]
+    fn warns_when_a_copy_with_the_same_name_writes_into_the_folder() {
+        let original = computer("fedora", &[9]);
+        let copy = computer("fedora", &[9, 11]);
+        let staging = Datastore::new_in_memory(false);
+        push(&original, &staging);
+        assert_eq!(warning(&original, &staging, "fedora"), None);
+
+        push(&copy, &staging);
+        let warned = warning(&original, &staging, "fedora").unwrap();
+        assert!(warned.contains("aw-watcher-window_fedora"), "{warned}");
+    }
+
+    #[test]
+    fn warns_when_a_bucket_of_another_host_is_in_the_folder() {
+        let (laptop, desktop) = (computer("laptop", &[9]), computer("desktop", &[9]));
+        let staging = Datastore::new_in_memory(false);
+        push(&laptop, &staging);
+        push(&desktop, &staging);
+        let warned = warning(&laptop, &staging, "laptop").unwrap();
+        assert!(warned.contains("aw-watcher-window_desktop"), "{warned}");
+    }
+
+    #[test]
+    fn one_computer_alone_is_not_warned() {
+        // Behind the server, and renamed since its buckets were created.
+        let renamed = computer("old-name", &[9]);
+        let staging = Datastore::new_in_memory(false);
+        push(&renamed, &staging);
+        record(&renamed, "old-name", 10);
+        assert_eq!(warning(&renamed, &staging, "new-name"), None);
     }
 }

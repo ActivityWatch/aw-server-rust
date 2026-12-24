@@ -446,11 +446,6 @@ impl DatastoreWorker {
 
         let mut ds = DatastoreInstance::new(&conn, !read_only).unwrap();
 
-        // Load persisted privacy filters before serving inserts. The engine
-        // starts empty; without this, rules saved in a previous process sit
-        // unused until something happens to send RefreshPrivacyFilter.
-        self.reload_privacy_engine(&ds, &conn);
-
         // A durable migration request survives a process dying between path
         // resolution and actual Python import (including embedded/Tauri startup).
         let python_recovery_pending = !read_only
@@ -509,6 +504,12 @@ impl DatastoreWorker {
             // commit. Rebuild them after rollback/commit, never serve phantom rows.
             ds = DatastoreInstance::new(&conn, false).unwrap();
         }
+
+        // Load persisted privacy filters before serving inserts. The engine
+        // starts empty; without this, rules saved in a previous process (or
+        // just brought over by the legacy import) sit unused until something
+        // happens to send RefreshPrivacyFilter.
+        self.reload_privacy_engine(&ds, &conn);
 
         // BEGIN IMMEDIATE takes a reserved (write) lock. On a read-only
         // connection that is either SQLITE_READONLY (the worker retried

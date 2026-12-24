@@ -786,6 +786,7 @@ impl DatastoreInstance {
                 Ok(imported) => {
                     if imported {
                         info!("Successfully imported legacy database");
+                        crate::legacy_settings::import_legacy_settings(self, conn);
                         self.get_stored_buckets(conn).unwrap();
                     }
                     Ok(imported)

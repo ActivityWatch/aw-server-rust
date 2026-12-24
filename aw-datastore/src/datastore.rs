@@ -1,3 +1,4 @@
+use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 
 use chrono::DateTime;
@@ -343,6 +344,77 @@ enum EventRead {
     UnclippedStrict,
 }
 
+/// Query plan for interval range reads (`endtime >= start AND starttime <= end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntervalQueryPlan {
+    /// Scan the starttime-first index with both lower and upper bounds on
+    /// `starttime`, derived from the bucket's cached max event duration.
+    /// Already ordered by `(starttime DESC, endtime ASC, id ASC)`.
+    BoundedStarttime { lower_start_ns: i64 },
+    /// Unbounded lower starttime scan (starttime-first index on v5+, table scan on v4).
+    UnboundedStarttime,
+    /// Scan the endtime-first index (v6+), sorting matched rows in SQLite.
+    EndtimeIndex,
+}
+
+/// Per-bucket upper bound on `endtime - starttime` (in nanoseconds), invalidated
+/// automatically whenever another connection commits (`PRAGMA data_version`) or
+/// raw SQL mutates this connection outside `DatastoreInstance` (`total_changes`).
+struct DurationBoundCache {
+    data_version: i64,
+    total_changes: i64,
+    /// Keyed by `bucket.bid`. `Some(d)` means every row in the bucket satisfies
+    /// `endtime - starttime <= d` (`d >= 0`). `None` means a row's duration
+    /// overflowed signed 64-bit nanoseconds (treat as unbounded).
+    max_duration_ns: HashMap<i64, Option<i64>>,
+    /// Number of uncached medium-range endtime-index queries seen per bucket
+    /// under the current `(data_version, total_changes)` generation.
+    recent_queries: HashMap<i64, u32>,
+}
+
+impl DurationBoundCache {
+    fn new() -> Self {
+        Self {
+            data_version: -1,
+            total_changes: -1,
+            max_duration_ns: HashMap::new(),
+            recent_queries: HashMap::new(),
+        }
+    }
+}
+
+fn read_data_version(conn: &Connection) -> Option<i64> {
+    conn.prepare_cached("PRAGMA data_version")
+        .ok()?
+        .query_row([], |row| row.get(0))
+        .ok()
+}
+
+fn read_total_changes(conn: &Connection) -> Option<i64> {
+    conn.prepare_cached("SELECT total_changes()")
+        .ok()?
+        .query_row([], |row| row.get(0))
+        .ok()
+}
+
+fn compute_max_duration_ns(conn: &Connection, bid: i64) -> Option<Option<i64>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT max(endtime - starttime)
+             FROM events INDEXED BY events_bucketrow_starttime_endtime_index
+             WHERE bucketrow = ?1",
+        )
+        .ok()?;
+    stmt.query_row([bid], |row| match row.get_ref(0)? {
+        rusqlite::types::ValueRef::Null => Ok(Some(0)),
+        rusqlite::types::ValueRef::Integer(d) => Ok(Some(d.max(0))),
+        // Integer subtraction overflow promotes to REAL in SQLite; treat as unbounded.
+        rusqlite::types::ValueRef::Real(_) => Ok(None),
+        _ => Ok(None),
+    })
+    .ok()
+}
+
 pub struct DatastoreInstance {
     buckets_cache: HashMap<String, Bucket>,
     /// `(count, max id, names)` of the buckets table when `buckets_cache` was
@@ -351,6 +423,7 @@ pub struct DatastoreInstance {
     buckets_signature: (i64, i64, String),
     first_init: bool,
     pub db_version: i32,
+    duration_cache: RefCell<DurationBoundCache>,
 }
 
 /// Nanoseconds since the epoch for a time filter, clamped to `i64` for dates chrono can't
@@ -644,9 +717,222 @@ impl DatastoreInstance {
             buckets_signature: (0, 0, String::new()),
             first_init,
             db_version,
+            duration_cache: RefCell::new(DurationBoundCache::new()),
         };
         ds.get_stored_buckets(conn)?;
         Ok(ds)
+    }
+
+    fn sync_duration_cache(&self, conn: &Connection) -> Option<RefMut<'_, DurationBoundCache>> {
+        let dv = read_data_version(conn)?;
+        let tc = read_total_changes(conn)?;
+        let mut cache = self.duration_cache.borrow_mut();
+        if cache.data_version != dv || cache.total_changes != tc {
+            cache.max_duration_ns.clear();
+            cache.recent_queries.clear();
+            cache.data_version = dv;
+            cache.total_changes = tc;
+        }
+        Some(cache)
+    }
+
+    fn on_write_events(
+        &self,
+        bid: i64,
+        rows_changed: i64,
+        durations: impl IntoIterator<Item = Option<i64>>,
+    ) {
+        let mut cache = self.duration_cache.borrow_mut();
+        if cache.max_duration_ns.is_empty() {
+            return;
+        }
+        if let Some(entry) = cache.max_duration_ns.get_mut(&bid) {
+            for dur in durations {
+                match dur {
+                    Some(d) => {
+                        let d = d.max(0);
+                        if let Some(cur) = entry {
+                            if d > *cur {
+                                *cur = d;
+                            }
+                        }
+                    }
+                    None => *entry = None,
+                }
+            }
+        }
+        // Advance our expected total_changes by the exact rows this write
+        // touched. If raw SQL mutated the connection beforehand, the sum still
+        // won't match SQLite's total_changes() on the next read, preserving
+        // invalidation without any extra SQL queries on the write hot path.
+        cache.total_changes = cache.total_changes.saturating_add(rows_changed);
+    }
+
+    fn on_delete_rows(&self, remove_bid: Option<i64>, rows_changed: i64) {
+        let mut cache = self.duration_cache.borrow_mut();
+        if cache.max_duration_ns.is_empty() {
+            return;
+        }
+        if let Some(bid) = remove_bid {
+            cache.max_duration_ns.remove(&bid);
+            cache.recent_queries.remove(&bid);
+        }
+        cache.total_changes = cache.total_changes.saturating_add(rows_changed);
+    }
+
+    /// Choose the index and optional `starttime` lower bound for an interval query
+    /// `endtime >= start AND starttime <= end`.
+    ///
+    /// For any bucket whose maximum event duration is `D_max`, every event with
+    /// `endtime >= start` must satisfy `starttime >= start - D_max`. Adding that
+    /// lower bound turns an unbounded scan over `events_bucketrow_starttime_endtime_index`
+    /// into a narrow range scan that is already in `(starttime DESC, endtime ASC, id ASC)`
+    /// order (no `TEMP B-TREE FOR ORDER BY`).
+    pub(crate) fn plan_interval_query(
+        &self,
+        conn: &Connection,
+        bucket: &Bucket,
+        start: i64,
+        end: i64,
+        limit_opt: Option<u64>,
+    ) -> IntervalQueryPlan {
+        let Some(bid) = bucket.bid else {
+            return IntervalQueryPlan::UnboundedStarttime;
+        };
+        if self.db_version < 5 || start == i64::MIN {
+            return IntervalQueryPlan::UnboundedStarttime;
+        }
+
+        let span_bounds = bucket
+            .metadata
+            .start
+            .and_then(|dt| dt.timestamp_nanos_opt())
+            .zip(bucket.metadata.end.and_then(|dt| dt.timestamp_nanos_opt()));
+
+        let fallback_plan = || -> IntervalQueryPlan {
+            if self.db_version >= 6 {
+                if prefer_endtime_index(bucket, start, end, limit_opt) {
+                    return IntervalQueryPlan::EndtimeIndex;
+                }
+                // Sparse or empty recent limited query (e.g. incremental aw-sync):
+                // when `start` is within the last 0.1% of the bucket span, scanning
+                // `endtime >= start` touches only a tiny tail instead of potentially
+                // scanning the entire history backwards when fewer than `limit` rows match.
+                if limit_opt.is_some() {
+                    if let Some((first, last)) = span_bounds {
+                        let first = i128::from(first);
+                        let last = i128::from(last);
+                        let start_scan = (i128::from(end).min(last) - first).max(0);
+                        let end_scan = (last - i128::from(start).max(first)).max(0);
+                        if end_scan * 1000 < start_scan {
+                            return IntervalQueryPlan::EndtimeIndex;
+                        }
+                    }
+                }
+            }
+            IntervalQueryPlan::UnboundedStarttime
+        };
+
+        // Classify whether an uncached query warrants computing max_duration
+        // (or counting towards repeated medium-range endtime scans). When the
+        // cache has no entry for this bucket and the query is already cheap
+        // (e.g. cold Today 1d or cold limited queries), skip the PRAGMA checks.
+        let (compute_now, count_medium_recent) = match span_bounds {
+            Some((first, last)) => {
+                let first = i128::from(first);
+                let last = i128::from(last);
+                let span = (last - first).max(0);
+                let start_scan = (i128::from(end).min(last) - first).max(0);
+                let end_scan = (last - i128::from(start).max(first)).max(0);
+                let use_end = self.db_version >= 6 && end_scan * 4 < start_scan;
+                let uncached_scan = if limit_opt.is_some() {
+                    0
+                } else if use_end {
+                    end_scan
+                } else {
+                    start_scan
+                };
+                const SEVEN_DAYS_NS: i128 = 7 * 86_400 * 1_000_000_000;
+                if span == 0 {
+                    (false, false)
+                } else if uncached_scan * 8 >= span {
+                    (true, false)
+                } else if limit_opt.is_none() && use_end && end_scan > SEVEN_DAYS_NS {
+                    (false, true)
+                } else {
+                    (false, false)
+                }
+            }
+            None => (false, false),
+        };
+
+        if !compute_now
+            && !count_medium_recent
+            && !self
+                .duration_cache
+                .borrow()
+                .max_duration_ns
+                .contains_key(&bid)
+        {
+            return fallback_plan();
+        }
+
+        let Some(mut cache) = self.sync_duration_cache(conn) else {
+            return fallback_plan();
+        };
+
+        let cached_max_dur = match cache.max_duration_ns.get(&bid).copied() {
+            Some(v) => Some(v),
+            None => {
+                let should_compute = if compute_now {
+                    true
+                } else if count_medium_recent {
+                    let hits = cache.recent_queries.entry(bid).or_insert(0);
+                    *hits += 1;
+                    *hits >= 2
+                } else {
+                    false
+                };
+                if should_compute {
+                    drop(cache);
+                    if let Some(max_dur) = compute_max_duration_ns(conn, bid) {
+                        if let Some(mut cache) = self.sync_duration_cache(conn) {
+                            cache.max_duration_ns.insert(bid, max_dur);
+                        }
+                        Some(max_dur)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some(Some(max_dur)) = cached_max_dur else {
+            return fallback_plan();
+        };
+
+        let lower_start_ns = start.saturating_sub(max_dur);
+        // Even with a duration bound, a single outlier multi-year event can make
+        // the bounded starttime range wide while the endtime tail is tiny.
+        if self.db_version >= 6 {
+            if let Some((first, last)) = span_bounds {
+                let first = i128::from(first);
+                let last = i128::from(last);
+                let bounded_start_scan =
+                    (i128::from(end).min(last) - i128::from(lower_start_ns).max(first)).max(0);
+                let end_scan = (last - i128::from(start).max(first)).max(0);
+                if limit_opt.is_none() && end_scan * 4 < bounded_start_scan {
+                    return IntervalQueryPlan::EndtimeIndex;
+                }
+                if limit_opt.is_some() && end_scan * 1000 < bounded_start_scan {
+                    return IntervalQueryPlan::EndtimeIndex;
+                }
+            }
+        }
+
+        IntervalQueryPlan::BoundedStarttime { lower_start_ns }
     }
 
     /// Re-read the bucket list from the database. A reader instance
@@ -885,14 +1171,16 @@ impl DatastoreInstance {
     ) -> Result<(), DatastoreError> {
         let bucket = (self.get_bucket(bucket_id))?;
         // Delete all events in bucket
-        match conn.execute("DELETE FROM events WHERE bucketrow = ?1", [&bucket.bid]) {
-            Ok(_) => (),
-            Err(err) => return Err(DatastoreError::InternalError(err.to_string())),
-        }
+        let events_deleted =
+            match conn.execute("DELETE FROM events WHERE bucketrow = ?1", [&bucket.bid]) {
+                Ok(n) => n as i64,
+                Err(err) => return Err(DatastoreError::InternalError(err.to_string())),
+            };
         // Delete bucket itself
         match conn.execute("DELETE FROM buckets WHERE id = ?1", [&bucket.bid]) {
-            Ok(_) => {
+            Ok(n) => {
                 self.buckets_cache.remove(bucket_id);
+                self.on_delete_rows(bucket.bid, events_deleted + n as i64);
                 Ok(())
             }
             Err(err) => match err {
@@ -984,6 +1272,8 @@ impl DatastoreInstance {
         // same all-or-nothing reason as above.
         validate_event_ids(conn, bucket_id, bucket.bid, &events)?;
 
+        let bid = bucket.bid.unwrap();
+        let mut rows_changed: i64 = 0;
         let mut stmt = match conn.prepare_cached(
             "
                 INSERT OR REPLACE INTO events(bucketrow, id, starttime, endtime, data)
@@ -996,17 +1286,18 @@ impl DatastoreInstance {
                 )))
             }
         };
-        for (event, (starttime_nanos, endtime_nanos)) in events.iter_mut().zip(nanos) {
+        for (event, &(starttime_nanos, endtime_nanos)) in events.iter_mut().zip(nanos.iter()) {
             let data = serde_json::to_string(&event.data).unwrap();
             let res = stmt.execute([
-                &bucket.bid.unwrap(),
+                &bid,
                 &event.id as &dyn ToSql,
                 &starttime_nanos,
                 &endtime_nanos,
                 &data as &dyn ToSql,
             ]);
             match res {
-                Ok(_) => {
+                Ok(n) => {
+                    rows_changed += n as i64;
                     self.update_endtime(&mut bucket, event);
                     let rowid = conn.last_insert_rowid();
                     event.id = Some(rowid);
@@ -1018,6 +1309,11 @@ impl DatastoreInstance {
                 }
             };
         }
+        self.on_write_events(
+            bid,
+            rows_changed,
+            nanos.iter().map(|&(s, e)| e.checked_sub(s)),
+        );
         Ok(events)
     }
 
@@ -1028,6 +1324,7 @@ impl DatastoreInstance {
         event_ids: Vec<i64>,
     ) -> Result<(), DatastoreError> {
         let mut bucket = self.get_bucket(bucket_id)?;
+        let mut rows_changed: i64 = 0;
         let mut stmt = match conn.prepare_cached(
             "
                 DELETE FROM events
@@ -1043,7 +1340,7 @@ impl DatastoreInstance {
         for id in event_ids {
             let res = stmt.execute([&bucket.bid.unwrap(), &id as &dyn ToSql]);
             match res {
-                Ok(_) => {}
+                Ok(n) => rows_changed += n as i64,
                 Err(err) => {
                     return Err(DatastoreError::InternalError(format!(
                         "Failed to delete event with id {id} in bucket {bucket_id}: {err:?}"
@@ -1051,6 +1348,8 @@ impl DatastoreInstance {
                 }
             };
         }
+        // Deleting rows can only shrink max duration, so any cached bound stays valid.
+        self.on_delete_rows(None, rows_changed);
         // Deletion can shrink (or empty) the bucket's time span. prefer_endtime_index
         // estimates selectivity from these cached bounds, so refresh them here -
         // otherwise a bucket trimmed down after this call keeps the stale, wider
@@ -1156,9 +1455,10 @@ impl DatastoreInstance {
             }
         };
         let (starttime_nanos, endtime_nanos) = event_nanos(event)?;
+        let bid = bucket.bid.unwrap();
         let data = serde_json::to_string(&event.data).unwrap();
         match stmt.execute([
-            &bucket.bid.unwrap(),
+            &bid,
             &starttime_nanos,
             &endtime_nanos,
             &data as &dyn ToSql,
@@ -1169,7 +1469,10 @@ impl DatastoreInstance {
                     "replace_last_event matched 0 rows for event_id {event_id} - cache/DB inconsistency"
                 )))
             }
-            Ok(_) => self.update_endtime(&mut bucket, event),
+            Ok(n) => {
+                self.update_endtime(&mut bucket, event);
+                self.on_write_events(bid, n as i64, [endtime_nanos.checked_sub(starttime_nanos)]);
+            }
             Err(err) => {
                 return Err(DatastoreError::InternalError(format!(
                     "Failed to execute replace_last_event SQL statement: {err}"
@@ -1307,38 +1610,56 @@ impl DatastoreInstance {
             None => -1,
         };
 
-        let source = events_source(
-            self.db_version,
-            prefer_endtime_index(&bucket, starttime_filter_ns, endtime_filter_ns, limit_opt),
+        let bid = bucket.bid.unwrap();
+        let plan = self.plan_interval_query(
+            conn,
+            &bucket,
+            starttime_filter_ns,
+            endtime_filter_ns,
+            limit_opt,
         );
-        let sql = format!(
-            "SELECT id, starttime, endtime, data
-             FROM {source}
-             WHERE bucketrow = ?1 AND endtime >= ?2 AND starttime <= ?3
-             ORDER BY starttime DESC, endtime ASC, id ASC LIMIT ?4"
-        );
-        let mut stmt = match conn.prepare_cached(&sql) {
-            Ok(stmt) => stmt,
-            Err(err) => {
-                return Err(DatastoreError::InternalError(format!(
-                    "Failed to prepare get_events SQL statement: {err}"
-                )))
+        let mut stmt = match plan {
+            IntervalQueryPlan::BoundedStarttime { .. } => conn.prepare_cached(
+                "SELECT id, starttime, endtime, data
+                 FROM events INDEXED BY events_bucketrow_starttime_endtime_index
+                 WHERE bucketrow = ?1 AND starttime >= ?2 AND starttime <= ?3 AND endtime >= ?4
+                 ORDER BY starttime DESC, endtime ASC, id ASC LIMIT ?5",
+            ),
+            IntervalQueryPlan::UnboundedStarttime | IntervalQueryPlan::EndtimeIndex => {
+                let source = events_source(
+                    self.db_version,
+                    matches!(plan, IntervalQueryPlan::EndtimeIndex),
+                );
+                let sql = format!(
+                    "SELECT id, starttime, endtime, data
+                     FROM {source}
+                     WHERE bucketrow = ?1 AND endtime >= ?2 AND starttime <= ?3
+                     ORDER BY starttime DESC, endtime ASC, id ASC LIMIT ?4"
+                );
+                conn.prepare_cached(&sql)
             }
-        };
+        }
+        .map_err(|err| {
+            DatastoreError::InternalError(format!(
+                "Failed to prepare get_events SQL statement: {err}"
+            ))
+        })?;
 
-        let mut rows = match stmt.query([
-            &bucket.bid.unwrap(),
-            &starttime_filter_ns,
-            &endtime_filter_ns,
-            &limit,
-        ]) {
-            Ok(rows) => rows,
-            Err(err) => {
-                return Err(DatastoreError::InternalError(format!(
-                    "Failed to map get_events SQL statement: {err}"
-                )))
+        let mut rows = match plan {
+            IntervalQueryPlan::BoundedStarttime { lower_start_ns } => stmt.query([
+                &bid,
+                &lower_start_ns,
+                &endtime_filter_ns,
+                &starttime_filter_ns,
+                &limit,
+            ]),
+            IntervalQueryPlan::UnboundedStarttime | IntervalQueryPlan::EndtimeIndex => {
+                stmt.query([&bid, &starttime_filter_ns, &endtime_filter_ns, &limit])
             }
-        };
+        }
+        .map_err(|err| {
+            DatastoreError::InternalError(format!("Failed to map get_events SQL statement: {err}"))
+        })?;
         loop {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
@@ -1457,38 +1778,53 @@ impl DatastoreInstance {
             return Ok(0);
         }
 
-        let source = events_source(
-            self.db_version,
-            prefer_endtime_index(&bucket, starttime_filter_ns, endtime_filter_ns, None),
-        );
-        let sql = format!(
-            "SELECT count(*) FROM {source}
-             WHERE bucketrow = ?1 AND endtime >= ?2 AND starttime <= ?3"
-        );
-        let mut stmt = match conn.prepare_cached(&sql) {
-            Ok(stmt) => stmt,
-            Err(err) => {
-                return Err(DatastoreError::InternalError(format!(
-                    "Failed to prepare get_event_count SQL statement: {err}",
-                )))
+        let bid = bucket.bid.unwrap();
+        let plan =
+            self.plan_interval_query(conn, &bucket, starttime_filter_ns, endtime_filter_ns, None);
+        let mut stmt = match plan {
+            IntervalQueryPlan::BoundedStarttime { .. } => conn.prepare_cached(
+                "SELECT count(*)
+                 FROM events INDEXED BY events_bucketrow_starttime_endtime_index
+                 WHERE bucketrow = ?1 AND starttime >= ?2 AND starttime <= ?3 AND endtime >= ?4",
+            ),
+            IntervalQueryPlan::UnboundedStarttime | IntervalQueryPlan::EndtimeIndex => {
+                let source = events_source(
+                    self.db_version,
+                    matches!(plan, IntervalQueryPlan::EndtimeIndex),
+                );
+                let sql = format!(
+                    "SELECT count(*) FROM {source}
+                     WHERE bucketrow = ?1 AND endtime >= ?2 AND starttime <= ?3"
+                );
+                conn.prepare_cached(&sql)
             }
-        };
+        }
+        .map_err(|err| {
+            DatastoreError::InternalError(format!(
+                "Failed to prepare get_event_count SQL statement: {err}",
+            ))
+        })?;
 
-        let count = match stmt.query_row(
-            [
-                &bucket.bid.unwrap(),
-                &starttime_filter_ns,
-                &endtime_filter_ns,
-            ],
-            |row| row.get(0),
-        ) {
-            Ok(count) => count,
-            Err(err) => {
-                return Err(DatastoreError::InternalError(format!(
-                    "Failed to query get_event_count SQL statement: {err}"
-                )))
-            }
-        };
+        let count = match plan {
+            IntervalQueryPlan::BoundedStarttime { lower_start_ns } => stmt.query_row(
+                [
+                    &bid,
+                    &lower_start_ns,
+                    &endtime_filter_ns,
+                    &starttime_filter_ns,
+                ],
+                |row| row.get(0),
+            ),
+            IntervalQueryPlan::UnboundedStarttime | IntervalQueryPlan::EndtimeIndex => stmt
+                .query_row([&bid, &starttime_filter_ns, &endtime_filter_ns], |row| {
+                    row.get(0)
+                }),
+        }
+        .map_err(|err| {
+            DatastoreError::InternalError(format!(
+                "Failed to query get_event_count SQL statement: {err}"
+            ))
+        })?;
 
         Ok(count)
     }
@@ -1916,5 +2252,323 @@ mod inference_tests {
     fn infer_db_version_zero_for_empty_db() {
         let conn = Connection::open_in_memory().unwrap();
         assert_eq!(_infer_db_version(&conn), 0);
+    }
+}
+
+#[cfg(test)]
+mod interval_bound_tests {
+    use super::*;
+    use crate::Datastore;
+
+    fn make_bucket(id: &str) -> Bucket {
+        Bucket {
+            id: id.to_owned(),
+            _type: "test".to_owned(),
+            client: "test".to_owned(),
+            hostname: "test".to_owned(),
+            bid: None,
+            created: None,
+            data: Default::default(),
+            metadata: Default::default(),
+            events: None,
+            last_updated: None,
+        }
+    }
+
+    fn ev(start_s: i64, dur_s: i64, label: &str) -> Event {
+        let mut data = serde_json::Map::new();
+        data.insert("label".into(), Value::String(label.into()));
+        Event {
+            id: None,
+            timestamp: DateTime::from_timestamp(start_s, 0).unwrap(),
+            duration: Duration::seconds(dur_s),
+            data,
+        }
+    }
+
+    /// Compare `get_events`, `get_events_unclipped`, and `get_event_count` with
+    /// duration-bounded planning against a v4-style unbounded reference query
+    /// over overlapping, zero-duration, negative-duration, tied, and pre-epoch events.
+    #[test]
+    fn bounded_interval_queries_match_unbounded_reference() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        ds.create_bucket(&conn, make_bucket("b")).unwrap();
+
+        let base = 1_700_000_000i64;
+        let span = 200 * 86_400i64;
+        let events = vec![
+            ev(-500, 100, "pre-epoch"),
+            ev(base, 60, "start"),
+            ev(base + 10_000, 3600, "hour-long"),
+            ev(base + span / 2 - 7200, 10_000, "spans-mid"),
+            ev(base + span / 2, 0, "zero-dur"),
+            ev(base + span / 2, 120, "tie-1"),
+            ev(base + span / 2, 120, "tie-2"),
+            ev(base + span / 2 + 50, -30, "neg-dur"),
+            ev(base + span - 60, 10, "recent"),
+            ev(base + span, 5, "end"),
+        ];
+        ds.insert_events(&conn, "b", events).unwrap();
+
+        // Separate reference instance forced to db_version = 4 (unbounded scan).
+        let mut ref_ds = DatastoreInstance::new(&conn, false).unwrap();
+        ref_ds.db_version = 4;
+
+        let mid = base + span / 2;
+        let windows = [
+            (None, None),
+            (Some(-600), Some(-300)),
+            (Some(base), Some(base + 500)),
+            (Some(mid - 100), Some(mid + 100)),
+            (Some(mid), Some(mid)),
+            (Some(mid + 1000), Some(mid + 2000)),
+            (Some(base + span - 100), Some(base + span + 100)),
+            (Some(base + span + 1000), Some(base + span + 2000)),
+        ];
+        let limits = [None, Some(0), Some(1), Some(2), Some(50)];
+
+        for (s_opt, e_opt) in windows {
+            let s = s_opt.map(|t| DateTime::from_timestamp(t, 0).unwrap());
+            let e = e_opt.map(|t| DateTime::from_timestamp(t, 0).unwrap());
+
+            assert_eq!(
+                ds.get_event_count(&conn, "b", s, e).unwrap(),
+                ref_ds.get_event_count(&conn, "b", s, e).unwrap(),
+                "count mismatch for ({s_opt:?}, {e_opt:?})"
+            );
+
+            for lim in limits {
+                let got_clipped = ds.get_events(&conn, "b", s, e, lim).unwrap();
+                let exp_clipped = ref_ds.get_events(&conn, "b", s, e, lim).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&got_clipped).unwrap(),
+                    serde_json::to_value(&exp_clipped).unwrap(),
+                    "clipped mismatch for ({s_opt:?}, {e_opt:?}, {lim:?})"
+                );
+
+                let got_unclipped = ds.get_events_unclipped(&conn, "b", s, e, lim).unwrap();
+                let exp_unclipped = ref_ds.get_events_unclipped(&conn, "b", s, e, lim).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&got_unclipped).unwrap(),
+                    serde_json::to_value(&exp_unclipped).unwrap(),
+                    "unclipped mismatch for ({s_opt:?}, {e_opt:?}, {lim:?})"
+                );
+            }
+        }
+
+        // Verify the bounded plan was actually selected for a middle window.
+        let bucket = ds.get_bucket("b").unwrap();
+        let plan = ds.plan_interval_query(
+            &conn,
+            &bucket,
+            (mid - 100) * 1_000_000_000,
+            (mid + 100) * 1_000_000_000,
+            None,
+        );
+        assert!(
+            matches!(plan, IntervalQueryPlan::BoundedStarttime { .. }),
+            "expected BoundedStarttime for middle window, got {plan:?}"
+        );
+    }
+
+    /// Inserting a longer event, merging a longer heartbeat, or mutating SQLite
+    /// directly on the same connection must never let a stale duration bound
+    /// hide an overlapping event.
+    #[test]
+    fn duration_bound_updates_on_writes_and_invalidates_on_raw_sql() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        ds.create_bucket(&conn, make_bucket("b")).unwrap();
+
+        let base = 1_700_000_000i64;
+        let span = 100 * 86_400i64;
+        ds.insert_events(
+            &conn,
+            "b",
+            vec![ev(base, 10, "a"), ev(base + span, 10, "z")],
+        )
+        .unwrap();
+
+        // Trigger duration cache population (middle query -> max_duration = 10s).
+        let mid = base + span / 2;
+        let mid_dt = DateTime::from_timestamp(mid, 0).unwrap();
+        let mid_end_dt = DateTime::from_timestamp(mid + 60, 0).unwrap();
+        assert_eq!(
+            ds.get_events(&conn, "b", Some(mid_dt), Some(mid_end_dt), None)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // 1. insert_events with a much longer duration (5000s) overlapping mid.
+        ds.insert_events(&conn, "b", vec![ev(mid - 4000, 5000, "long-insert")])
+            .unwrap();
+        let found = ds
+            .get_events(&conn, "b", Some(mid_dt), Some(mid_end_dt), None)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].data["label"], "long-insert");
+
+        // 2. heartbeat extending the latest event's duration beyond 5000s.
+        let mut last_hb = HashMap::new();
+        let hb_start = base + span + 100;
+        ds.heartbeat(&conn, "b", ev(hb_start, 10, "hb"), 10_000.0, &mut last_hb)
+            .unwrap();
+        ds.heartbeat(
+            &conn,
+            "b",
+            ev(hb_start + 8000, 10, "hb"),
+            10_000.0,
+            &mut last_hb,
+        )
+        .unwrap();
+        let found_hb = ds
+            .get_events(
+                &conn,
+                "b",
+                Some(DateTime::from_timestamp(hb_start + 7500, 0).unwrap()),
+                Some(DateTime::from_timestamp(hb_start + 7600, 0).unwrap()),
+                None,
+            )
+            .unwrap();
+        assert_eq!(found_hb.len(), 1);
+        assert_eq!(found_hb[0].data["label"], "hb");
+
+        // 3. Direct raw SQL insert bypassing DatastoreInstance, even followed by a
+        // normal DatastoreInstance write: total_changes mismatch still invalidates.
+        let raw_start = (mid - 50_000) * 1_000_000_000;
+        let raw_end = (mid + 50) * 1_000_000_000;
+        conn.execute(
+            "INSERT INTO events(bucketrow, starttime, endtime, data) VALUES (1, ?1, ?2, '{\"label\":\"raw\"}')",
+            params![raw_start, raw_end],
+        )
+        .unwrap();
+        ds.insert_events(&conn, "b", vec![ev(base + span + 20_000, 5, "after-raw")])
+            .unwrap();
+        let found_after_raw = ds
+            .get_events(&conn, "b", Some(mid_dt), Some(mid_end_dt), None)
+            .unwrap();
+        assert_eq!(found_after_raw.len(), 2);
+        assert!(found_after_raw.iter().any(|e| e.data["label"] == "raw"));
+    }
+
+    /// A `FileReader` that cached a short `max_duration` must invalidate its
+    /// cache via `PRAGMA data_version` when the writer commits a longer event.
+    #[test]
+    fn file_reader_invalidates_duration_bound_after_writer_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("reader_dur.sqlite")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let writer = Datastore::new(path.clone(), false);
+        writer.create_bucket(&make_bucket("b")).unwrap();
+
+        let base = 1_700_000_000i64;
+        let span = 100 * 86_400i64;
+        writer
+            .insert_events("b", &[ev(base, 10, "a"), ev(base + span, 10, "z")])
+            .unwrap();
+        writer.force_commit().unwrap();
+
+        let reader = Datastore::open_reader(path).unwrap();
+        let mid = base + span / 2;
+        let mid_dt = DateTime::from_timestamp(mid, 0).unwrap();
+        let mid_end_dt = DateTime::from_timestamp(mid + 60, 0).unwrap();
+
+        // Populate reader's duration cache (max_duration = 10s).
+        assert_eq!(
+            reader
+                .get_events("b", Some(mid_dt), Some(mid_end_dt), None)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Writer inserts a 20,000s event that starts well before `mid - 10s`
+        // and overlaps `mid`, then commits.
+        writer
+            .insert_events("b", &[ev(mid - 15_000, 20_000, "writer-long")])
+            .unwrap();
+        writer.force_commit().unwrap();
+
+        let found = reader
+            .get_events("b", Some(mid_dt), Some(mid_end_dt), None)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].data["label"], "writer-long");
+        assert_eq!(
+            reader
+                .get_event_count("b", Some(mid_dt), Some(mid_end_dt))
+                .unwrap(),
+            1
+        );
+
+        reader.close();
+        writer.close();
+    }
+
+    /// Extreme pre-epoch to far-future events whose `endtime - starttime`
+    /// overflows signed 64-bit nanoseconds must fall back cleanly to unbounded
+    /// queries instead of panicking or dropping rows.
+    #[test]
+    fn duration_overflow_falls_back_to_unbounded_without_missing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        ds.create_bucket(&conn, make_bucket("b")).unwrap();
+
+        // Insert directly so endtime - starttime overflows i64 (SQLite promotes to REAL).
+        let very_early = i64::MIN / 2 - 1_000_000_000;
+        let very_late = i64::MAX / 2 + 1_000_000_000;
+        conn.execute(
+            "INSERT INTO events(bucketrow, starttime, endtime, data) VALUES (1, ?1, ?2, '{\"label\":\"huge\"}')",
+            params![very_early, very_late],
+        )
+        .unwrap();
+        let mut ds = DatastoreInstance::new(&conn, false).unwrap();
+
+        let mid = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mid_end = DateTime::from_timestamp(1_700_000_060, 0).unwrap();
+        let events = ds
+            .get_events(&conn, "b", Some(mid), Some(mid_end), None)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data["label"], "huge");
+        assert_eq!(
+            ds.get_event_count(&conn, "b", Some(mid), Some(mid_end))
+                .unwrap(),
+            1
+        );
+    }
+
+    /// A cold sparse recent limited query (like incremental aw-sync) uses
+    /// `EndtimeIndex` directly without paying a full bucket duration scan.
+    #[test]
+    fn cold_sparse_limited_query_uses_endtime_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        ds.create_bucket(&conn, make_bucket("b")).unwrap();
+
+        let base = 1_700_000_000i64;
+        let span = 730 * 86_400i64;
+        ds.insert_events(
+            &conn,
+            "b",
+            vec![ev(base, 10, "old"), ev(base + span, 10, "new")],
+        )
+        .unwrap();
+        let bucket = ds.get_bucket("b").unwrap();
+
+        let plan = ds.plan_interval_query(
+            &conn,
+            &bucket,
+            (base + span - 300) * 1_000_000_000,
+            (base + span + 100) * 1_000_000_000,
+            Some(100),
+        );
+        assert_eq!(plan, IntervalQueryPlan::EndtimeIndex);
     }
 }

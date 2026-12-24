@@ -1396,66 +1396,70 @@ fn reconcile_retry_page(
     Ok(page.deleted_rows)
 }
 
-/// One page of the source's events: those starting in `(older_end, end]`, where `end` is the
-/// bound it was fetched with. The page after it takes over exactly at `older_end`, so every event
-/// is in one page only, including those with the same timestamp as others.
+/// One page of the source's events: those that start before the bound it was fetched with, down to
+/// and including `older_before`, the bound of the next older page.
+///
+/// The bounds are whole milliseconds, for two reasons. Python doesn't round them in a query. And it
+/// stores all events of a millisecond with the same start, so they can only be counted together
+/// when a retry looks for what is there already: a page must not end between them.
 struct Page {
     /// Oldest first, with the source's IDs
     events: Vec<Event>,
-    /// The `end` of the next older page, or `None` if there's nothing older left
-    older_end: Option<DateTime<Utc>>,
-    /// The events are not cut off at `end`
+    /// `None` if there's nothing older left
+    older_before: Option<DateTime<Utc>>,
+    /// The events are not cut off at the bound
     whole: bool,
 }
 
-/// Fetches the newest page of events up to `end`.
-///
-/// A full page usually ends in the middle of a run of events with one timestamp, so it leaves that
-/// whole run to the next older page, whose `end` is inclusive.
+/// Fetches the newest page of events that start before `before`.
 fn fetch_page(
     ds_from: &dyn AccessMethod,
     bucket_id: &str,
     resume: Option<DateTime<Utc>>,
-    end: Option<DateTime<Utc>>,
+    before: Option<DateTime<Utc>>,
 ) -> Result<Page, String> {
-    let mut events = ds_from.get_events(bucket_id, resume, end, Some(BATCH_SIZE as u64))?;
+    let millisecond = Duration::milliseconds(1);
+    // The `end` of a query is inclusive
+    let is_before = |e: &Event| before.is_none_or(|before| e.timestamp < before);
+    let mut events = ds_from.get_events(bucket_id, resume, before, Some(BATCH_SIZE as u64))?;
     // Oldest first. This also preserves consistent ID assignment across source and
     // destination, which the sync tests rely on.
     events.reverse();
-    let bounds = events.first().zip(events.last());
-    let (oldest, newest) = match bounds {
-        Some((oldest, newest)) if events.len() >= BATCH_SIZE => {
-            (oldest.timestamp, newest.timestamp)
+    let (oldest, newest) = match (events.first(), events.last()) {
+        (Some(oldest), Some(newest)) if events.len() >= BATCH_SIZE => {
+            (start_cohort(oldest.timestamp), newest.timestamp)
         }
         _ => {
-            // Python rounds `end` up to a millisecond. What starts after it is in the newer page.
-            events.retain(|e| end.is_none_or(|end| e.timestamp <= end));
+            events.retain(is_before);
             return Ok(Page {
                 events,
-                older_end: None,
+                older_before: None,
                 whole: false,
             });
         }
     };
-    if oldest < newest && end.is_none_or(|end| oldest < end) {
-        events.retain(|e| e.timestamp > oldest && end.is_none_or(|end| e.timestamp <= end));
+    // There can be more events in the oldest millisecond than fit in this page, so leave all of
+    // them to the next older one.
+    let from = oldest + millisecond;
+    if from <= newest && before.is_none_or(|before| from < before) {
+        events.retain(|e| e.timestamp >= from && is_before(e));
         return Ok(Page {
             events,
-            older_end: Some(oldest),
+            older_before: Some(from),
             whole: false,
         });
     }
 
-    // More events than fit in a page share one timestamp (or, with an `end` that was rounded up,
-    // one millisecond), so `end` alone can't get past them. Fetch their complete millisecond, then
-    // go on from the one before: that bound is aligned, so Python doesn't round it back up.
-    let boundary = end.map_or(oldest, |end| oldest.min(end));
-    let older_end = start_cohort(boundary) - Duration::milliseconds(1);
-    // Python rounds the resume bound down, and cuts events off there
-    let at_resume =
-        resume.is_some_and(|start| boundary <= start && boundary >= start_cohort(start));
-    let mut events =
-        ds_from.get_events_unclipped(bucket_id, Some(older_end), Some(boundary), None)?;
+    // More events than fit in a page start in one millisecond, so fetch it completely. Take the one
+    // before it along: a query that ends where this one starts would find the same events again.
+    let before = before.unwrap_or(from);
+    let from = before - millisecond * 2;
+    let mut events = ds_from.get_events_unclipped(
+        bucket_id,
+        Some(from),
+        Some(before - Duration::nanoseconds(1)),
+        None,
+    )?;
     events.reverse();
     events.retain_mut(|event| {
         if let Some(start) = resume {
@@ -1467,20 +1471,19 @@ fn fetch_page(
                 event.timestamp = start;
             }
         }
-        event.timestamp > older_end && (event.timestamp <= boundary || at_resume)
+        event.timestamp >= from && event.timestamp < before
     });
     Ok(Page {
         events,
-        // Nothing older than the resume bound is left. Rounded, it would select these events again.
-        older_end: Some(older_end).filter(|end| resume.is_none_or(|start| *end >= start)),
+        older_before: Some(from).filter(|from| resume.is_none_or(|start| start < *from)),
         whole: true,
     })
 }
 
 /// A page that `sync_one` found on its way back and fetches again when it is its turn.
 struct PlannedPage {
-    end: DateTime<Utc>,
-    older_end: Option<DateTime<Utc>>,
+    before: DateTime<Utc>,
+    older_before: Option<DateTime<Utc>>,
 }
 
 /// Syncs a single bucket from one datastore to another
@@ -1555,58 +1558,59 @@ fn sync_one(
     // again (ActivityWatch/aw-server-rust#875). The checkpoint covers the first case only: it
     // stays in `ds_to`'s settings, which a peer doesn't read.
     //
-    // So walk back once and note where each page ends, then write from the oldest page to the
+    // So walk back once and note where each page starts, then write from the oldest page to the
     // newest. The two pages at the ends are kept and only those in between are fetched again, so
     // peak memory stays O(BATCH_SIZE), not O(total events in the bucket). Only a run of events
-    // with one timestamp that is longer than a page has to be loaded as a whole.
-    let fetch = |end| fetch_page(ds_from, &bucket_from.id, resume_sync_at, end);
+    // in one millisecond that is longer than a page has to be loaded as a whole.
+    let fetch = |before| fetch_page(ds_from, &bucket_from.id, resume_sync_at, before);
     let mut newest_page: Option<Page> = None;
     let mut pages_between: Vec<PlannedPage> = Vec::new(); // newest page first
     let mut oldest_page = fetch(None)?;
-    let mut oldest_page_end: Option<DateTime<Utc>> = None;
-    while let Some(end) = oldest_page.older_end {
-        let newer = std::mem::replace(&mut oldest_page, fetch(Some(end))?);
-        match oldest_page_end.replace(end) {
+    let mut oldest_page_before: Option<DateTime<Utc>> = None;
+    while let Some(before) = oldest_page.older_before {
+        let newer = std::mem::replace(&mut oldest_page, fetch(Some(before))?);
+        match oldest_page_before.replace(before) {
             None => newest_page = Some(newer),
-            Some(newer_end) => pages_between.push(PlannedPage {
-                end: newer_end,
-                older_end: newer.older_end,
+            Some(newer_before) => pages_between.push(PlannedPage {
+                before: newer_before,
+                older_before: newer.older_before,
             }),
         }
     }
 
     let mut deleted_rows = reconciliation.deleted_rows;
     // Leaves only what is still missing in the destination.
-    let mut prepare_page = |page: Page, end: Option<DateTime<Utc>>| -> Result<Vec<Event>, String> {
-        let mut events = page.events;
-        // These source IDs were already matched or copied as complete rows. Filtering by ID avoids
-        // rounding fingerprints, or consuming a genuine point event that happens to share another
-        // event's end and payload.
-        events.retain(|e| {
-            !e.id
-                .is_some_and(|id| reconciliation.source_ids.contains(&id))
-        });
-        // get_events cuts events off at `end`, those that start there to nothing
-        // (ActivityWatch/aw-server-rust#874). Get their duration back.
-        if let Some(end) = end.filter(|_| !page.whole) {
-            for event in &mut events {
-                if event.timestamp + event.duration >= end {
-                    let id = event
-                        .id
-                        .ok_or("Cannot recover a clipped event without an ID")?;
-                    let full = ds_from.get_event(&bucket_from.id, id)?;
-                    event.duration = full.timestamp + full.duration - event.timestamp;
+    let mut prepare_page =
+        |page: Page, before: Option<DateTime<Utc>>| -> Result<Vec<Event>, String> {
+            let mut events = page.events;
+            // These source IDs were already matched or copied as complete rows. Filtering by ID avoids
+            // rounding fingerprints, or consuming a genuine point event that happens to share another
+            // event's end and payload.
+            events.retain(|e| {
+                !e.id
+                    .is_some_and(|id| reconciliation.source_ids.contains(&id))
+            });
+            // get_events cuts events off at the end of the query
+            // (ActivityWatch/aw-server-rust#874). Get their duration back.
+            if let Some(end) = before.filter(|_| !page.whole) {
+                for event in &mut events {
+                    if event.timestamp + event.duration >= end {
+                        let id = event
+                            .id
+                            .ok_or("Cannot recover a clipped event without an ID")?;
+                        let full = ds_from.get_event(&bucket_from.id, id)?;
+                        event.duration = full.timestamp + full.duration - event.timestamp;
+                    }
                 }
             }
-        }
-        if recovering && !events.is_empty() {
-            deleted_rows +=
-                reconcile_retry_page(ds_from, ds_to, &bucket_from, &bucket_to, &mut events)?;
-        }
-        // Unset ID on events, as they are not globally unique
-        events.iter_mut().for_each(|e| e.id = None);
-        Ok(events)
-    };
+            if recovering && !events.is_empty() {
+                deleted_rows +=
+                    reconcile_retry_page(ds_from, ds_to, &bucket_from, &bucket_to, &mut events)?;
+            }
+            // Unset ID on events, as they are not globally unique
+            events.iter_mut().for_each(|e| e.id = None);
+            Ok(events)
+        };
     let mut events_sent = 0usize;
     let mut write_events = |events: Vec<Event>| -> Result<(), String> {
         for batch in events.chunks(BATCH_SIZE) {
@@ -1629,25 +1633,25 @@ fn sync_one(
         && !oldest_page.whole
         && !reconciliation.tail_reconciled
         && !recovering;
-    let mut oldest_events = prepare_page(oldest_page, oldest_page_end)?;
+    let mut oldest_events = prepare_page(oldest_page, oldest_page_before)?;
     if use_heartbeat && !oldest_events.is_empty() {
         let oldest = oldest_events.remove(0);
         ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
     }
     write_events(oldest_events)?;
     for planned in pages_between.iter().rev() {
-        let page = fetch(Some(planned.end))?;
+        let page = fetch(Some(planned.before))?;
         // Events may have been added to the source since this page was planned (e.g. by an
         // importer), or deleted. If the page now begins later than it did, there is a gap before
         // it; if it begins earlier, it repeats what is written already. So stop here: that much
         // is complete, and the next pass continues from there.
-        if page.older_end != planned.older_end {
+        if page.older_before != planned.older_before {
             return Err(format!(
                 "Bucket '{}' changed during sync, the next pass will continue",
                 bucket_from.id
             ));
         }
-        write_events(prepare_page(page, Some(planned.end))?)?;
+        write_events(prepare_page(page, Some(planned.before))?)?;
     }
     if let Some(page) = newest_page {
         write_events(prepare_page(page, None)?)?;
@@ -2086,6 +2090,8 @@ mod interrupted_sync_tests {
         fails_at: usize,
         fetches: Cell<usize>,
         before_fetch: Box<dyn Fn(usize) + 'a>,
+        /// Store starts like Python does, without what is below a millisecond
+        floors_starts: bool,
     }
 
     impl<'a> Proxy<'a> {
@@ -2096,6 +2102,7 @@ mod interrupted_sync_tests {
                 fails_at: usize::MAX,
                 fetches: Cell::new(0),
                 before_fetch: Box::new(|_| ()),
+                floors_starts: false,
             }
         }
         fn write(&self) -> Result<(), String> {
@@ -2104,6 +2111,12 @@ mod interrupted_sync_tests {
             }
             self.writes.set(self.writes.get() + 1);
             Ok(())
+        }
+        fn stored(&self, mut event: Event) -> Event {
+            if self.floors_starts {
+                event.timestamp = start_cohort(event.timestamp);
+            }
+            event
         }
     }
 
@@ -2145,6 +2158,7 @@ mod interrupted_sync_tests {
         }
         fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
             self.write()?;
+            let events = events.into_iter().map(|e| self.stored(e)).collect();
             AccessMethod::insert_events(self.ds, bucket_id, events)
         }
         fn get_event_count(&self, bucket_id: &str) -> Result<i64, String> {
@@ -2152,7 +2166,7 @@ mod interrupted_sync_tests {
         }
         fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String> {
             self.write()?;
-            AccessMethod::heartbeat(self.ds, bucket_id, event, duration)
+            AccessMethod::heartbeat(self.ds, bucket_id, self.stored(event), duration)
         }
         fn delete_events_by_id(&self, bucket_id: &str, ids: Vec<i64>) -> Result<(), String> {
             AccessMethod::delete_events_by_id(self.ds, bucket_id, ids)
@@ -2240,6 +2254,45 @@ mod interrupted_sync_tests {
             partial_passes >= 3,
             "the passes were not interrupted halfway"
         );
+    }
+
+    #[test]
+    fn a_retry_counts_all_events_of_a_millisecond_together() {
+        // Python stores them with one start, so a page must not end between them.
+        let (bucket, _) = source();
+        let bucket = bucket.get_bucket("bucket-0").unwrap();
+        let first = start_cohort(Utc::now() - Duration::hours(1));
+        for per_ms in [2, 3, 4, 7, 23] {
+            let ds = Datastore::new_in_memory(false);
+            ds.create_bucket(&bucket).unwrap();
+            let all: Vec<Event> = (0..EVENTS)
+                .map(|i| {
+                    let at = Duration::milliseconds(i / per_ms)
+                        + Duration::microseconds(1000 / per_ms * (i % per_ms));
+                    event(first + at, 1, "same")
+                })
+                .collect();
+            ds.insert_events("bucket-0", &all).unwrap();
+            ds.force_commit().unwrap();
+            let floored: Vec<_> = all.iter().map(|e| start_cohort(e.timestamp)).collect();
+            for fails_at in 0.. {
+                let dest = Datastore::new_in_memory(false);
+                let mut proxy = Proxy::new(&dest);
+                proxy.floors_starts = true;
+                proxy.fails_at = fails_at;
+                let first_pass = sync_datastores(&ds, &proxy, false, None, &SyncSpec::default());
+                proxy.fails_at = usize::MAX;
+                sync_datastores(&ds, &proxy, false, None, &SyncSpec::default()).unwrap();
+                assert_eq!(
+                    times(&dest, SYNCED),
+                    floored,
+                    "{per_ms} per millisecond, stopped at write {fails_at}"
+                );
+                if first_pass.is_ok() {
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

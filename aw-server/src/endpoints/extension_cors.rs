@@ -178,6 +178,9 @@ fn is_watcher_endpoint(method: Method, segments: &[&str]) -> bool {
     }
 }
 
+/// What `on_request` decided, kept for `on_response`.
+struct Blocked(bool);
+
 /// Route handler returning 403 for out-of-scope extension requests.
 #[derive(Clone)]
 struct FairingErrorRoute {}
@@ -227,7 +230,9 @@ impl Fairing for ExtensionCorsScope {
         if request.method() == Method::Options {
             return;
         }
-        if self.is_blocked(request) {
+        let blocked = self.is_blocked(request);
+        request.local_cache(|| Blocked(blocked));
+        if blocked {
             debug!(
                 "Blocking extension origin {:?} from {}",
                 request.headers().get_one("Origin"),
@@ -238,7 +243,10 @@ impl Fairing for ExtensionCorsScope {
     }
 
     async fn on_response<'r>(&self, request: &'r Request<'_>, response: &mut Response<'r>) {
-        if self.is_blocked(request) {
+        // Later fairings rewrite the URI of a request they reject (the API key
+        // check does), so judge by the request as it arrived. Otherwise the
+        // extension can't read the 401 and sees only a network error.
+        if request.local_cache(|| Blocked(self.is_blocked(request))).0 {
             for header in CORS_HEADERS {
                 response.remove_header(header);
             }
@@ -347,6 +355,43 @@ mod tests {
         res.headers()
             .get_one("Access-Control-Allow-Origin")
             .map(str::to_string)
+    }
+
+    /// A wrong API key has to reach the extension as a 401. Without the CORS
+    /// headers it can't be told from a server that isn't running.
+    #[test]
+    fn test_watcher_endpoint_api_key_refusal_is_readable() {
+        let state = endpoints::ServerState::new(
+            aw_datastore::Datastore::new_in_memory(false),
+            endpoints::AssetResolver::new(None),
+            "test_id".to_string(),
+        );
+        let mut config = AWConfig {
+            port: 5600,
+            ..Default::default()
+        };
+        config.auth.api_key = Some("secret".to_string());
+        let client =
+            Client::tracked(endpoints::build_rocket(state, config)).expect("valid instance");
+
+        let res = client
+            .post("/api/0/buckets/aw-watcher-web-firefox_testhost/heartbeat?pulsetime=60")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", EXT_ORIGIN))
+            .body("{}")
+            .dispatch();
+        assert_eq!(res.status(), Status::Unauthorized);
+        assert_eq!(allow_origin(&res).as_deref(), Some(EXT_ORIGIN));
+
+        // An endpoint extensions may not use stays unreadable.
+        let res = client
+            .get("/api/0/export")
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", EXT_ORIGIN))
+            .dispatch();
+        assert_eq!(res.status(), Status::Forbidden);
+        assert_eq!(allow_origin(&res), None);
     }
 
     /// The reported exfiltration path: an extension reading the full export.

@@ -87,11 +87,11 @@ pub fn legacy_import_with_progress(
 
 #[cfg(not(target_os = "android"))]
 mod import {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     use rusqlite::types::ToSql;
-    use rusqlite::Connection;
+    use rusqlite::{Connection, Transaction, TransactionBehavior};
 
     use chrono::DateTime;
     use chrono::Duration;
@@ -148,8 +148,10 @@ mod import {
     }
 
     /// Filters out events that are already present in `bucket_id`, matched
-    /// by `event_identity`. Only queries the time range the candidate events
-    /// span, so this stays cheap on a bucket with a long history.
+    /// by `event_identity`. Each stored event accounts for one candidate, so
+    /// identical rows in the legacy database are all kept. Only queries the
+    /// time range the candidate events span, so this stays cheap on a bucket
+    /// with a long history.
     fn dedup_against_existing(
         ds: &mut DatastoreInstance,
         conn: &Connection,
@@ -175,16 +177,36 @@ mod import {
                     "Failed to fetch existing events for dedup in '{bucket_id}': {err:?}"
                 ))
             })?;
-        let existing_identities: HashSet<_> = existing.iter().filter_map(event_identity).collect();
+        let mut stored: HashMap<_, usize> = HashMap::new();
+        for identity in existing.iter().filter_map(event_identity) {
+            *stored.entry(identity).or_default() += 1;
+        }
         Ok(events
             .into_iter()
             .filter(|e| match event_identity(e) {
-                Some(identity) => !existing_identities.contains(&identity),
+                Some(identity) => match stored.get_mut(&identity) {
+                    Some(copies) if *copies > 0 => {
+                        *copies -= 1;
+                        false
+                    }
+                    _ => true,
+                },
                 // Can't compute an identity (e.g. non-representable duration) — keep
                 // it rather than silently drop a legacy event.
                 None => true,
             })
             .collect())
+    }
+
+    /// The row was read, but a column does not hold what it should. Any other
+    /// error means that SQLite could not read on.
+    fn is_unreadable_column(err: &rusqlite::Error) -> bool {
+        matches!(
+            err,
+            rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::Utf8Error(..)
+        )
     }
 
     fn get_legacy_buckets(conn: &Connection) -> Result<Vec<Bucket>, LegacyDatastoreImportError> {
@@ -194,14 +216,16 @@ mod import {
             Ok(stmt) => stmt,
             Err(err) => return Err(LegacyDatastoreImportError::SQLPrepareError(err.to_string())),
         };
+        let unknown = || "unknown".to_string();
         let bucket_rows = match stmt.query_map(&[] as &[&dyn ToSql], |row| {
             Ok(Bucket {
                 bid: row.get(0)?,
                 id: row.get(1)?,
-                _type: row.get(2)?,
-                client: row.get(3)?,
-                hostname: row.get(4)?,
-                created: row.get(5)?,
+                // A damaged description is no reason to lose the bucket's events.
+                _type: row.get(2).unwrap_or_else(|_| unknown()),
+                client: row.get(3).unwrap_or_else(|_| unknown()),
+                hostname: row.get(4).unwrap_or_else(|_| unknown()),
+                created: row.get(5).unwrap_or(None),
                 data: json_map! {},
                 events: None,
                 last_updated: None,
@@ -223,7 +247,15 @@ mod import {
         for bucket_res in bucket_rows {
             match bucket_res {
                 Ok(bucket) => buckets.push(bucket),
-                Err(err) => panic!("{err:?}"),
+                // Without a key or a name its events can't be assigned to anything.
+                Err(err) if is_unreadable_column(&err) => {
+                    warn!("Skipping unreadable legacy bucket: {err}");
+                }
+                Err(err) => {
+                    return Err(LegacyDatastoreImportError::SQLMapError(format!(
+                        "Failed to read legacy buckets: {err}"
+                    )))
+                }
             }
         }
         Ok(buckets)
@@ -247,53 +279,44 @@ mod import {
         Ok(count.max(0) as u64)
     }
 
+    /// Stores the events of `batch` that `bucket_id` does not have yet.
+    ///
+    /// Without an outer transaction each batch commits on its own, so that a
+    /// multi-GB import does not grow the WAL. The write lock is taken before
+    /// looking for stored events: a second server started during the import
+    /// works on the same batches, also in a bucket that this one created.
     fn insert_batch(
         new_ds: &mut DatastoreInstance,
         new_conn: &Connection,
         bucket_id: &str,
-        bucket_existed: bool,
         batch: Vec<Event>,
     ) -> Result<usize, LegacyDatastoreImportError> {
         if batch.is_empty() {
             return Ok(0);
         }
-        let to_insert = if bucket_existed {
-            dedup_against_existing(new_ds, new_conn, bucket_id, batch)?
-        } else {
-            batch
+        let import_error = |action: &str, err: &dyn std::fmt::Debug| {
+            LegacyDatastoreImportError::Import(format!(
+                "Failed to {action} bucket '{bucket_id}': {err:?}"
+            ))
         };
+        let tx = if new_conn.is_autocommit() {
+            Some(
+                Transaction::new_unchecked(new_conn, TransactionBehavior::Immediate)
+                    .map_err(|err| import_error("start transaction for", &err))?,
+            )
+        } else {
+            None
+        };
+        let to_insert = dedup_against_existing(new_ds, new_conn, bucket_id, batch)?;
         let inserted = to_insert.len();
-        if to_insert.is_empty() {
-            return Ok(0);
+        if inserted > 0 {
+            new_ds
+                .insert_events(new_conn, bucket_id, to_insert)
+                .map_err(|err| import_error("insert events to", &err))?;
         }
-        let err_verb = if bucket_existed {
-            "merge legacy events into"
-        } else {
-            "insert events to"
-        };
-        // When the caller did not open an outer transaction, wrap each batch
-        // in its own transaction so we get fast batched commits without
-        // growing a multi-GB WAL across the entire import.
-        if new_conn.is_autocommit() {
-            let tx = new_conn.unchecked_transaction().map_err(|err| {
-                LegacyDatastoreImportError::Import(format!(
-                    "Failed to start transaction for bucket '{bucket_id}': {err:?}"
-                ))
-            })?;
-            if let Err(err) = new_ds.insert_events(&tx, bucket_id, to_insert) {
-                return Err(LegacyDatastoreImportError::Import(format!(
-                    "Failed to {err_verb} bucket '{bucket_id}': {err:?}"
-                )));
-            }
-            tx.commit().map_err(|err| {
-                LegacyDatastoreImportError::Import(format!(
-                    "Failed to commit batch for bucket '{bucket_id}': {err:?}"
-                ))
-            })?;
-        } else if let Err(err) = new_ds.insert_events(new_conn, bucket_id, to_insert) {
-            return Err(LegacyDatastoreImportError::Import(format!(
-                "Failed to {err_verb} bucket '{bucket_id}': {err:?}"
-            )));
+        if let Some(tx) = tx {
+            tx.commit()
+                .map_err(|err| import_error("commit batch for", &err))?;
         }
         Ok(inserted)
     }
@@ -304,7 +327,6 @@ mod import {
         new_ds: &mut DatastoreInstance,
         new_conn: &Connection,
         bucket: &Bucket,
-        bucket_existed: bool,
         batch_size: usize,
         buckets_done: usize,
         buckets_total: usize,
@@ -339,7 +361,7 @@ mod import {
             }
         };
 
-        let mut batch = Vec::with_capacity(batch_size.min(LEGACY_IMPORT_BATCH_SIZE));
+        let mut batch: Vec<Event> = Vec::with_capacity(batch_size.min(LEGACY_IMPORT_BATCH_SIZE));
         let mut total_parsed: usize = 0;
         let mut total_inserted: usize = 0;
         let mut rows_since_flush: u64 = 0;
@@ -383,20 +405,16 @@ mod import {
                             }
                         };
 
-                    batch.push(Event {
-                        id: None,
-                        timestamp,
-                        duration: Duration::nanoseconds(duration_ns),
-                        data,
-                    });
-                    total_parsed += 1;
-
-                    if batch.len() >= batch_size {
+                    // Events of one moment stay in one batch, so that identical ones
+                    // are counted together when looking for stored events.
+                    if batch.len() >= batch_size
+                        && batch.last().is_some_and(|last| last.timestamp != timestamp)
+                    {
                         let to_flush = std::mem::take(&mut batch);
-                        total_inserted +=
-                            insert_batch(new_ds, new_conn, &bucket.id, bucket_existed, to_flush)?;
-                        *events_done += rows_since_flush;
-                        rows_since_flush = 0;
+                        total_inserted += insert_batch(new_ds, new_conn, &bucket.id, to_flush)?;
+                        // The current row belongs to the next batch.
+                        *events_done += rows_since_flush - 1;
+                        rows_since_flush = 1;
                         if let Some(cb) = on_progress {
                             cb(LegacyImportProgress {
                                 buckets_done,
@@ -410,13 +428,16 @@ mod import {
                             bucket.id, buckets_done, buckets_total, *events_done, events_total
                         );
                     }
+
+                    batch.push(Event {
+                        id: None,
+                        timestamp,
+                        duration: Duration::nanoseconds(duration_ns),
+                        data,
+                    });
+                    total_parsed += 1;
                 }
-                // The row was read, but a column does not hold what it should.
-                Err(
-                    err @ (rusqlite::Error::InvalidColumnType(..)
-                    | rusqlite::Error::FromSqlConversionFailure(..)
-                    | rusqlite::Error::Utf8Error(..)),
-                ) => {
+                Err(err) if is_unreadable_column(&err) => {
                     warn!("Skipping corrupt event in bucket {}: {}", bucket_key, err);
                 }
                 // SQLite could not read on, so the rest of the bucket is missing:
@@ -430,7 +451,7 @@ mod import {
         }
 
         if !batch.is_empty() || rows_since_flush > 0 {
-            total_inserted += insert_batch(new_ds, new_conn, &bucket.id, bucket_existed, batch)?;
+            total_inserted += insert_batch(new_ds, new_conn, &bucket.id, batch)?;
             *events_done += rows_since_flush;
         }
 
@@ -506,7 +527,18 @@ mod import {
         for (idx, bucket) in buckets.iter().enumerate() {
             let bucket_existed = match new_ds.create_bucket(new_conn, bucket.clone()) {
                 Ok(_) => false,
-                Err(DatastoreError::BucketAlreadyExists(_)) => true,
+                Err(DatastoreError::BucketAlreadyExists(_)) => {
+                    // Another server may have created it after this one read the list.
+                    if new_ds.get_bucket(&bucket.id).is_err() {
+                        new_ds.reload_buckets(new_conn).map_err(|err| {
+                            LegacyDatastoreImportError::Import(format!(
+                                "Failed to read bucket '{}': {err:?}",
+                                bucket.id
+                            ))
+                        })?;
+                    }
+                    true
+                }
                 Err(err) => {
                     return Err(LegacyDatastoreImportError::Import(format!(
                         "Failed to create bucket '{}': {:?}",
@@ -520,7 +552,6 @@ mod import {
                 new_ds,
                 new_conn,
                 bucket,
-                bucket_existed,
                 batch_size,
                 idx,
                 buckets_total,
@@ -657,11 +688,29 @@ mod import {
             }
         }
 
-        /// An unreadable bucket (no client) makes the importer panic.
-        fn make_import_panic(path: &std::path::Path) {
-            let conn = Connection::open(path).unwrap();
-            conn.execute("UPDATE bucketmodel SET client = NULL", [])
-                .unwrap();
+        /// Runs an import that panics halfway.
+        fn import_with_a_panic(
+            ds: &mut DatastoreInstance,
+            conn: &Connection,
+            path: &std::path::Path,
+            force: bool,
+        ) {
+            let on_progress: LegacyImportProgressCallback =
+                std::sync::Arc::new(|_| panic!("made to panic"));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ds.ensure_legacy_import_with_progress(
+                    conn,
+                    path.to_str(),
+                    force,
+                    Some(&on_progress),
+                )
+            }));
+            assert!(result.is_err());
+        }
+
+        fn count_events(conn: &Connection) -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+                .unwrap()
         }
 
         fn new_datastore() -> (Connection, DatastoreInstance) {
@@ -747,14 +796,14 @@ mod import {
             .unwrap();
 
             let result = legacy_import(&mut ds, &conn, Some(legacy_path.to_str().unwrap()));
-            let expected_operation = if existing_bucket {
-                "Failed to merge legacy events into bucket 'aw-watcher-afk_testhost'"
-            } else {
-                "Failed to insert events to bucket 'aw-watcher-afk_testhost'"
-            };
             match result {
                 Err(LegacyDatastoreImportError::Import(message)) => {
-                    assert!(message.contains(expected_operation), "{message}");
+                    assert!(
+                        message.contains(
+                            "Failed to insert events to bucket 'aw-watcher-afk_testhost'"
+                        ),
+                        "{message}"
+                    );
                     assert!(
                         message.contains("injected event write failure"),
                         "{message}"
@@ -1210,14 +1259,10 @@ mod import {
             let tmp = tempfile::tempdir().unwrap();
             let legacy_path = tmp.path().join("legacy.db");
             write_fixture_legacy_db(&legacy_path, &[]);
-            make_import_panic(&legacy_path);
             let legacy = legacy_path.to_str().unwrap();
             let (conn, mut ds) = new_datastore();
 
-            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = ds.ensure_legacy_import(&conn, Some(legacy), false);
-            }));
-            assert!(panicked.is_err());
+            import_with_a_panic(&mut ds, &conn, &legacy_path, false);
             assert_eq!(
                 ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
                 LEGACY_IMPORT_STATE_FAILED
@@ -1434,7 +1479,6 @@ mod import {
             let archive = tmp.path().join("archive.db");
             let broken = tmp.path().join("broken.db");
             write_fixture_legacy_db(&broken, &[]);
-            make_import_panic(&broken);
             let (conn, ds) = new_datastore();
             ds.insert_key_value(&conn, LEGACY_IMPORT_SOURCE_KEY, archive.to_str().unwrap())
                 .unwrap();
@@ -1442,10 +1486,7 @@ mod import {
                 .unwrap();
             let mut ds = DatastoreInstance::new(&conn, false).unwrap();
 
-            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = ds.ensure_legacy_import(&conn, Some(broken.to_str().unwrap()), true);
-            }));
-            assert!(panicked.is_err());
+            import_with_a_panic(&mut ds, &conn, &broken, true);
             assert_eq!(
                 ds.get_key_value(&conn, LEGACY_IMPORT_STATE_KEY).unwrap(),
                 "in_progress"
@@ -1509,6 +1550,113 @@ mod import {
                     .unwrap();
                 assert_eq!(count, 2);
             }
+        }
+
+        #[test]
+        fn a_second_server_during_the_import_stores_nothing_twice() {
+            use std::sync::{Arc, Mutex};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            write_fixture_legacy_db(
+                &legacy_path,
+                &[
+                    ("2026-01-01 10:00:00+00:00", 5.0, "{}"),
+                    ("2026-01-01 11:00:00+00:00", 5.0, "{}"),
+                    ("2026-01-01 12:00:00+00:00", 5.0, "{}"),
+                    ("2026-01-01 13:00:00+00:00", 5.0, "{}"),
+                ],
+            );
+            Connection::open(&legacy_path)
+                .unwrap()
+                .execute_batch(
+                    "INSERT INTO bucketmodel (key, id, type, client, hostname) \
+                         VALUES (2, 'second', 't', 'c', 'h');
+                     INSERT INTO eventmodel (bucket_id, timestamp, duration, datastr) \
+                         VALUES (2, '2026-01-01 10:00:00+00:00', 5.0, '{}');",
+                )
+                .unwrap();
+            let legacy = legacy_path.to_str().unwrap().to_string();
+
+            // Both open the new database before either has created a bucket.
+            let new_path = tmp.path().join("new.db");
+            let conn = Connection::open(&new_path).unwrap();
+            let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+            let other_conn = Connection::open(&new_path).unwrap();
+            let other_ds = DatastoreInstance::new(&other_conn, true).unwrap();
+
+            // The other server does its whole import after the first batch of this one.
+            let other = Mutex::new(Some((other_conn, other_ds)));
+            let other_legacy = legacy.clone();
+            let on_progress: LegacyImportProgressCallback = Arc::new(move |p| {
+                if p.events_done == 0 {
+                    return;
+                }
+                if let Some((conn, mut ds)) = other.lock().unwrap().take() {
+                    legacy_import_with_batch_size(&mut ds, &conn, Some(&other_legacy), 2, None)
+                        .unwrap();
+                    assert_eq!(count_events(&conn), 5);
+                }
+            });
+            legacy_import_with_batch_size(&mut ds, &conn, Some(&legacy), 2, Some(&on_progress))
+                .unwrap();
+            assert_eq!(count_events(&conn), 5);
+        }
+
+        #[test]
+        fn identical_events_survive_an_interrupted_import() {
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            let same = ("2026-01-01 11:00:00+00:00", 5.0, "{}");
+            write_fixture_legacy_db(
+                &legacy_path,
+                &[
+                    ("2026-01-01 10:00:00+00:00", 5.0, "{}"),
+                    same,
+                    same,
+                    ("2026-01-01 12:00:00+00:00", 5.0, "{}"),
+                ],
+            );
+            let legacy = legacy_path.to_str();
+            let (conn, mut ds) = new_datastore();
+            // Batches of two would separate the identical events.
+            let on_progress: LegacyImportProgressCallback = std::sync::Arc::new(|p| {
+                assert_eq!(p.events_done, 0, "interrupted after the first batch");
+            });
+            let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                legacy_import_with_batch_size(&mut ds, &conn, legacy, 2, Some(&on_progress))
+            }));
+            assert!(interrupted.is_err());
+            assert_eq!(count_events(&conn), 3);
+
+            for _ in 0..2 {
+                legacy_import_with_batch_size(&mut ds, &conn, legacy, 2, None).unwrap();
+                assert_eq!(count_events(&conn), 4);
+            }
+        }
+
+        #[test]
+        fn a_damaged_bucket_row_does_not_stop_the_import() {
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
+            Connection::open(&legacy_path)
+                .unwrap()
+                .execute_batch(
+                    "UPDATE bucketmodel SET client = NULL, created = 'never';
+                     INSERT INTO bucketmodel (key, id, type, client, hostname) \
+                         VALUES (2, NULL, 't', 'c', 'h');",
+                )
+                .unwrap();
+            let (conn, mut ds) = new_datastore();
+            assert_eq!(
+                ds.ensure_legacy_import(&conn, legacy_path.to_str(), false),
+                Ok(true)
+            );
+            assert_eq!(count_events(&conn), 1);
+            let buckets = ds.get_buckets();
+            assert_eq!(buckets.len(), 1);
+            assert_eq!(buckets["aw-watcher-afk_testhost"].client, "unknown");
         }
 
         #[test]

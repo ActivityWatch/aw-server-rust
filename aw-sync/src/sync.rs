@@ -1452,7 +1452,8 @@ fn fetch_page(
 
     // More events than fit in a page start in one millisecond, so fetch it completely. Take the one
     // before it along: a query that ends where this one starts would find the same events again.
-    let before = before.unwrap_or(from);
+    // Nothing is between that millisecond and `before`, which can be far later.
+    let before = before.map_or(from, |before| before.min(from));
     let from = before - millisecond * 2;
     let mut events = ds_from.get_events_unclipped(
         bucket_id,
@@ -2293,6 +2294,25 @@ mod interrupted_sync_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_gap_between_two_long_runs_of_ties_is_skipped_at_once() {
+        let (bucket, _) = source();
+        let ds = Datastore::new_in_memory(false);
+        ds.create_bucket(&bucket.get_bucket("bucket-0").unwrap())
+            .unwrap();
+        let first = Utc::now() - Duration::days(2);
+        let tied: Vec<Event> = (0..2 * BATCH_SIZE as i64 + 2)
+            .map(|i| event(first + Duration::days(i % 2), 1, "tied"))
+            .collect();
+        ds.insert_events("bucket-0", &tied).unwrap();
+        ds.force_commit().unwrap();
+        let mut proxy = Proxy::new(&ds);
+        proxy.before_fetch = Box::new(|n| assert!(n < 50, "paging makes no progress"));
+        let dest = Datastore::new_in_memory(false);
+        sync_datastores(&proxy, &dest, false, None, &SyncSpec::default()).unwrap();
+        assert_eq!(events(&dest, SYNCED), events(&ds, "bucket-0"));
     }
 
     #[test]

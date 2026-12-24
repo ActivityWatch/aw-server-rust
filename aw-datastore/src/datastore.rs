@@ -824,6 +824,15 @@ impl DatastoreInstance {
             IntervalQueryPlan::UnboundedStarttime
         };
 
+        // Outside a transaction each statement takes its own snapshot, so a
+        // commit from another connection can land between the bound check and
+        // the event query (or between the duration scan and caching it). The
+        // worker always reads inside a transaction; direct callers in
+        // autocommit mode keep the old plan.
+        if conn.is_autocommit() {
+            return fallback_plan();
+        }
+
         // Classify whether an uncached query warrants computing max_duration
         // (or counting towards repeated medium-range endtime scans). When the
         // cache has no entry for this bucket and the query is already cheap
@@ -2281,6 +2290,8 @@ mod interval_bound_tests {
     fn bounded_interval_queries_match_unbounded_reference() {
         let conn = Connection::open_in_memory().unwrap();
         let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        // Bounds are only used inside a transaction, as in the worker.
+        conn.execute_batch("BEGIN").unwrap();
         ds.create_bucket(&conn, make_bucket("b")).unwrap();
 
         let base = 1_700_000_000i64;
@@ -2367,6 +2378,8 @@ mod interval_bound_tests {
     fn duration_bound_updates_on_writes_and_invalidates_on_raw_sql() {
         let conn = Connection::open_in_memory().unwrap();
         let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        // Bounds are only used inside a transaction, as in the worker.
+        conn.execute_batch("BEGIN").unwrap();
         ds.create_bucket(&conn, make_bucket("b")).unwrap();
 
         let base = 1_700_000_000i64;
@@ -2411,6 +2424,23 @@ mod interval_bound_tests {
             &mut last_hb,
         )
         .unwrap();
+        // A later event puts the window mid-history, so the read takes the
+        // bounded plan and a stale 5000 s bound would miss the 8010 s heartbeat.
+        ds.insert_events(&conn, "b", vec![ev(hb_start + 100 * 86_400, 10, "far")])
+            .unwrap();
+        let bucket = ds.get_bucket("b").unwrap();
+        assert_eq!(
+            ds.plan_interval_query(
+                &conn,
+                &bucket,
+                (hb_start + 7500) * 1_000_000_000,
+                (hb_start + 7600) * 1_000_000_000,
+                None,
+            ),
+            IntervalQueryPlan::BoundedStarttime {
+                lower_start_ns: (hb_start + 7500 - 8010) * 1_000_000_000
+            }
+        );
         let found_hb = ds
             .get_events(
                 &conn,
@@ -2506,6 +2536,8 @@ mod interval_bound_tests {
     fn duration_overflow_falls_back_to_unbounded_without_missing_rows() {
         let conn = Connection::open_in_memory().unwrap();
         let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        // Bounds are only used inside a transaction, as in the worker.
+        conn.execute_batch("BEGIN").unwrap();
         ds.create_bucket(&conn, make_bucket("b")).unwrap();
 
         // Insert directly so endtime - starttime overflows i64 (SQLite promotes to REAL).
@@ -2695,7 +2727,9 @@ mod interval_bound_tests {
                     }
                     _ => {}
                 }
+                conn.execute_batch("BEGIN").unwrap();
                 check(&mut ds, &conn, &mut rng, t0, t1);
+                conn.execute_batch("COMMIT").unwrap();
             }
         }
     }
@@ -2715,7 +2749,9 @@ mod interval_bound_tests {
 
         let s = Some(DateTime::from_timestamp(t0 + 120 * 86_400 + 7200, 0).unwrap());
         let e = Some(DateTime::from_timestamp(t0 + 120 * 86_400 + 10_800, 0).unwrap());
+        conn.execute_batch("BEGIN").unwrap();
         assert_eq!(ds.get_events(&conn, "b", s, e, None).unwrap().len(), 1);
+        conn.execute_batch("COMMIT").unwrap();
 
         conn.execute_batch("BEGIN").unwrap();
         ds.delete_events_by_id(&conn, "b", vec![long_id]).unwrap();
@@ -2727,7 +2763,9 @@ mod interval_bound_tests {
         // What the worker does when its commit fails.
         ds.discard_duration_bounds();
 
+        conn.execute_batch("BEGIN").unwrap();
         let found = ds.get_events(&conn, "b", s, e, None).unwrap();
+        conn.execute_batch("COMMIT").unwrap();
         assert_eq!(found.len(), 1, "long event restored by rollback was hidden");
     }
 }

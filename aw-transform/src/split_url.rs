@@ -351,4 +351,49 @@ mod tests {
         split_url_events(&mut batch);
         assert_eq!(batch, expected);
     }
+
+    /// `scheme://` input skips the schemeless check, so pin the cases where the
+    /// scheme itself looks like a host or the URL does not parse.
+    #[test]
+    fn explicit_scheme_is_never_treated_as_a_host() {
+        for (url, expected) in [
+            (
+                "HTTPS://www.Example.com/a?b",
+                Some(("https", "example.com", "/a", "b")),
+            ),
+            (
+                "example.com://path/x",
+                Some(("example.com", "path", "/x", "")),
+            ),
+            ("localhost://8080", Some(("localhost", "8080", "", ""))),
+            (
+                "moz-extension://abc/p.html",
+                Some(("moz-extension", "abc", "/p.html", "")),
+            ),
+            (
+                "file:///tmp/a.txt",
+                Some(("file", "file", "/tmp/a.txt", "")),
+            ),
+            ("http://", None),
+            ("https://[bad/", None),
+        ] {
+            let mut e = Event {
+                id: None,
+                timestamp: DateTime::from_str("2000-01-01T00:00:01Z").unwrap(),
+                duration: Duration::seconds(1),
+                data: json_map! {"url": url},
+            };
+            split_url_event(&mut e);
+            let get = |k: &str| e.data.get(k).and_then(|v| v.as_str());
+            let got = get("$protocol").map(|protocol| {
+                (
+                    protocol,
+                    get("$domain").unwrap(),
+                    get("$path").unwrap(),
+                    get("$params").unwrap(),
+                )
+            });
+            assert_eq!(got, expected, "{url}");
+        }
+    }
 }

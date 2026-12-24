@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::{
@@ -180,10 +180,11 @@ fn spawn_integrity_check(path: String, damaged: Arc<AtomicBool>) {
 
 /// Repair a database that failed the integrity check, if only its indexes are
 /// damaged. Otherwise say what the user can do.
-fn repair(conn: &mut Connection, path: &str) -> bool {
+fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
     let start = std::time::Instant::now();
     match rebuild_indexes(conn, path) {
         Ok(copy) => {
+            repairs.fetch_add(1, Ordering::Release);
             // The rebuilt file went through the WAL, which stays that large.
             checkpoint_wal(conn);
             warn!(
@@ -255,6 +256,7 @@ fn probe_user_version(path: &str) -> Result<i32, DatastoreError> {
 #[derive(Clone)]
 pub struct Datastore {
     requester: RequestSender,
+    repairs: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for Datastore {
@@ -382,6 +384,8 @@ struct DatastoreWorker {
     /// `FileReader`: a bucket missing from the cache may have been created by
     /// the writer since we loaded it, so reload once before failing.
     reader: bool,
+    /// See [`Datastore::repairs`].
+    repairs: Arc<AtomicU64>,
 }
 
 impl DatastoreWorker {
@@ -395,6 +399,7 @@ impl DatastoreWorker {
             last_heartbeat: HashMap::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
             reader: false,
+            repairs: Arc::default(),
         }
     }
 
@@ -491,7 +496,7 @@ impl DatastoreWorker {
                 if quick_check(path).is_ok_and(|problems| !problems.is_empty()) =>
             {
                 error!("Failed to load the buckets of {path}, which is damaged: {e:?}");
-                repair(&mut conn, path);
+                repair(&mut conn, path, &self.repairs);
                 // The check above may still be reading the old state.
                 damaged = Arc::default();
                 DatastoreInstance::new(&conn, true).unwrap()
@@ -576,7 +581,7 @@ impl DatastoreWorker {
         // Start handling and respond to requests
         loop {
             if let DatastoreMethod::File(path) = &method {
-                if damaged.swap(false, Ordering::AcqRel) && repair(&mut conn, path) {
+                if damaged.swap(false, Ordering::AcqRel) && repair(&mut conn, path, &self.repairs) {
                     // Queries answered from a damaged index may have left
                     // wrong time spans in the bucket cache.
                     if let Err(e) = ds.reload_buckets(&conn) {
@@ -1124,11 +1129,21 @@ impl Datastore {
     fn _new_internal(method: DatastoreMethod, legacy_import_opts: LegacyImportOptions) -> Self {
         let (requester, responder) =
             request_channel::channel::<Command, Result<Response, DatastoreError>>();
+        let repairs = Arc::new(AtomicU64::new(0));
+        let worker_repairs = repairs.clone();
         let _thread = thread::spawn(move || {
             let mut di = DatastoreWorker::new(responder, legacy_import_opts);
+            di.repairs = worker_repairs;
             di.work_loop(method);
         });
-        Datastore { requester }
+        Datastore { requester, repairs }
+    }
+
+    /// How often this datastore has repaired its file since it was opened.
+    /// Anything read before the last repair may lack events, although no
+    /// event was written since.
+    pub fn repairs(&self) -> u64 {
+        self.repairs.load(Ordering::Acquire)
     }
 
     /// Send a command to the worker thread and wait for its response.
@@ -1600,6 +1615,7 @@ mod integrity_tests {
             ds.insert_events("b", &[event(5000 * 60)]).unwrap();
             let events = ds.get_events("b", None, None, None).unwrap();
             assert_eq!(events.len(), 5001, "{index}");
+            assert_eq!(ds.repairs(), 1, "{index}");
             ds.close();
 
             assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new(), "{index}");

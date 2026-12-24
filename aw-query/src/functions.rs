@@ -58,7 +58,7 @@ pub fn fill_env(env: &mut VarEnv) {
     );
     env.insert(
         "merge_events_by_keys".to_string(),
-        DataType::Function(
+        DataType::ReadOnlyFunction(
             "merge_events_by_keys".to_string(),
             qfunctions::merge_events_by_keys,
         ),
@@ -450,21 +450,37 @@ mod qfunctions {
     }
 
     pub fn merge_events_by_keys(
-        args: Vec<DataType>,
+        args: &[&DataType],
         _env: &VarEnv,
         _ds: &Datastore,
     ) -> Result<DataType, QueryError> {
         // typecheck
-        validate::args_length(&args, 2)?;
-        let mut args = args.into_iter();
-        let events: Vec<Event> = args.next().unwrap().try_into()?;
-        let keys: Vec<String> = args.next().unwrap().try_into()?;
-
-        let mut merged_events = aw_transform::merge_events_by_keys(events, keys);
-        let mut merged_tagged_events = Vec::new();
-        for event in merged_events.drain(..) {
-            merged_tagged_events.push(DataType::Event(event));
+        validate::args_length(args, 2)?;
+        let events = match args[0] {
+            DataType::List(events) => events,
+            invalid_type => {
+                return Err(QueryError::InvalidFunctionParameters(format!(
+                    "Expected function parameter of type List, got {}",
+                    invalid_type.describe()
+                )))
+            }
+        };
+        let mut event_refs = Vec::with_capacity(events.len());
+        for event in events {
+            match event {
+                DataType::Event(e) => event_refs.push(e),
+                invalid_type => {
+                    return Err(QueryError::InvalidFunctionParameters(format!(
+                        "Expected function parameter of type List of Events, list contains {}",
+                        invalid_type.describe()
+                    )))
+                }
+            }
         }
+        let keys: Vec<String> = args[1].try_into()?;
+
+        let merged_events = aw_transform::merge_events_by_keys_ref(event_refs, &keys);
+        let merged_tagged_events = merged_events.into_iter().map(DataType::Event).collect();
         Ok(DataType::List(merged_tagged_events))
     }
 

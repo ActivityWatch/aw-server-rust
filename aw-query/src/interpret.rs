@@ -1,5 +1,8 @@
 use std::time::Instant;
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use crate::functions;
 
@@ -20,11 +23,12 @@ fn init_env(ti: &TimeInterval) -> VarEnv {
 }
 
 pub fn interpret_prog(
-    p: Program,
+    mut p: Program,
     ti: &TimeInterval,
     ds: &Datastore,
     deadline: Option<Instant>,
 ) -> Result<DataType, QueryError> {
+    mark_last_uses(&mut p);
     let mut env = init_env(ti);
     let total = p.stmts.len();
     for (i, expr) in p.stmts.into_iter().enumerate() {
@@ -34,6 +38,215 @@ pub fn interpret_prog(
     match env.remove("RETURN") {
         Some(ret) => Ok(ret),
         None => Err(QueryError::EmptyQuery()),
+    }
+}
+
+/// Backward liveness pass over a parsed program. Converts `Expr_::Var` into
+/// `Expr_::MoveVar` when the variable cannot be read again before reassignment
+/// or program exit, allowing the interpreter to move large event lists out of
+/// `env` instead of deep-cloning them.
+///
+/// `TIMEINTERVAL` is never promoted because `query_bucket` reads it implicitly
+/// from `env`. `RETURN` starts live because `interpret_prog` removes it at exit.
+fn mark_last_uses(p: &mut Program) {
+    let mut live: HashSet<String> = HashSet::new();
+    live.insert("RETURN".to_string());
+    for stmt in p.stmts.iter_mut().rev() {
+        mark_expr_last_uses(stmt, &mut live);
+    }
+}
+
+fn contains_assignment(expr: &Expr) -> bool {
+    match &expr.node {
+        Expr_::Assign(..) | Expr_::Return(_) => true,
+        Expr_::Add(a, b)
+        | Expr_::Sub(a, b)
+        | Expr_::Mul(a, b)
+        | Expr_::Div(a, b)
+        | Expr_::Mod(a, b)
+        | Expr_::Equal(a, b) => contains_assignment(a) || contains_assignment(b),
+        Expr_::Function(_, e) => contains_assignment(e),
+        Expr_::If(branches) => branches
+            .iter()
+            .any(|(c, b)| contains_assignment(c) || b.iter().any(contains_assignment)),
+        Expr_::List(items) => items.iter().any(contains_assignment),
+        Expr_::Dict(map) => map.values().any(contains_assignment),
+        Expr_::Var(_)
+        | Expr_::MoveVar(_)
+        | Expr_::Bool(_)
+        | Expr_::Number(_)
+        | Expr_::String(_) => false,
+    }
+}
+
+fn collect_reads(expr: &Expr, reads: &mut HashSet<String>) {
+    match &expr.node {
+        Expr_::Var(name) | Expr_::MoveVar(name) => {
+            reads.insert(name.clone());
+        }
+        Expr_::Add(a, b)
+        | Expr_::Sub(a, b)
+        | Expr_::Mul(a, b)
+        | Expr_::Div(a, b)
+        | Expr_::Mod(a, b)
+        | Expr_::Equal(a, b) => {
+            collect_reads(a, reads);
+            collect_reads(b, reads);
+        }
+        Expr_::Assign(_, e) | Expr_::Return(e) => collect_reads(e, reads),
+        Expr_::Function(fname, e) => {
+            reads.insert(fname.clone());
+            collect_reads(e, reads);
+        }
+        Expr_::If(branches) => {
+            for (c, b) in branches {
+                collect_reads(c, reads);
+                for stmt in b {
+                    collect_reads(stmt, reads);
+                }
+            }
+        }
+        Expr_::List(items) => {
+            for item in items {
+                collect_reads(item, reads);
+            }
+        }
+        Expr_::Dict(map) => {
+            for val in map.values() {
+                collect_reads(val, reads);
+            }
+        }
+        Expr_::Bool(_) | Expr_::Number(_) | Expr_::String(_) => {}
+    }
+}
+
+fn mark_expr_last_uses(expr: &mut Expr, live: &mut HashSet<String>) {
+    match &mut expr.node {
+        Expr_::Add(a, b)
+        | Expr_::Sub(a, b)
+        | Expr_::Mul(a, b)
+        | Expr_::Div(a, b)
+        | Expr_::Mod(a, b)
+        | Expr_::Equal(a, b) => {
+            mark_expr_last_uses(b, live);
+            mark_expr_last_uses(a, live);
+        }
+        Expr_::Assign(var, rhs) => {
+            live.remove(var.as_str());
+            mark_expr_last_uses(rhs, live);
+        }
+        Expr_::Return(e) => {
+            live.remove("RETURN");
+            mark_expr_last_uses(e, live);
+        }
+        Expr_::Function(fname, args) => {
+            live.insert(fname.clone());
+            mark_expr_last_uses(args, live);
+        }
+        Expr_::If(branches) => {
+            let mut live_after_rest = live.clone();
+            for (cond, block) in branches.iter_mut().rev() {
+                let mut branch_live = live.clone();
+                for stmt in block.iter_mut().rev() {
+                    mark_expr_last_uses(stmt, &mut branch_live);
+                }
+                branch_live.extend(live_after_rest);
+                mark_expr_last_uses(cond, &mut branch_live);
+                live_after_rest = branch_live;
+            }
+            *live = live_after_rest;
+        }
+        Expr_::List(items) => {
+            for item in items.iter_mut().rev() {
+                mark_expr_last_uses(item, live);
+            }
+        }
+        Expr_::Dict(map) => {
+            // HashMap iteration order is unspecified, so never move a variable
+            // that is also referenced by any sibling entry in the same dict.
+            if map.values().any(contains_assignment) {
+                for val in map.values() {
+                    collect_reads(val, live);
+                }
+                return;
+            }
+            let mut per_entry: Vec<(String, HashSet<String>)> = Vec::with_capacity(map.len());
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for (k, v) in map.iter() {
+                let mut reads = HashSet::new();
+                collect_reads(v, &mut reads);
+                for name in &reads {
+                    *counts.entry(name.clone()).or_insert(0) += 1;
+                }
+                per_entry.push((k.clone(), reads));
+            }
+            for (k, reads) in per_entry {
+                let mut entry_live = live.clone();
+                for (name, &count) in &counts {
+                    if count > usize::from(reads.contains(name)) {
+                        entry_live.insert(name.clone());
+                    }
+                }
+                if let Some(v) = map.get_mut(&k) {
+                    mark_expr_last_uses(v, &mut entry_live);
+                }
+            }
+            live.extend(counts.into_keys());
+        }
+        Expr_::Var(name) => {
+            if name != "TIMEINTERVAL" && !live.contains(name.as_str()) {
+                let moved = std::mem::take(name);
+                live.insert(moved.clone());
+                expr.node = Expr_::MoveVar(moved);
+            } else {
+                live.insert(name.clone());
+            }
+        }
+        Expr_::MoveVar(name) => {
+            live.insert(name.clone());
+        }
+        Expr_::Bool(_) | Expr_::Number(_) | Expr_::String(_) => {}
+    }
+}
+
+fn is_read_only_arg(expr: &Expr) -> bool {
+    match &expr.node {
+        Expr_::Var(_)
+        | Expr_::MoveVar(_)
+        | Expr_::Bool(_)
+        | Expr_::Number(_)
+        | Expr_::String(_) => true,
+        Expr_::List(items) => items.iter().all(is_read_only_arg),
+        Expr_::Dict(map) => map.values().all(is_read_only_arg),
+        _ => false,
+    }
+}
+
+fn eval_read_only_arg<'a>(expr: &Expr, env: &'a VarEnv) -> Result<Cow<'a, DataType>, QueryError> {
+    match &expr.node {
+        Expr_::Var(name) | Expr_::MoveVar(name) => {
+            Ok(Cow::Borrowed(env.get(name).ok_or_else(|| {
+                QueryError::VariableNotDefined(name.clone())
+            })?))
+        }
+        Expr_::Bool(value) => Ok(Cow::Owned(DataType::Bool(*value))),
+        Expr_::Number(value) => Ok(Cow::Owned(DataType::Number(*value))),
+        Expr_::String(value) => Ok(Cow::Owned(DataType::String(value.clone()))),
+        Expr_::List(items) => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                list.push(eval_read_only_arg(item, env)?.into_owned());
+            }
+            Ok(Cow::Owned(DataType::List(list)))
+        }
+        Expr_::Dict(map) => {
+            let mut dict = HashMap::with_capacity(map.len());
+            for (k, v) in map {
+                dict.insert(k.clone(), eval_read_only_arg(v, env)?.into_owned());
+            }
+            Ok(Cow::Owned(DataType::Dict(dict)))
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -209,12 +422,15 @@ fn interpret_expr(
             env.insert(var, val);
             Ok(DataType::None())
         }
-        // This clone is the one necessary copy per variable reference: the env
-        // must retain the value since it may be referenced again, while
-        // function arguments and transforms need owned events.
+        // Clone only when the variable may still be read later; last uses are
+        // promoted to `MoveVar` by `mark_last_uses`.
         Var(var) => match env.get(&var) {
             Some(v) => Ok(v.clone()),
             None => Err(QueryError::VariableNotDefined(var.to_string())),
+        },
+        MoveVar(var) => match env.remove(&var) {
+            Some(v) => Ok(v),
+            None => Err(QueryError::VariableNotDefined(var)),
         },
         Bool(lit) => Ok(DataType::Bool(lit)),
         Number(lit) => Ok(DataType::Number(lit)),
@@ -248,34 +464,16 @@ fn interpret_expr(
             Ok(DataType::None())
         }
         Function(fname, e) => {
-            // Borrow variables only when every argument is an atom. Evaluating
-            // arbitrary arguments may assign to the environment, including the
-            // function binding itself, so those retain the owned evaluation path.
+            // Borrow variables when every argument is a side-effect-free value
+            // expression (atoms, lists, dicts). Arbitrary expressions may assign
+            // to the environment, including rebinding the function itself, so
+            // those retain the owned evaluation path.
             if let Expr_::List(exprs) = &e.node {
-                if exprs.iter().all(|expr| {
-                    matches!(
-                        expr.node,
-                        Expr_::Var(_) | Expr_::Bool(_) | Expr_::Number(_) | Expr_::String(_)
-                    )
-                }) {
+                if exprs.iter().all(is_read_only_arg) {
                     if let Some(DataType::ReadOnlyFunction(_, fun)) = env.get(&fname) {
                         let args: Result<Vec<Cow<'_, DataType>>, QueryError> = exprs
                             .iter()
-                            .map(|expr| {
-                                Ok(match &expr.node {
-                                    Expr_::Var(name) => {
-                                        Cow::Borrowed(env.get(name).ok_or_else(|| {
-                                            QueryError::VariableNotDefined(name.clone())
-                                        })?)
-                                    }
-                                    Expr_::Bool(value) => Cow::Owned(DataType::Bool(*value)),
-                                    Expr_::Number(value) => Cow::Owned(DataType::Number(*value)),
-                                    Expr_::String(value) => {
-                                        Cow::Owned(DataType::String(value.clone()))
-                                    }
-                                    _ => unreachable!(),
-                                })
-                            })
+                            .map(|expr| eval_read_only_arg(expr, env))
                             .collect();
                         let args = args?;
                         let refs: Vec<_> = args.iter().map(|arg| arg.as_ref()).collect();
@@ -467,5 +665,177 @@ mod tests {
                 DataType::List(vec![DataType::Number(1.0), DataType::Number(2.0)])
             ])
         );
+    }
+
+    /// Runs `code` both through `interpret_prog` (with `mark_last_uses`) and
+    /// through an unmarked `interpret_expr` loop, asserting identical output.
+    fn assert_liveness_equivalent(code: &str, ds: &Datastore) -> DataType {
+        let ti =
+            TimeInterval::new_from_string("2000-01-01T00:00:00Z/2000-01-02T00:00:00Z").unwrap();
+        let prog_opt = crate::parser::parse(crate::lexer::Lexer::new(code)).unwrap();
+        let res_opt = interpret_prog(prog_opt, &ti, ds, None).unwrap();
+
+        let prog_plain = crate::parser::parse(crate::lexer::Lexer::new(code)).unwrap();
+        let mut env = init_env(&ti);
+        for expr in prog_plain.stmts {
+            interpret_expr(&mut env, ds, expr, None).unwrap();
+        }
+        let res_plain = env.remove("RETURN").unwrap();
+        assert_eq!(res_opt, res_plain, "mismatch for program:\n{code}");
+        res_opt
+    }
+
+    #[test]
+    fn last_use_moves_preserve_semantics_across_control_flow_and_containers() {
+        let ds = Datastore::new_in_memory(false);
+        let bucket = aw_models::Bucket {
+            bid: None,
+            id: "b".to_string(),
+            _type: "t".to_string(),
+            client: "c".to_string(),
+            hostname: "h".to_string(),
+            created: Some(chrono::Utc::now()),
+            data: serde_json::Map::new(),
+            metadata: aw_models::BucketMetadata::default(),
+            events: None,
+            last_updated: None,
+        };
+        ds.create_bucket(&bucket).unwrap();
+        let mut e1 = aw_models::Event {
+            timestamp: "2000-01-01T01:00:00Z".parse().unwrap(),
+            duration: chrono::Duration::seconds(5),
+            ..Default::default()
+        };
+        e1.data
+            .insert("app".into(), serde_json::Value::String("firefox".into()));
+        let mut e2 = e1.clone();
+        e2.timestamp = "2000-01-01T01:00:10Z".parse().unwrap();
+        e2.duration = chrono::Duration::seconds(7);
+        ds.insert_events("b", &[e1, e2]).unwrap();
+
+        let programs = [
+            // Self-reassignment and repeated uses in the same expression
+            "x = [1, 2]; x = x + x; return x;",
+            // Duplicate variable inside a single dict (unordered evaluation)
+            "x = [1, 2]; RETURN = {\"a\": x, \"b\": x, \"c\": x + x};",
+            // Disjoint variables in a dict (all movable)
+            "a = [1]; b = [2]; RETURN = {\"a\": a, \"b\": b};",
+            // TIMEINTERVAL read explicitly before implicit query_bucket read
+            "ti = TIMEINTERVAL; ev = query_bucket(\"b\"); RETURN = {\"ti\": ti, \"n\": sum_durations(ev)};",
+            // RETURN read again before program exit
+            "RETURN = [1, 2]; y = RETURN; RETURN = [RETURN, y];",
+            // if / elif / else where cond and branches share variables
+            "x = [1]; if x == [1] { y = x + [2]; } else { y = x + [3]; } return y;",
+            "x = [1]; if x == [2] { y = x + [2]; } elif x == [1] { y = x + [3]; } else { y = x; } return y;",
+            "x = [1]; if False { y = x; } else { y = x + [4]; } return [x, y];",
+            // Realistic pipeline: flood, merge_events_by_keys (read-only borrow with list literal),
+            // alias call, computed-arg call, sum_durations, and final RETURN
+            r#"
+            events = flood(query_bucket("b"));
+            m = merge_events_by_keys;
+            by_app = m(events, ["app"]);
+            doubled = merge_events_by_keys(events + events, ["app"]);
+            total = sum_durations(events);
+            RETURN = {"events": events, "by_app": by_app, "doubled": doubled, "total": total};
+            "#,
+        ];
+        for code in programs {
+            assert_liveness_equivalent(code, &ds);
+        }
+    }
+
+    #[test]
+    fn mark_last_uses_promotes_dead_vars_and_keeps_live_vars() {
+        let code = r#"
+            events = query_bucket("b");
+            events = flood(events);
+            a = merge_events_by_keys(events, ["app"]);
+            RETURN = {"events": events, "a": a};
+        "#;
+        let mut prog = crate::parser::parse(crate::lexer::Lexer::new(code)).unwrap();
+        mark_last_uses(&mut prog);
+
+        // Statement 1: `events = flood(events);` -> `events` inside flood() is MoveVar
+        match &prog.stmts[1].node {
+            Expr_::Assign(var, rhs) => {
+                assert_eq!(var, "events");
+                match &rhs.node {
+                    Expr_::Function(_, args) => match &args.node {
+                        Expr_::List(items) => {
+                            assert!(matches!(&items[0].node, Expr_::MoveVar(n) if n == "events"));
+                        }
+                        other => panic!("unexpected args: {other:?}"),
+                    },
+                    other => panic!("unexpected rhs: {other:?}"),
+                }
+            }
+            other => panic!("unexpected stmt: {other:?}"),
+        }
+
+        // Statement 2: `a = merge_events_by_keys(events, ["app"]);` -> `events` is still live for RETURN
+        match &prog.stmts[2].node {
+            Expr_::Assign(_, rhs) => match &rhs.node {
+                Expr_::Function(_, args) => match &args.node {
+                    Expr_::List(items) => {
+                        assert!(matches!(&items[0].node, Expr_::Var(n) if n == "events"));
+                    }
+                    other => panic!("unexpected args: {other:?}"),
+                },
+                other => panic!("unexpected rhs: {other:?}"),
+            },
+            other => panic!("unexpected stmt: {other:?}"),
+        }
+
+        // Statement 3: `RETURN = {"events": events, "a": a};` -> both promoted to MoveVar
+        match &prog.stmts[3].node {
+            Expr_::Assign(_, rhs) => match &rhs.node {
+                Expr_::Dict(map) => {
+                    assert!(matches!(&map["events"].node, Expr_::MoveVar(n) if n == "events"));
+                    assert!(matches!(&map["a"].node, Expr_::MoveVar(n) if n == "a"));
+                }
+                other => panic!("unexpected rhs: {other:?}"),
+            },
+            other => panic!("unexpected stmt: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn merge_events_by_keys_borrows_events_without_cloning() {
+        // Verify that merge_events_by_keys is registered as ReadOnlyFunction
+        // and keeps `events` intact in `env` while accepting a list literal key arg.
+        let ds = Datastore::new_in_memory(false);
+        let mut env = VarEnv::new();
+        functions::fill_env(&mut env);
+        assert!(matches!(
+            env.get("merge_events_by_keys"),
+            Some(DataType::ReadOnlyFunction(..))
+        ));
+        let mut e1 = aw_models::Event {
+            duration: chrono::Duration::seconds(4),
+            ..Default::default()
+        };
+        e1.data.insert("app".into(), serde_json::json!("vim"));
+        let mut e2 = e1.clone();
+        e2.duration = chrono::Duration::seconds(6);
+        env.insert(
+            "events".into(),
+            DataType::List(vec![DataType::Event(e1), DataType::Event(e2)]),
+        );
+        let merged = run(
+            r#"return merge_events_by_keys(events, ["app"]);"#,
+            &mut env,
+            &ds,
+        );
+        match merged {
+            DataType::List(items) => {
+                assert_eq!(items.len(), 1);
+                match &items[0] {
+                    DataType::Event(e) => assert_eq!(e.duration, chrono::Duration::seconds(10)),
+                    other => panic!("expected Event, got {other:?}"),
+                }
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+        assert!(env.contains_key("events"));
     }
 }

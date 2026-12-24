@@ -25,6 +25,9 @@ pub enum Expr_ {
     Equal(Box<Expr>, Box<Expr>),
 
     Var(String),
+    /// A variable reference proven by liveness analysis to be the last read
+    /// before reassignment or program exit, so it can be moved out of `env`.
+    MoveVar(String),
     Assign(String, Box<Expr>),
     Function(String, Box<Expr>),
     If(Vec<(Box<Expr>, Vec<Expr>)>),

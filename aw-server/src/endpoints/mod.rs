@@ -263,7 +263,7 @@ pub fn build_rocket(server_state: ServerState, config: AWConfig) -> rocket::Rock
     let custom_static = config.custom_static.clone();
 
     let mut rocket = rocket::custom(config.to_rocket_config())
-        .attach(cors.clone())
+        .attach(cors::OwnPageCors::new(cors.clone(), &config))
         // Attached before the other request fairings so a blocked extension
         // request is rewritten to the 403 route before they inspect the path.
         .attach(extension_cors)

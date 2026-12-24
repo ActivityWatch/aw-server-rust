@@ -722,6 +722,7 @@ mod tests {
             &HashSet::new(),
             false,
             "",
+            Some("local"),
         )
         .into_iter()
         .filter(|w| w.contains("may not be publishing"))

@@ -1117,15 +1117,13 @@ mod api_tests {
 
         for file in [
             &export[..export.len() / 2],
-            &export[..export.len() - 4],
+            // Cut inside the events array, where the parser loop used to spin
+            &export[..export.find("\"duration\"").unwrap()],
             "a,b",
         ] {
             let (status, body) = import(file);
             assert_eq!(status, Status::UnprocessableEntity, "{file}");
-            assert!(
-                body.contains("not a complete ActivityWatch export"),
-                "{body}"
-            );
+            assert!(body.contains("not a valid ActivityWatch export"), "{body}");
             let response = client
                 .get("/api/0/buckets/imported")
                 .header(host.clone())

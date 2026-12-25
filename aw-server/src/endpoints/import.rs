@@ -252,7 +252,7 @@ pub fn bucket_import_form(
             .iter()
             .any(|e| matches!(e.kind, ErrorKind::Custom(..)));
         let what = if is_parse_error {
-            "This file is not a complete ActivityWatch export"
+            "This file is not a valid ActivityWatch export"
         } else {
             "Could not read the import form"
         };

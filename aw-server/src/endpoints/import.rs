@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use aw_models::{BucketsExport, Event};
 
-use aw_datastore::{Datastore, DatastoreError};
+use aw_datastore::{validate_event_times, Datastore, DatastoreError};
 
 use crate::endpoints::util::ApiJson;
 use crate::endpoints::{HttpErrorJson, ServerState};
@@ -77,6 +77,39 @@ fn import(datastore: &Datastore, import: BucketsExport) -> Result<(), HttpErrorJ
                     event.id = id;
                 }
                 if !events_vec.is_empty() {
+                    // Stored events went through the privacy filter, so compare the
+                    // *filtered* form of each incoming event (a redacted title never
+                    // matches its raw source). The raw event is what gets inserted: the
+                    // datastore filters it once on insert, so rules are never applied twice.
+                    // Events the filter would drop leave here, so a bad time on one can't
+                    // fail the import; the kept ones are checked before any arithmetic.
+                    let filtered =
+                        datastore
+                            .filter_events(&bucket.id, &events_vec)
+                            .map_err(|e| {
+                                HttpErrorJson::new(
+                                    Status::InternalServerError,
+                                    format!(
+                                        "Failed to preview privacy filter for '{}': {e:?}",
+                                        bucket.id
+                                    ),
+                                )
+                            })?;
+                    let (events_vec, filtered): (Vec<_>, Vec<_>) = events_vec
+                        .into_iter()
+                        .zip(filtered)
+                        .filter_map(|(event, filtered)| filtered.map(|f| (event, f)))
+                        .unzip();
+                    if events_vec.is_empty() {
+                        continue;
+                    }
+                    validate_event_times(&events_vec).map_err(|e| {
+                        HttpErrorJson::new(
+                            error_status(&e),
+                            format!("Failed to merge events into '{}': {e:?}", bucket.id),
+                        )
+                    })?;
+
                     // Determine time range of events to import
                     let start = events_vec.iter().map(|e| e.timestamp).min().unwrap();
                     let end = events_vec
@@ -120,24 +153,6 @@ fn import(datastore: &Datastore, import: BucketsExport) -> Result<(), HttpErrorJ
                         .filter_map(|e| e.id.map(|id| (id, e)))
                         .collect();
 
-                    // Stored events went through the privacy filter, so compare the
-                    // *filtered* form of each incoming event (a redacted title never
-                    // matches its raw source). The raw event is what gets inserted: the
-                    // datastore filters it once on insert, so rules are never applied twice.
-                    // Events the filter would drop are skipped here.
-                    let filtered =
-                        datastore
-                            .filter_events(&bucket.id, &events_vec)
-                            .map_err(|e| {
-                                HttpErrorJson::new(
-                                    Status::InternalServerError,
-                                    format!(
-                                        "Failed to preview privacy filter for '{}': {e:?}",
-                                        bucket.id
-                                    ),
-                                )
-                            })?;
-
                     // Filter out events already present (matched by timestamp, duration, data).
                     // Stored rows may predate a privacy rule (raw/unredacted) or postdate it
                     // (redacted), so match each incoming event against both its raw and its
@@ -145,9 +160,6 @@ fn import(datastore: &Datastore, import: BucketsExport) -> Result<(), HttpErrorJ
                     // after storage append copies of rows the raw comparison used to skip.
                     let mut new_events = Vec::new();
                     for (mut event, filtered) in events_vec.into_iter().zip(filtered) {
-                        let Some(filtered) = filtered else {
-                            continue;
-                        };
                         let raw_identity = event_identity(&event)?;
                         let filtered_identity = event_identity(&filtered)?;
                         if existing_identities.contains(&raw_identity)

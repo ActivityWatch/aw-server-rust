@@ -365,6 +365,14 @@ pub(crate) fn filter_nanos(dt: DateTime<Utc>) -> i64 {
     })
 }
 
+/// Fails on the first event whose start or end can't be stored.
+pub fn validate_event_times(events: &[Event]) -> Result<(), DatastoreError> {
+    for event in events {
+        event_nanos(event)?;
+    }
+    Ok(())
+}
+
 /// Start and end of an event as stored: nanoseconds since the epoch. An event
 /// that starts or ends outside that range (1677-2262) can't be stored and is
 /// rejected, instead of panicking the datastore worker.
@@ -798,13 +806,6 @@ impl DatastoreInstance {
         }
     }
 
-    pub fn validate_event_times(&self, events: &[Event]) -> Result<(), DatastoreError> {
-        for event in events {
-            event_nanos(event)?;
-        }
-        Ok(())
-    }
-
     pub fn bucket_exists(
         &self,
         conn: &Connection,
@@ -846,9 +847,7 @@ impl DatastoreInstance {
         };
         bucket.events = None;
         if !events.is_empty() {
-            for event in &events {
-                event_nanos(event)?;
-            }
+            validate_event_times(&events)?;
             // A retry must report the existing bucket before treating its event IDs
             // as foreign to a new bucket. Read SQLite rather than the bucket cache.
             if self.bucket_exists(conn, &bucket.id)? {

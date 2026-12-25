@@ -347,12 +347,14 @@ mod import {
         on_progress: Option<&LegacyImportProgressCallback>,
     ) -> Result<(usize, usize), LegacyDatastoreImportError> {
         let bucket_key = bucket.bid.unwrap();
+        // Sorted by the moment, not by the text: one moment can be written in several
+        // ways (another UTC offset), and its events have to come one after another.
         let mut stmt = match legacy_conn.prepare(
             "
-                SELECT timestamp, duration, datastr
+                SELECT timestamp, duration, datastr, julianday(timestamp) AS moment
                 FROM eventmodel
                 WHERE bucket_id = ?1
-                ORDER BY timestamp DESC
+                ORDER BY moment DESC
             ;",
         ) {
             Ok(stmt) => stmt,
@@ -363,7 +365,8 @@ mod import {
             let timestamp_str: String = row.get(0)?;
             let duration_float: f64 = row.get(1)?;
             let data_str: String = row.get(2)?;
-            Ok((timestamp_str, duration_float, data_str))
+            let moment: Option<f64> = row.get(3)?;
+            Ok((timestamp_str, duration_float, data_str, moment))
         }) {
             Ok(rows) => rows,
             Err(err) => {
@@ -374,6 +377,7 @@ mod import {
         };
 
         let mut batch: Vec<Event> = Vec::with_capacity(batch_size.min(LEGACY_IMPORT_BATCH_SIZE));
+        let mut last_moment: Option<f64> = None;
         let mut total_parsed: usize = 0;
         let mut total_inserted: usize = 0;
         let mut rows_since_flush: u64 = 0;
@@ -381,7 +385,7 @@ mod import {
         for row in rows {
             rows_since_flush += 1;
             match row {
-                Ok((timestamp_str, duration_float, data_str)) => {
+                Ok((timestamp_str, duration_float, data_str, moment)) => {
                     let timestamp_str = timestamp_str.replace(' ', "T");
                     let timestamp = match DateTime::parse_from_rfc3339(&timestamp_str) {
                         Ok(timestamp) => timestamp.with_timezone(&Utc),
@@ -418,10 +422,10 @@ mod import {
                         };
 
                     // Events of one moment stay in one batch, so that identical ones
-                    // are counted together when looking for stored events.
-                    if batch.len() >= batch_size
-                        && batch.last().is_some_and(|last| last.timestamp != timestamp)
-                    {
+                    // are counted together when looking for stored events. SQLite's
+                    // moments are exact to the millisecond, so compare those: events
+                    // within one millisecond come in any order.
+                    if batch.len() >= batch_size && moment != last_moment {
                         let to_flush = std::mem::take(&mut batch);
                         total_inserted += insert_batch(new_ds, new_conn, &bucket.id, to_flush)?;
                         // The current row belongs to the next batch.
@@ -447,6 +451,7 @@ mod import {
                         duration: Duration::nanoseconds(duration_ns),
                         data,
                     });
+                    last_moment = moment;
                     total_parsed += 1;
                 }
                 Err(err) if is_unreadable_column(&err) => {
@@ -1654,6 +1659,28 @@ mod import {
             for _ in 0..2 {
                 legacy_import_with_batch_size(&mut ds, &conn, legacy, 2, None).unwrap();
                 assert_eq!(count_events(&conn), 4);
+            }
+        }
+
+        #[test]
+        fn identical_events_written_differently_are_all_imported() {
+            let tmp = tempfile::tempdir().unwrap();
+            let legacy_path = tmp.path().join("legacy.db");
+            // The first and the last are the same moment. Sorted as text, the
+            // other one comes between them and batches of two separate them.
+            write_fixture_legacy_db(
+                &legacy_path,
+                &[
+                    ("2026-01-01 12:00:00+02:00", 5.0, "{}"),
+                    ("2026-01-01 11:00:00+00:00", 5.0, "{}"),
+                    ("2026-01-01 10:00:00+00:00", 5.0, "{}"),
+                ],
+            );
+            let (conn, mut ds) = new_datastore();
+            for _ in 0..2 {
+                legacy_import_with_batch_size(&mut ds, &conn, legacy_path.to_str(), 2, None)
+                    .unwrap();
+                assert_eq!(count_events(&conn), 3);
             }
         }
 

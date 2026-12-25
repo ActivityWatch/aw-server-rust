@@ -179,14 +179,15 @@ impl State {
             .map(|(_, event_type)| event_type.clone())
     }
 
-    /// Write the heartbeats that aren't in the queue file yet.
+    /// Write the heartbeats that aren't in the queue file yet, as many as fit.
     fn save(&mut self) -> io::Result<()> {
         if self.unsaved == 0 {
             return Ok(());
         }
         let saved = self.queue.len() - self.unsaved;
-        self.log.append(self.queue.range(saved..))?;
-        self.unsaved = 0;
+        let (written, result) = self.log.append(self.queue.range(saved..));
+        self.unsaved -= written;
+        result?;
         if self.dropped > 0 {
             log::warn!(
                 "Dropped {} heartbeats while the queue file could not be written",
@@ -821,27 +822,30 @@ impl QueueFile {
         ))
     }
 
-    /// Append `requests`, all of them or (on an error) none.
+    /// Append `requests` in order, as many as can be written. Returns how many were, and
+    /// the error that stopped it, if any. A full disk then keeps taking whatever still
+    /// fits, rather than refusing a backlog because it doesn't fit all at once.
     fn append<'a>(
         &mut self,
         requests: impl Iterator<Item = &'a QueuedHeartbeat>,
-    ) -> io::Result<()> {
-        let mut lines = Vec::new();
-        for request in requests {
-            serde_json::to_writer(&mut lines, request)?;
-            lines.push(b'\n');
-        }
-        let len = self.file.seek(SeekFrom::End(0))?;
-        let written = self
-            .file
-            .write_all(&lines)
-            .and_then(|()| self.file.sync_data());
-        if let Err(err) = written {
+    ) -> (usize, io::Result<()>) {
+        let len = match self.file.seek(SeekFrom::End(0)) {
+            Ok(len) => len,
+            Err(err) => return (0, Err(err)),
+        };
+        let (bytes, mut count, mut result) = write_lines(&mut self.file, requests);
+        if result.is_err() {
             // Don't leave part of a line for the next append to run into.
-            let _ = self.file.set_len(len);
-            return Err(err);
+            let _ = self.file.set_len(len + bytes);
         }
-        Ok(())
+        if count > 0 {
+            if let Err(err) = self.file.sync_data() {
+                // Unknown which lines reached the disk: none count as saved.
+                let _ = self.file.set_len(len);
+                (count, result) = (0, Err(err));
+            }
+        }
+        (count, result)
     }
 
     /// Record one more delivered line; once no undelivered line is left, empty both files.
@@ -860,6 +864,28 @@ impl QueueFile {
         self.delivered += 1;
         fs::write(&self.offset_path, self.delivered.to_string())
     }
+}
+
+/// Write one line per request until one fails. Returns the bytes and lines written
+/// completely, and the error that stopped it. The last write may have left part of a line.
+fn write_lines<'a>(
+    out: &mut impl Write,
+    requests: impl Iterator<Item = &'a QueuedHeartbeat>,
+) -> (u64, usize, io::Result<()>) {
+    let (mut bytes, mut count) = (0, 0);
+    for request in requests {
+        let mut line = match serde_json::to_vec(request) {
+            Ok(line) => line,
+            Err(err) => return (bytes, count, Err(err.into())),
+        };
+        line.push(b'\n');
+        if let Err(err) = out.write_all(&line) {
+            return (bytes, count, Err(err));
+        }
+        bytes += line.len() as u64;
+        count += 1;
+    }
+    (bytes, count, Ok(()))
 }
 
 impl std::fmt::Debug for QueueFile {
@@ -1024,5 +1050,57 @@ mod tests {
         queue.shared.lock().log.file = file;
         queue.flush().unwrap();
         assert_eq!(queue.shared.lock().unsaved, 0);
+    }
+
+    /// A writer that has room for `room` more bytes and then reports a full disk.
+    struct Limited {
+        room: usize,
+        written: Vec<u8>,
+    }
+
+    impl Write for Limited {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            let n = buf.len().min(self.room);
+            self.room -= n;
+            self.written.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_backlog_that_does_not_fit_still_saves_what_does() {
+        let requests: Vec<_> = (0..5)
+            .map(|n| QueuedHeartbeat {
+                bucket_id: "b".to_string(),
+                bucket_type: None,
+                pulsetime: 0.0,
+                event: event(n),
+            })
+            .collect();
+        let line = serde_json::to_vec(&requests[0]).unwrap().len() + 1;
+        // Room for two whole lines and half of a third.
+        let mut out = Limited {
+            room: 2 * line + line / 2,
+            written: Vec::new(),
+        };
+        let (bytes, count, result) = write_lines(&mut out, requests.iter());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!((bytes as usize, count), (2 * line, 2));
+        // What `append` keeps: the two whole lines, parsing back to the first two.
+        let kept = &out.written[..bytes as usize];
+        let parsed: Vec<QueuedHeartbeat> = kept
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        let got: Vec<_> = parsed.iter().map(|r| r.event.data["n"].clone()).collect();
+        assert_eq!(got, numbers(0..2));
     }
 }

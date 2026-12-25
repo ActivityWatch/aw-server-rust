@@ -580,10 +580,18 @@ async fn main() -> Result<(), rocket::Error> {
 
     // Without a database every request fails and nothing is recorded, while
     // /info still answers. Stop instead, so that whoever started us notices.
-    if !datastore.wait_until_open() || datastore.is_write_protected() {
+    if !datastore.wait_until_open() {
         error!(
             "Could not open the database at {reader_db_path}, so nothing can be recorded. \
              Stopping. The reason is in the error above."
+        );
+        std::process::exit(1);
+    }
+    if datastore.is_write_protected() {
+        error!(
+            "Could not open the database at {reader_db_path} for writing, so nothing can be \
+             recorded. The file or its folder is write-protected (check its permissions or \
+             whether it is on a read-only mount). Stopping."
         );
         std::process::exit(1);
     }

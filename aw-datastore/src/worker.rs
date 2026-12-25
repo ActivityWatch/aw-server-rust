@@ -536,7 +536,7 @@ impl DatastoreWorker {
         // connection that is either SQLITE_READONLY (the worker retried
         // forever) or a no-op depending on SQLite version — Deferred is the
         // correct read-only behavior either way.
-        let tx_behavior = if read_only {
+        let tx_behavior = if read_only || self.write_protected.load(Ordering::SeqCst) {
             TransactionBehavior::Deferred
         } else {
             TransactionBehavior::Immediate

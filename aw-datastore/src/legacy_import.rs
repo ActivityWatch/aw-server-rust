@@ -261,22 +261,34 @@ mod import {
         Ok(buckets)
     }
 
-    fn count_legacy_events(conn: &Connection) -> Result<u64, LegacyDatastoreImportError> {
-        let count: i64 = conn
-            .query_row(
-                // Only rows the per-bucket loop will visit: peewee does not enforce
-                // the foreign key, so orphaned rows would leave progress below 100%.
-                "SELECT COUNT(*) FROM eventmodel \
-                 WHERE bucket_id IN (SELECT key FROM bucketmodel)",
-                [],
-                |row| row.get(0),
+    /// Counts the events of `buckets`, the ones the import will visit. Events of
+    /// deleted buckets (peewee does not enforce the foreign key) and of buckets
+    /// that were skipped as unreadable would leave progress below 100%.
+    fn count_legacy_events(
+        conn: &Connection,
+        buckets: &[Bucket],
+    ) -> Result<u64, LegacyDatastoreImportError> {
+        let count_error = |err: rusqlite::Error| {
+            LegacyDatastoreImportError::SQLMapError(format!(
+                "Failed to count legacy events: {err:?}"
+            ))
+        };
+        let mut stmt = conn
+            .prepare(
+                "SELECT bucket_id, COUNT(*) FROM eventmodel \
+                 WHERE bucket_id IN (SELECT key FROM bucketmodel) \
+                 GROUP BY bucket_id",
             )
-            .map_err(|err| {
-                LegacyDatastoreImportError::SQLMapError(format!(
-                    "Failed to count legacy events: {err:?}"
-                ))
-            })?;
-        Ok(count.max(0) as u64)
+            .map_err(count_error)?;
+        let counts = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .and_then(|rows| rows.collect::<Result<HashMap<i64, i64>, _>>())
+            .map_err(count_error)?;
+        Ok(buckets
+            .iter()
+            .filter_map(|bucket| counts.get(&bucket.bid?))
+            .map(|&count| count as u64)
+            .sum())
     }
 
     /// Stores the events of `batch` that `bucket_id` does not have yet.
@@ -508,7 +520,7 @@ mod import {
 
         let buckets = get_legacy_buckets(&legacy_conn)?;
         let buckets_total = buckets.len();
-        let events_total = count_legacy_events(&legacy_conn)?;
+        let events_total = count_legacy_events(&legacy_conn, &buckets)?;
         let mut events_done: u64 = 0;
 
         info!(
@@ -1399,10 +1411,20 @@ mod import {
             // `--legacy-dbpath archive.db`, then a resume from another directory:
             // the recorded source must not depend on the working directory.
             let cwd = std::env::current_dir().unwrap();
-            let tmp = tempfile::Builder::new().tempdir_in(&cwd).unwrap();
+            // Next to the test binary: writable even when the source tree is not, and
+            // on Windows on the same drive, without which no relative path exists.
+            let exe = std::env::current_exe().unwrap();
+            let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
             let archive = tmp.path().join("archive.db");
             write_fixture_legacy_db(&archive, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
-            let relative = archive.strip_prefix(&cwd).unwrap();
+            let (levels_up, shared) = cwd
+                .ancestors()
+                .enumerate()
+                .find(|(_, dir)| archive.starts_with(dir))
+                .unwrap();
+            let relative: PathBuf = std::iter::repeat_n("..", levels_up)
+                .collect::<PathBuf>()
+                .join(archive.strip_prefix(shared).unwrap());
             assert!(relative.is_relative());
             // The same file spelled differently must record the same source.
             let dotted = format!("./{}", relative.display());
@@ -1660,7 +1682,7 @@ mod import {
         }
 
         #[test]
-        fn progress_total_ignores_events_of_deleted_buckets() {
+        fn progress_total_ignores_events_of_deleted_and_unreadable_buckets() {
             let tmp = tempfile::tempdir().unwrap();
             let legacy_path = tmp.path().join("legacy.db");
             write_fixture_legacy_db(&legacy_path, &[("2026-01-01 10:00:00+00:00", 5.0, "{}")]);
@@ -1671,6 +1693,14 @@ mod import {
                     "INSERT INTO eventmodel (bucket_id, timestamp, duration, datastr) \
                      VALUES (999, '2026-01-01 11:00:00+00:00', 1.0, '{}')",
                     [],
+                )
+                .unwrap();
+            // A bucket without a name is skipped, and its events with it.
+            legacy_conn
+                .execute_batch(
+                    "INSERT INTO bucketmodel (key, id) VALUES (2, NULL);
+                     INSERT INTO eventmodel (bucket_id, timestamp, duration, datastr) \
+                         VALUES (2, '2026-01-01 12:00:00+00:00', 1.0, '{}');",
                 )
                 .unwrap();
             drop(legacy_conn);

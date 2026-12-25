@@ -19,6 +19,9 @@ use aw_models::Bucket;
 use aw_models::Event;
 use aw_models::TryVec;
 
+use crate::legacy_import::{
+    LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_FAILED, LEGACY_IMPORT_STATE_KEY,
+};
 use crate::privacy_filter::PrivacyFilterEngine;
 use crate::request_channel;
 use crate::DatastoreError;
@@ -345,6 +348,33 @@ impl std::fmt::Debug for LegacyImportOptions {
     }
 }
 
+/// Keeps what a rolled-back `windows_python_recovery` import recorded about its
+/// failure. With `give_up` the request ends as `failed` and is not tried again at
+/// startup; `aw-server --import-legacy` still runs the import explicitly.
+fn record_failed_recovery(
+    conn: &mut Connection,
+    ds: &DatastoreInstance,
+    source: Option<&str>,
+    state: Option<&str>,
+    give_up: bool,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    let entries = [
+        (LEGACY_IMPORT_SOURCE_KEY, source),
+        (LEGACY_IMPORT_STATE_KEY, state),
+        ("windows_python_recovery", give_up.then_some("failed")),
+    ];
+    for (key, value) in entries {
+        if let Some(value) = value {
+            ds.insert_key_value(&tx, key, value)
+                .map_err(|err| format!("{err:?}"))?;
+        }
+    }
+    tx.commit().map_err(|err| err.to_string())
+}
+
 struct DatastoreWorker {
     responder: RequestReceiver,
     legacy_import_opts: LegacyImportOptions,
@@ -486,13 +516,16 @@ impl DatastoreWorker {
                         panic!("Unable to start immediate transaction on SQLite database! {err}")
                     }
                 };
-                match ds.ensure_legacy_import_with_progress(
-                    &transaction,
-                    self.legacy_import_opts.db_path_override.as_deref(),
-                    true,
-                    self.legacy_import_opts.on_progress.as_ref(),
-                ) {
-                    Ok(_imported) => {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ds.ensure_legacy_import_with_progress(
+                        &transaction,
+                        self.legacy_import_opts.db_path_override.as_deref(),
+                        true,
+                        self.legacy_import_opts.on_progress.as_ref(),
+                    )
+                }));
+                match result {
+                    Ok(Ok(_imported)) => {
                         match ds.insert_key_value(&transaction, "windows_python_recovery", "done") {
                             Ok(()) => {
                                 if let Err(err) = transaction.commit() {
@@ -507,9 +540,27 @@ impl DatastoreWorker {
                             }
                         }
                     }
-                    Err(err) => {
-                        error!("Failed to do legacy import (rolling back): {:?}", err);
+                    failure => {
+                        error!("Failed to do legacy import (rolling back)");
+                        // The rollback also takes back the failure count, and
+                        // without it every launch would try again.
+                        let source = ds.get_key_value(&transaction, LEGACY_IMPORT_SOURCE_KEY);
+                        let state = ds.get_key_value(&transaction, LEGACY_IMPORT_STATE_KEY);
                         drop(transaction);
+                        let give_up = failure.is_err()
+                            || state.as_deref().ok() == Some(LEGACY_IMPORT_STATE_FAILED);
+                        if let Err(err) = record_failed_recovery(
+                            &mut conn,
+                            &ds,
+                            source.ok().as_deref(),
+                            state.ok().as_deref(),
+                            give_up,
+                        ) {
+                            error!("Failed to record the failed legacy import: {err}");
+                        }
+                        if let Err(panic) = failure {
+                            std::panic::resume_unwind(panic);
+                        }
                     }
                 }
             } else {

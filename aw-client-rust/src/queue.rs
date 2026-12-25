@@ -904,11 +904,8 @@ mod tests {
         RequestQueue::start(transport, path).unwrap()
     }
 
-    /// A port nothing listens on.
-    fn closed_port() -> u16 {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.local_addr().unwrap().port()
-    }
+    /// Nothing can listen on port 0, so the worker never reaches a server.
+    const NO_SERVER: u16 = 0;
 
     /// Make every write to the queue file fail with ENOSPC; returns the real file.
     fn fill_disk(queue: &RequestQueue) -> File {
@@ -927,7 +924,7 @@ mod tests {
 
     #[test]
     fn heartbeats_on_a_full_disk_are_saved_once_there_is_room() {
-        let queue = queue("saved-later", closed_port());
+        let queue = queue("saved-later", NO_SERVER);
         for n in 0..3 {
             queue.heartbeat("b", &event(n), 0.0).unwrap();
         }
@@ -984,7 +981,7 @@ mod tests {
 
     #[test]
     fn delivering_unsaved_heartbeats_does_not_skip_saved_ones() {
-        let queue = queue("offset", closed_port());
+        let queue = queue("offset", NO_SERVER);
         for n in 0..3 {
             queue.heartbeat("b", &event(n), 0.0).unwrap();
         }
@@ -1009,7 +1006,7 @@ mod tests {
 
     #[test]
     fn unsaved_heartbeats_are_bounded_per_bucket() {
-        let queue = queue("bounded", closed_port());
+        let queue = queue("bounded", NO_SERVER);
         let file = fill_disk(&queue);
         let max = MAX_UNSAVED as i64;
         queue.heartbeat("other", &event(0), 0.0).unwrap();

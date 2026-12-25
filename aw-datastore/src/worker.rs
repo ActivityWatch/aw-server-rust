@@ -483,7 +483,8 @@ impl DatastoreWorker {
                 == Some("pending");
 
         // Ensure legacy import
-        if self.legacy_import_opts.enabled {
+        // Importing writes; a write-protected database cannot take it.
+        if self.legacy_import_opts.enabled && !self.write_protected.load(Ordering::SeqCst) {
             let transaction = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
                 Ok(transaction) => transaction,
                 Err(err) => {

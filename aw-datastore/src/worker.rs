@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::{
     fs::File,
@@ -216,6 +218,9 @@ fn probe_user_version(path: &str) -> Result<i32, DatastoreError> {
 #[derive(Clone)]
 pub struct Datastore {
     requester: RequestSender,
+    /// Set by the worker when SQLite opened a database that should be
+    /// writable read-only instead. Reads still work; see [`Datastore::is_write_protected`].
+    write_protected: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for Datastore {
@@ -343,12 +348,18 @@ struct DatastoreWorker {
     /// `FileReader`: a bucket missing from the cache may have been created by
     /// the writer since we loaded it, so reload once before failing.
     reader: bool,
+    write_protected: Arc<AtomicBool>,
 }
 
 impl DatastoreWorker {
-    pub fn new(responder: RequestReceiver, legacy_import_opts: LegacyImportOptions) -> Self {
+    pub fn new(
+        responder: RequestReceiver,
+        legacy_import_opts: LegacyImportOptions,
+        write_protected: Arc<AtomicBool>,
+    ) -> Self {
         DatastoreWorker {
             responder,
+            write_protected,
             legacy_import_opts,
             quit: false,
             uncommitted_events: 0,
@@ -415,13 +426,14 @@ impl DatastoreWorker {
         };
 
         // SQLite opens a file it may not write read-only without an error, and
-        // then every write fails. That is no database to record into.
+        // then every write fails. Reads still work, so keep serving them and
+        // leave it to the embedder to decide (`Datastore::is_write_protected`).
         if !read_only
             && conn
                 .is_readonly("main")
                 .expect("Failed to query whether the database is read-only")
         {
-            panic!("Failed to open datastore: no permission to write the database file");
+            self.write_protected.store(true, Ordering::SeqCst);
         }
 
         // System SQLite may default to foreign keys off; match the bundled build
@@ -1071,11 +1083,16 @@ impl Datastore {
     fn _new_internal(method: DatastoreMethod, legacy_import_opts: LegacyImportOptions) -> Self {
         let (requester, responder) =
             request_channel::channel::<Command, Result<Response, DatastoreError>>();
+        let write_protected = Arc::new(AtomicBool::new(false));
+        let worker_flag = write_protected.clone();
         let _thread = thread::spawn(move || {
-            let mut di = DatastoreWorker::new(responder, legacy_import_opts);
+            let mut di = DatastoreWorker::new(responder, legacy_import_opts, worker_flag);
             di.work_loop(method);
         });
-        Datastore { requester }
+        Datastore {
+            requester,
+            write_protected,
+        }
     }
 
     /// Send a command to the worker thread and wait for its response.
@@ -1105,6 +1122,13 @@ impl Datastore {
         self.requester
             .request(Command::GetBuckets())
             .is_ok_and(|receiver| receiver.collect().is_ok())
+    }
+
+    /// True when SQLite could only open the database read-only (a write-protected
+    /// file or mount), so every write fails while reads still work. Meaningful
+    /// once [`Datastore::wait_until_open`] has returned.
+    pub fn is_write_protected(&self) -> bool {
+        self.write_protected.load(Ordering::SeqCst)
     }
 
     pub fn create_bucket(&self, bucket: &Bucket) -> Result<(), DatastoreError> {

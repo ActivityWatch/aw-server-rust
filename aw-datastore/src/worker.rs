@@ -716,8 +716,11 @@ impl DatastoreWorker {
                 }
             }
             Command::CreateBucketWithEvents(bucket, events) => {
-                ds.validate_event_times(&events)?;
                 if ds.bucket_exists(tx, &bucket.id)? {
+                    // The caller merges these raw events and does arithmetic on
+                    // their times. For a new bucket the check comes after the
+                    // privacy filter, so a dropped event can't fail the import.
+                    ds.validate_event_times(&events)?;
                     return Ok(Response::CreateBucketConflict(bucket, events));
                 }
                 let filtered = if events.is_empty() {

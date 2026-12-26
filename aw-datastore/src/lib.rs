@@ -26,6 +26,7 @@ pub mod recovery;
 mod request_channel;
 mod worker;
 
+pub use self::datastore::validate_event_times;
 pub use self::datastore::DatastoreInstance;
 pub use self::datastore::MIN_READ_COMPAT_DB_VERSION;
 pub use self::datastore::NEWEST_DB_VERSION;

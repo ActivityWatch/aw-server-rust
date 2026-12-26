@@ -923,8 +923,9 @@ pub fn scan_sync_dir(
         .collect();
 
     if sync_directory.exists() {
-        for child in fs::read_dir(sync_directory)? {
-            let child = child?;
+        let (children, _) =
+            take_dir_listing(fs::read_dir(sync_directory)?, sync_directory, &mut entries);
+        for child in children {
             let path = child.path();
             if path.is_file() {
                 entries.push(file_at_root(path));
@@ -935,11 +936,22 @@ pub fn scan_sync_dir(
             }
             let name = file_name_string(&path);
             if name.as_ref().is_some_and(|n| known_hosts.contains(n)) {
-                // Host folder already walked by list_remote_dbs. Only pick
-                // leftover 2-level *.db files sitting beside device_id dirs.
-                for file in fs::read_dir(&path)? {
-                    let fp = file?.path();
-                    if fp.is_file()
+                // Host folder already walked by list_remote_dbs. Pick up
+                // leftover 2-level *.db files and unreadable device dirs
+                // skipped by that walk, without duplicating readable peers.
+                let files = match fs::read_dir(&path) {
+                    Ok(it) => it,
+                    Err(e) => {
+                        entries.push(unreadable_dir(path, &e));
+                        continue;
+                    }
+                };
+                let (files, _) = take_dir_listing(files, &path, &mut entries);
+                for file in files {
+                    let fp = file.path();
+                    if fp.is_dir() && !is_dot_dir(&fp) {
+                        probe_dir_listing(fs::read_dir(&fp), &fp, &mut entries);
+                    } else if fp.is_file()
                         && fp.extension().unwrap_or_else(|| OsStr::new("")) == "db"
                         && !remote_paths.contains(&fp)
                     {
@@ -1016,6 +1028,68 @@ fn file_at_root(path: PathBuf) -> SyncDirEntry {
     }
 }
 
+/// A directory the scan could not read (permissions, or removed mid-scan).
+///
+/// Listed instead of aborting so `aw-sync status` still reports every other
+/// entry, matching how [`list_remote_dbs`] skips unreadable peers
+/// (ActivityWatch/aw-server-rust#929).
+fn unreadable_dir(path: PathBuf, err: &std::io::Error) -> SyncDirEntry {
+    SyncDirEntry {
+        path,
+        db_path: None,
+        db_size: None,
+        layout: None,
+        kind: SyncEntryKind::Unrecognised,
+        hostname_folder: None,
+        device_id: None,
+        not_visible_to_daemon: Some(format!("cannot read directory: {err}")),
+    }
+}
+
+/// Check a known device directory without duplicating its discovered databases.
+fn probe_dir_listing<T>(
+    listing: std::io::Result<impl IntoIterator<Item = std::io::Result<T>>>,
+    dir: &Path,
+    entries: &mut Vec<SyncDirEntry>,
+) {
+    match listing {
+        Ok(items) => {
+            for item in items {
+                if let Err(e) = item {
+                    entries.push(unreadable_dir(dir.to_path_buf(), &e));
+                    break;
+                }
+            }
+        }
+        Err(e) => entries.push(unreadable_dir(dir.to_path_buf(), &e)),
+    }
+}
+
+/// Collect directory entries until the iterator ends or hits an I/O error.
+///
+/// On error, log it, push [`unreadable_dir`] for `dir`, and stop. Linux
+/// `ReadDir` ends the stream after the first iteration error, so `.flatten()`
+/// would drop that error *and* every later name — `classify_top_dir` then
+/// reports "directory with no database". Returns `(entries, listing_completed)`.
+fn take_dir_listing<T>(
+    iter: impl IntoIterator<Item = std::io::Result<T>>,
+    dir: &Path,
+    entries: &mut Vec<SyncDirEntry>,
+) -> (Vec<T>, bool) {
+    let mut out = Vec::new();
+    for child in iter {
+        match child {
+            Ok(e) => out.push(e),
+            Err(e) => {
+                warn!("scan_sync_dir: listing error in {dir:?}: {e}");
+                entries.push(unreadable_dir(dir.to_path_buf(), &e));
+                return (out, false);
+            }
+        }
+    }
+    (out, true)
+}
+
 fn classify_top_dir(
     dir: &Path,
     local_device_id: Option<&str>,
@@ -1024,8 +1098,15 @@ fn classify_top_dir(
     let top_name = file_name_string(dir);
     let mut db_files = Vec::new();
     let mut subdirs = Vec::new();
-    for child in fs::read_dir(dir)? {
-        let child = child?;
+    let children = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) => {
+            entries.push(unreadable_dir(dir.to_path_buf(), &e));
+            return Ok(());
+        }
+    };
+    let (children, listing_ok) = take_dir_listing(children, dir, entries);
+    for child in children {
         let path = child.path();
         if path.is_dir() {
             subdirs.push(path);
@@ -1049,23 +1130,35 @@ fn classify_top_dir(
     for sub in &subdirs {
         let device_id = file_name_string(sub);
         let mut sub_dbs = Vec::new();
-        for child in fs::read_dir(sub)? {
-            let path = child?.path();
+        let children = match fs::read_dir(sub) {
+            Ok(it) => it,
+            Err(e) => {
+                entries.push(unreadable_dir(sub.clone(), &e));
+                continue;
+            }
+        };
+        let (children, sub_listing_ok) = take_dir_listing(children, sub, entries);
+        for child in children {
+            let path = child.path();
             if path.extension().unwrap_or_else(|| OsStr::new("")) == "db" {
                 sub_dbs.push(path);
             }
         }
         if sub_dbs.is_empty() {
-            entries.push(SyncDirEntry {
-                path: sub.clone(),
-                db_path: None,
-                db_size: None,
-                layout: Some(SyncLayout::ThreeLevel),
-                kind: SyncEntryKind::Unrecognised,
-                hostname_folder: top_name.clone(),
-                device_id,
-                not_visible_to_daemon: Some("hostname/device_id folder with no .db".to_string()),
-            });
+            if sub_listing_ok {
+                entries.push(SyncDirEntry {
+                    path: sub.clone(),
+                    db_path: None,
+                    db_size: None,
+                    layout: Some(SyncLayout::ThreeLevel),
+                    kind: SyncEntryKind::Unrecognised,
+                    hostname_folder: top_name.clone(),
+                    device_id,
+                    not_visible_to_daemon: Some(
+                        "hostname/device_id folder with no .db".to_string(),
+                    ),
+                });
+            }
             continue;
         }
         found_three_level = true;
@@ -1081,7 +1174,7 @@ fn classify_top_dir(
         }
     }
 
-    if db_files.is_empty() && !found_three_level && subdirs.is_empty() {
+    if listing_ok && db_files.is_empty() && !found_three_level && subdirs.is_empty() {
         entries.push(SyncDirEntry {
             path: dir.to_path_buf(),
             db_path: None,
@@ -1164,7 +1257,7 @@ pub fn format_bytes(n: u64) -> String {
     }
 }
 
-/// Warn-lines for a pull that found no remotes, or that missed classified peers.
+/// Warn-lines for a pull that found no remotes, missed peers, or could not scan directories.
 ///
 /// `local_device_id` is `None` when the local server was not contacted
 /// (`pull_all` must not `get_info()` — that call has a 120s HTTP timeout).
@@ -1228,13 +1321,34 @@ pub fn pull_discovery_warnings(
                 lines.push(entry.diagnostic_line());
             }
         }
-    } else if !missed.is_empty() {
-        lines.push(format!(
-            "Found {} peer db(s) that pull did not select:",
-            missed.len()
-        ));
-        for entry in missed {
-            lines.push(entry.diagnostic_line());
+    } else {
+        // With no remotes, the full scan above already includes read errors.
+        // A successful partial pull must not hide directories we could not scan.
+        let unreadable: Vec<_> = scan
+            .iter()
+            .filter(|e| {
+                e.not_visible_to_daemon
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("cannot read directory:"))
+            })
+            .collect();
+        if !unreadable.is_empty() {
+            lines.push(format!(
+                "Could not scan {} directory(s); peers there may have been skipped:",
+                unreadable.len()
+            ));
+            for entry in unreadable {
+                lines.push(entry.diagnostic_line());
+            }
+        }
+        if !missed.is_empty() {
+            lines.push(format!(
+                "Found {} peer db(s) that pull did not select:",
+                missed.len()
+            ));
+            for entry in missed {
+                lines.push(entry.diagnostic_line());
+            }
         }
     }
 
@@ -1539,6 +1653,136 @@ mod scan_tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn known_device_probe_reports_open_and_iteration_errors_without_duplicating_peers() {
+        let dir = PathBuf::from("host-a/dev-x");
+        let mut entries = Vec::new();
+        let items: Vec<std::io::Result<i32>> = vec![
+            Ok(1),
+            Err(std::io::Error::from(std::io::ErrorKind::Other)),
+            Ok(2),
+        ];
+        probe_dir_listing(Ok(items), &dir, &mut entries);
+        assert_eq!(entries.len(), 1, "mid-listing error must be visible");
+        assert_eq!(entries[0].path, dir);
+        assert!(entries[0]
+            .not_visible_to_daemon
+            .as_deref()
+            .unwrap()
+            .starts_with("cannot read directory:"));
+
+        entries.clear();
+        probe_dir_listing(Ok(vec![Ok(1), Ok(2)]), &dir, &mut entries);
+        assert!(
+            entries.is_empty(),
+            "readable peers are already listed by discovery"
+        );
+
+        probe_dir_listing::<i32>(
+            Err::<Vec<std::io::Result<i32>>, _>(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )),
+            &dir,
+            &mut entries,
+        );
+        assert_eq!(entries.len(), 1, "open error must remain visible");
+        assert_eq!(entries[0].path, dir);
+    }
+
+    #[test]
+    fn take_dir_listing_records_iteration_error_and_keeps_the_prefix() {
+        // Mid-listing EIO/ESTALE is what `.flatten()` used to swallow, after
+        // which classify_top_dir reported "directory with no database".
+        let dir = PathBuf::from("/tmp/aw-sync-listing-err");
+        let mut entries = Vec::new();
+        let items: Vec<std::io::Result<i32>> =
+            vec![Ok(1), Err(std::io::Error::from_raw_os_error(5)), Ok(2)];
+        let (got, ok) = take_dir_listing(items, &dir, &mut entries);
+        assert_eq!(got, vec![1]);
+        assert!(!ok);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, dir);
+        assert_eq!(entries[0].kind, SyncEntryKind::Unrecognised);
+        let reason = entries[0].not_visible_to_daemon.as_deref().unwrap_or("");
+        assert!(reason.starts_with("cannot read directory"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_sync_dir_reports_unreadable_dirs_instead_of_aborting() {
+        // aw-server-rust#929: `aw-sync status` must still list the readable
+        // peers and name the directory it could not read.
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_sync_dir();
+        let good = root.join("host-a").join("dev-a").join("sync.db");
+        touch_db(&good, 16);
+        // Unknown top-level dir (classify_top_dir path).
+        let locked_top = root.join("host-b");
+        fs::create_dir_all(locked_top.join("dev-b")).unwrap();
+        // Device dir inside a 2-level leftover folder (classify_top_dir subdir path).
+        let locked_sub = root.join("host-c").join("dev-c");
+        fs::create_dir_all(&locked_sub).unwrap();
+        // A readable sibling makes host-a a known host; its unreadable
+        // device directory must still appear in the status overlay.
+        let locked_known = root.join("host-a").join("dev-x");
+        fs::create_dir_all(&locked_known).unwrap();
+        for dir in [&locked_top, &locked_sub, &locked_known] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        if fs::read_dir(&locked_top).is_ok() {
+            for dir in [&locked_top, &locked_sub, &locked_known] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let _ = fs::remove_dir_all(&root);
+            eprintln!("skipping: process can read a mode 0o000 directory (running as root?)");
+            return;
+        }
+
+        let res = scan_sync_dir(&root, None);
+        let partial_pull = pull_discovery_warnings(&root, None, std::slice::from_ref(&good));
+        let empty_pull = pull_discovery_warnings(&root, None, &[]);
+
+        for dir in [&locked_top, &locked_sub, &locked_known] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
+        let entries = res.expect("one unreadable directory aborted the whole scan");
+        assert!(entries
+            .iter()
+            .any(|e| e.db_path.as_deref() == Some(good.as_path())));
+        for dir in [&locked_top, &locked_sub, &locked_known] {
+            let entry = entries
+                .iter()
+                .find(|e| &e.path == dir)
+                .unwrap_or_else(|| panic!("no entry for unreadable {dir:?}: {entries:?}"));
+            assert_eq!(entry.kind, SyncEntryKind::Unrecognised);
+            assert!(entry.db_path.is_none());
+            let reason = entry.not_visible_to_daemon.as_deref().unwrap_or("");
+            assert!(reason.starts_with("cannot read directory"), "{reason}");
+            for warnings in [&partial_pull, &empty_pull] {
+                let diagnostics: Vec<_> = warnings
+                    .iter()
+                    .filter(|line| line.contains(dir.to_str().unwrap()))
+                    .collect();
+                assert_eq!(diagnostics.len(), 1, "{dir:?}: {warnings:?}");
+                assert!(diagnostics[0].contains("cannot read directory"));
+            }
+        }
+        assert_eq!(
+            partial_pull.first().map(String::as_str),
+            Some("Could not scan 3 directory(s); peers there may have been skipped:"),
+            "partial pull needs a heading for its read errors: {partial_pull:?}"
+        );
+        assert!(
+            !partial_pull
+                .iter()
+                .any(|line| line.contains(good.to_str().unwrap())),
+            "selected peer must not be reported as missed: {partial_pull:?}"
+        );
     }
 
     #[test]

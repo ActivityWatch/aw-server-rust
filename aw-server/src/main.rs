@@ -526,6 +526,7 @@ async fn main() -> Result<(), rocket::Error> {
         enabled: !opts.no_legacy_import && (auto_legacy_import || opts.import_legacy),
         force: opts.import_legacy || recover_v0140_import,
         db_path_override: opts.legacy_dbpath.clone(),
+        ..Default::default()
     };
     if opts.dbpath.is_some() && !opts.import_legacy {
         info!(

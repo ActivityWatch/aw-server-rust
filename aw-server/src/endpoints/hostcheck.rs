@@ -40,7 +40,7 @@ pub struct HostCheck {
     /// other bind only when `hostnames` is set.
     validate: bool,
     /// Hostnames the user explicitly allowed in the root-level `hostnames`
-    /// config key, lowercased.
+    /// config key, lowercased and without a port.
     allowed_hostnames: Vec<String>,
 }
 
@@ -54,7 +54,13 @@ impl HostCheck {
         let allowed_hostnames: Vec<String> = config
             .hostnames
             .iter()
-            .map(|hostname| hostname.to_ascii_lowercase())
+            .map(|hostname| {
+                // The 400 shows the Host with its port, so accept it that way
+                let hostname = hostname.trim();
+                host_without_port(hostname)
+                    .unwrap_or(hostname)
+                    .to_ascii_lowercase()
+            })
             .collect();
 
         let validate = loopback_bind || !allowed_hostnames.is_empty();
@@ -350,6 +356,26 @@ mod tests {
                 .header(Header::new("Host", host))
                 .dispatch();
             assert_eq!(res.status(), Status::Ok, "Host {host} rejected");
+        }
+    }
+
+    /// The 400 names the rejected host with its port and says to add it, so an
+    /// entry copied from there has to work, on any port.
+    #[test]
+    fn test_configured_hostname_may_include_port() {
+        let server = setup_public_server_with_hostnames(vec![" AW.example.com:5600 ".to_string()]);
+        let client = rocket::local::blocking::Client::tracked(server).expect("valid instance");
+
+        for (host, status) in [
+            ("aw.example.com:5600", Status::Ok),
+            ("aw.example.com", Status::Ok),
+            ("other.example.com:5600", Status::BadRequest),
+        ] {
+            let res = client
+                .get("/api/0/info")
+                .header(Header::new("Host", host))
+                .dispatch();
+            assert_eq!(res.status(), status, "Host {host}");
         }
     }
 

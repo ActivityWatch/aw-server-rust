@@ -99,7 +99,11 @@ pub fn assigns_timeinterval(code: &str) -> bool {
             }
             Expr_::List(items) => stack.extend(items),
             Expr_::Dict(d) => stack.extend(d.into_values()),
-            Expr_::Var(_) | Expr_::Bool(_) | Expr_::Number(_) | Expr_::String(_) => (),
+            Expr_::Var(_)
+            | Expr_::MoveVar(_)
+            | Expr_::Bool(_)
+            | Expr_::Number(_)
+            | Expr_::String(_) => (),
         }
     }
     assigns

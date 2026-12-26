@@ -1699,6 +1699,30 @@ mod datastore_tests {
         assert_eq!(events[0].data.get("title").unwrap(), "readme.md");
     }
 
+    /// An event a rule drops is never stored, so an unstorable time on it must
+    /// not fail the import of the other events in a new bucket.
+    #[test]
+    fn test_dropped_event_with_bad_time_does_not_fail_new_bucket() {
+        let ds = Datastore::new_in_memory(false);
+        let drop_secret =
+            r#"[{"enabled":true,"field":"title","pattern":"(?i)secret","action":"drop"}]"#;
+        ds.set_key_value("settings.privacy_filters", drop_secret)
+            .unwrap();
+
+        let mut dropped = privacy_event("my secret file");
+        dropped.timestamp = "3000-01-01T00:00:00Z".parse().unwrap();
+        let mut bucket = test_bucket();
+        bucket.id = "import-new".to_string();
+        let conflict = ds
+            .create_bucket_with_events(bucket.clone(), vec![dropped, privacy_event("readme.md")])
+            .unwrap();
+        assert!(conflict.is_none());
+
+        let events = ds.get_events(&bucket.id, None, None, None).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].data.get("title").unwrap(), "readme.md");
+    }
+
     /// Rules must load at worker startup, not only after a later SetKeyValue.
     #[test]
     fn test_privacy_filter_survives_datastore_reload() {

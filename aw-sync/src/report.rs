@@ -148,6 +148,15 @@ impl SyncReport {
             .push(format!("pull from {host} failed: {err}"));
     }
 
+    /// Record a failed pull phase on a report whose push still ran.
+    ///
+    /// A total pull failure no longer skips the push
+    /// (ActivityWatch/aw-server-rust#875, item 8), so the failure has to stay
+    /// visible next to the pushed buckets instead of being the only outcome.
+    pub fn record_pull_phase_failure(&mut self, err: impl fmt::Display) {
+        self.warnings.push(format!("pull failed: {err}"));
+    }
+
     /// Turn per-bucket failures of an otherwise successful pass into report
     /// warnings: `sync_datastores` keeps going past one bad bucket, so without
     /// this the peer shows as `imported` with `0 failed`.

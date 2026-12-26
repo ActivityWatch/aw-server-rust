@@ -1234,6 +1234,55 @@ mod api_tests {
         assert_eq!(corrected[0]["id"].to_string(), id);
     }
 
+    /// An event a rule drops is never stored, so an unstorable time on it must
+    /// not fail the import, whether the bucket is new or already there.
+    #[test]
+    fn test_import_ignores_bad_time_on_dropped_event() {
+        let client = Client::untracked(setup_testserver()).expect("valid instance");
+        let host = Header::new("Host", "127.0.0.1:5600");
+        let rules = json!([{
+            "enabled": true, "field": "title", "pattern": "secret", "action": "drop"
+        }]);
+        assert_eq!(
+            set_setting_request(&client, "privacy_filters", &rules),
+            Status::Created
+        );
+
+        // The first import creates the bucket, the later ones merge into it.
+        for (n, bad_time) in [
+            "3000-01-01T00:00:00Z",
+            "3000-01-01T00:00:00Z",
+            "+262142-12-31T23:59:59Z",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = client
+                .post("/api/0/import")
+                .header(ContentType::JSON)
+                .header(host.clone())
+                .body(
+                    json!({"buckets": {"b": {
+                        "id": "b", "type": "test", "client": "test", "hostname": "test",
+                        "events": [
+                            {"timestamp": bad_time, "duration": 2, "data": {"title": "secret"}},
+                            {"timestamp": format!("2001-01-0{}T00:00:00Z", n + 1),
+                             "duration": 1, "data": {"title": "readme"}}
+                        ]
+                    }}})
+                    .to_string(),
+                )
+                .dispatch();
+            assert_eq!(res.status(), Status::Ok, "import {n}");
+            let res = client
+                .get("/api/0/buckets/b/events")
+                .header(host.clone())
+                .dispatch();
+            let events = res.into_json::<Value>().unwrap();
+            assert_eq!(events.as_array().unwrap().len(), n + 1, "{events}");
+        }
+    }
+
     #[test]
     fn test_import_new_bucket_applies_privacy_filters() {
         let server = setup_testserver();

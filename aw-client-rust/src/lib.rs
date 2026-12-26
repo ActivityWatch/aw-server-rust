@@ -41,7 +41,21 @@ fn get_hostname() -> String {
     gethostname::gethostname().to_string_lossy().to_string()
 }
 
-fn build_client(api_key: Option<String>) -> Result<reqwest::Client, Box<dyn Error>> {
+/// True if `url` points at this computer (`localhost`, `127.0.0.0/8` or `::1`).
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn build_client(
+    baseurl: &reqwest::Url,
+    api_key: Option<String>,
+) -> Result<reqwest::Client, Box<dyn Error>> {
     let mut headers = HeaderMap::new();
     if let Some(api_key) = api_key {
         let mut header_value = HeaderValue::from_str(&format!("Bearer {api_key}"))?;
@@ -49,10 +63,15 @@ fn build_client(api_key: Option<String>) -> Result<reqwest::Client, Box<dyn Erro
         headers.insert(AUTHORIZATION, header_value);
     }
 
-    Ok(reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
-        .default_headers(headers)
-        .build()?)
+        .default_headers(headers);
+    // A proxy can't reach the server on this computer, and NO_PROXY often lacks
+    // 127.0.0.1. Servers elsewhere keep using the proxy. Same rule as aw-client.
+    if is_loopback_url(baseurl) {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
 }
 
 /// Build the name used for the single-instance lock.
@@ -130,7 +149,7 @@ impl AwClient {
         }
         let baseurl = reqwest::Url::parse(&format!("{}://{}:{}", protocol, host, port))?;
         let hostname = get_hostname();
-        let client = build_client(api_key)?;
+        let client = build_client(&baseurl, api_key)?;
         let instance_name = single_instance_name(name, host, port);
         let single_instance = single_instance::SingleInstance::new(instance_name.as_str())?;
 
@@ -592,6 +611,25 @@ mod tests {
             body.len()
         );
         stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[test]
+    fn test_is_loopback_url() {
+        for (host, local) in [
+            ("127.0.0.1", true),
+            ("127.0.0.2", true),
+            ("[::1]", true),
+            ("localhost", true),
+            ("LOCALHOST.", true),
+            ("aw.localhost", true),
+            ("notlocalhost", false),
+            ("localhost.example", false),
+            ("192.168.1.2", false),
+            ("[2001:db8::1]", false),
+        ] {
+            let url = reqwest::Url::parse(&format!("http://{host}:5600")).unwrap();
+            assert_eq!(super::is_loopback_url(&url), local, "{host}");
+        }
     }
 
     #[test]

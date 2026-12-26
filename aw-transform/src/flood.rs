@@ -76,8 +76,10 @@ pub fn flood(events: Vec<Event>, pulsetime: Duration) -> Vec<Event> {
     // If negative gaps are smaller than this, prune them to become zero
     let negative_gap_trim_thres = Duration::milliseconds(100);
 
-    let mut warned_negative_gap_safe = false;
-    let mut warned_negative_gap_unsafe = false;
+    // Overlaps are logged at debug level: they are resolved here, and a stored one comes back in
+    // every query that covers it, so a warning floods the log.
+    let mut logged_negative_gap_safe = false;
+    let mut logged_negative_gap_unsafe = false;
 
     // Pairwise pass: each event is compared with the next one, which may be modified before it is
     // compared with its own successor.
@@ -92,9 +94,9 @@ pub fn flood(events: Vec<Event>, pulsetime: Duration) -> Vec<Event> {
 
         if gap < zero && e1.data == e2.data {
             // Events with negative gap but same data can safely be merged
-            if !warned_negative_gap_safe {
-                warn!("Gap was of negative duration ({}s), but could be safely merged. This warning will only show once per batch.", gap);
-                warned_negative_gap_safe = true;
+            if !logged_negative_gap_safe {
+                debug!("Gap was of negative duration ({}s), but could be safely merged. This message will only show once per batch.", gap);
+                logged_negative_gap_safe = true;
             }
             let start = min(e1.timestamp, e2.timestamp);
             let end = max(e1_end, e2_end);
@@ -105,9 +107,9 @@ pub fn flood(events: Vec<Event>, pulsetime: Duration) -> Vec<Event> {
         } else if gap < -negative_gap_trim_thres {
             // Events with negative gap but differing data cannot be merged here, they are
             // resolved by the normalization pass below.
-            if !warned_negative_gap_unsafe {
-                warn!("Gap was of negative duration and could NOT be safely merged ({}s). This warning will only show once per batch.", gap);
-                warned_negative_gap_unsafe = true;
+            if !logged_negative_gap_unsafe {
+                debug!("Gap was of negative duration and could NOT be safely merged ({}s). This message will only show once per batch.", gap);
+                logged_negative_gap_unsafe = true;
             }
         } else if gap > -negative_gap_trim_thres && gap <= pulsetime {
             if e1.data == e2.data {

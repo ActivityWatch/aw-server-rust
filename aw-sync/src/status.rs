@@ -13,7 +13,8 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::sync::{is_synced_bucket, sanitize_hostname};
 use crate::util::{
-    inspect_sync_db, scan_sync_dir, DbInspect, SyncDirEntry, SyncEntryKind, SyncLayout,
+    device_folders, inspect_sync_db, scan_sync_dir, DbInspect, SyncDirEntry, SyncEntryKind,
+    SyncLayout,
 };
 
 /// Sanitized hostnames of every peer already imported into a local bucket,
@@ -96,7 +97,10 @@ pub fn collect_status(
 
     let mut inspected: Vec<(SyncDirEntry, Option<Result<DbInspect, String>>)> = Vec::new();
     for entry in scan_sync_dir(&sync_dir, device_id.as_deref())? {
-        let peek = entry.db_path.as_ref().map(|p| inspect_sync_db(p));
+        let peek = entry
+            .db_path
+            .as_ref()
+            .map(|p| inspect_sync_db(p, entry.kind));
         inspected.push((entry, peek));
     }
 
@@ -274,18 +278,11 @@ fn collect_warnings(
         }
     }
     for (did, group) in &by_device {
-        if group.len() > 1 {
-            let folders: Vec<String> = group
-                .iter()
-                .map(|e| {
-                    e.hostname_folder
-                        .clone()
-                        .unwrap_or_else(|| e.path.display().to_string())
-                })
-                .collect();
+        let folders = device_folders(group);
+        if folders.len() > 1 {
             warnings.push(format!(
                 "device_id {did} appears under {} folders: {} — pulling both can truncate history (ActivityWatch/aw-server-rust#683)",
-                group.len(),
+                folders.len(),
                 folders.join(", ")
             ));
         }
@@ -457,6 +454,40 @@ mod tests {
 
         assert!(imported_origins.contains(sanitize_hostname("POCO F8 Ultra").as_str()));
         assert!(imported_origins.contains("poco_f8_ultra"));
+    }
+
+    #[test]
+    fn collect_warnings_does_not_take_a_conflict_copy_for_a_second_folder() {
+        use crate::util::{SyncDirEntry, SyncEntryKind, SyncLayout};
+        use std::path::PathBuf;
+
+        let did = "d7bc68e7-aaaa-bbbb-cccc-dddddddddddd";
+        let entry = |host: &str, file: &str| {
+            let path = PathBuf::from(format!("/sync/{host}/{did}/{file}"));
+            let entry = SyncDirEntry {
+                path: path.clone(),
+                db_path: Some(path),
+                db_size: Some(64),
+                layout: Some(SyncLayout::ThreeLevel),
+                kind: SyncEntryKind::Peer,
+                hostname_folder: Some(host.to_string()),
+                device_id: Some(did.to_string()),
+                not_visible_to_daemon: None,
+            };
+            (entry, None)
+        };
+        let conflict = "sync.sync-conflict-20261220-101010-ABCDEFG.db";
+        let mut inspected = vec![entry("host-a", "sync.db"), entry("host-a", conflict)];
+        let warn = |i: &[_]| collect_warnings(i, None, &HashSet::new(), true, "", None).join("\n");
+
+        let one = warn(&inspected);
+        assert!(!one.contains("appears under"), "one folder: {one}");
+        inspected.push(entry("host-b", "sync.db"));
+        let two = warn(&inspected);
+        assert!(
+            two.contains("appears under 2 folders: host-a, host-b"),
+            "each folder once: {two}"
+        );
     }
 
     #[test]

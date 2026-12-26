@@ -76,7 +76,7 @@ pub fn find_prune_targets(
             errors.push(e);
             continue;
         }
-        let inspected = inspect_sync_db(&db_path).and_then(|info| {
+        let inspected = inspect_sync_db(&db_path, entry.kind).and_then(|info| {
             let pending = vacuum_pending(&db_path)?;
             Ok((info, pending, reclaimable_bytes(&db_path)?))
         });
@@ -430,7 +430,7 @@ mod tests {
     }
 
     fn bucket_ids(path: &Path) -> Vec<String> {
-        let mut ids: Vec<String> = inspect_sync_db(path)
+        let mut ids: Vec<String> = inspect_sync_db(path, SyncEntryKind::OwnStaging)
             .unwrap()
             .buckets
             .into_iter()
@@ -472,7 +472,7 @@ mod tests {
             bucket_ids(&peer),
             vec!["aw-watcher-afk_x-synced-from-x".to_string()]
         );
-        let own_info = inspect_sync_db(&own_two_level).unwrap();
+        let own_info = inspect_sync_db(&own_two_level, SyncEntryKind::OwnStaging).unwrap();
         assert_eq!(own_info.event_count, 20, "first-hand events survive");
 
         // Idempotent: a second run finds nothing.

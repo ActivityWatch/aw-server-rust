@@ -37,8 +37,20 @@ use aw_models::Event;
 pub type TimeRange = (DateTime<Utc>, DateTime<Utc>);
 
 /// Full extent of an event, as the datastore's overlap check sees it.
+///
+/// `Event::calculate_endtime()` panics when `timestamp + duration` overflows
+/// chrono's representable range. That is reachable from an untrusted request
+/// (a far-future timestamp with a large duration) and, because this runs while
+/// the endpoint holds `write_lock`, the panic used to poison that lock and turn
+/// every later write into a 500 (#873). Such events are rejected by the
+/// datastore as out of range and never stored, so only the invalidation bounds
+/// of a request that is about to fail are affected: saturate instead of panicking.
 pub fn event_range(event: &Event) -> TimeRange {
-    (event.timestamp, event.calculate_endtime())
+    let end = event
+        .timestamp
+        .checked_add_signed(event.duration)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    (event.timestamp, end)
 }
 
 /// Inclusive on both ends: conservative (may invalidate a touching period).
@@ -83,6 +95,7 @@ pub struct CacheKey {
     query_id: [u8; 32],
     start: DateTime<Utc>,
     end: DateTime<Utc>,
+    repairs: u64,
 }
 
 impl CacheKey {
@@ -91,7 +104,16 @@ impl CacheKey {
             query_id: Sha256::digest(query.as_bytes()).into(),
             start: period.0,
             end: period.1,
+            repairs: 0,
         }
+    }
+
+    /// Set `Datastore::repairs()`, read before the query runs. Events that a
+    /// damaged index hid come back without a write, so nothing invalidates the
+    /// results that lack them. With another key they are never found again,
+    /// also when such a query finishes only after the repair.
+    pub fn after_repairs(self, repairs: u64) -> Self {
+        Self { repairs, ..self }
     }
 
     /// Fixed overhead of the key (identity + timestamps). The query text is
@@ -337,6 +359,13 @@ impl QueryCache {
                 .any(|w| periods.iter().any(|p| overlaps(w, p)))
         });
         hit.then_some(inner.generation)
+    }
+
+    /// Any pending write may affect a query whose read range is not known.
+    pub fn pending_generation(&self) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        (inner.pending_flush_overflow || !inner.pending_flush.is_empty())
+            .then_some(inner.generation)
     }
 
     /// Forget pending writes recorded at or before `generation`: a flush that
@@ -618,9 +647,14 @@ mod tests {
         let gen2 = cache.pending_overlapping(&[period]).unwrap();
         cache.clear_pending_through(gen2);
         assert_eq!(cache.pending_overlapping(&[period]), None);
-        // Non-overlapping periods never trigger a flush.
+        assert_eq!(cache.pending_generation(), None);
+        // Non-overlapping periods never trigger a flush for ordinary queries,
+        // but queries with unknown read ranges still need those writes.
         cache.invalidate(vec![(t(5), t(6))]);
         assert_eq!(cache.pending_overlapping(&[period]), None);
+        let generation = cache.pending_generation().unwrap();
+        cache.clear_pending_through(generation);
+        assert_eq!(cache.pending_generation(), None);
     }
 
     #[test]
@@ -687,6 +721,15 @@ mod tests {
         cache.clear_pending_through(4);
         assert_eq!(cache.pending_overlapping(&[period(4)]), None);
         assert_eq!(cache.pending_overlapping(&[period(28)]), None);
+    }
+
+    #[test]
+    fn results_from_before_a_repair_are_not_served_after_it() {
+        let cache = QueryCache::new();
+        let key = |repairs| CacheKey::new("RETURN = 1;", period(1)).after_repairs(repairs);
+        assert!(cache.put(key(0), period(1), result(1.0), cache.generation()));
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_none());
     }
 
     #[test]

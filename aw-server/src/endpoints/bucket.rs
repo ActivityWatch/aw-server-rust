@@ -17,7 +17,7 @@ use rocket::State;
 
 use crate::endpoints::query_cache::event_range;
 use crate::endpoints::util::{ApiJson, BucketEventsCsvRocket, BucketsExportRocket};
-use crate::endpoints::{HttpErrorJson, ServerState};
+use crate::endpoints::{lock_ignoring_poison, HttpErrorJson, ServerState};
 
 #[get("/")]
 pub fn buckets_get(
@@ -191,7 +191,7 @@ pub fn bucket_events_create(
 ) -> Result<Json<Vec<Event>>, HttpErrorJson> {
     // Hold the write lock across (read old ranges + write + invalidate) so a
     // concurrent replacement cannot move an event to a range we never record.
-    let _guard = state.write_lock.lock().unwrap();
+    let _guard = lock_ignoring_poison(&state.write_lock);
     // Reject events with negative duration; they cannot represent a valid time span
     // and silently corrupt totals in the Activity view (#602, #239).
     for event in events.iter() {
@@ -237,15 +237,27 @@ pub fn bucket_events_heartbeat(
     commit: Option<bool>,
     state: &State<ServerState>,
 ) -> Result<Json<Event>, HttpErrorJson> {
-    let _guard = state.write_lock.lock().unwrap();
+    let _guard = lock_ignoring_poison(&state.write_lock);
     // Reject negative pulsetime; it has no meaningful interpretation and is
     // almost always a client bug (negated constant, sign-flip on subtraction).
-    if pulsetime < 0.0 {
-        let err_msg = format!("Invalid pulsetime: must be non-negative, got {pulsetime}");
+    // NaN compares false against everything, so check finiteness first.
+    if !pulsetime.is_finite() || pulsetime < 0.0 {
+        let err_msg =
+            format!("Invalid pulsetime: must be a finite non-negative number, got {pulsetime}");
         warn!("{}", err_msg);
         return Err(HttpErrorJson::new(Status::BadRequest, err_msg));
     }
     let heartbeat = heartbeat_json.into_inner();
+    // Same rule as event creation: a negative duration corrupts totals (#602).
+    if heartbeat.duration < Duration::zero() {
+        let err_msg = format!(
+            "Invalid heartbeat: duration must be non-negative, got {}s",
+            heartbeat.duration.num_seconds() as f64
+                + heartbeat.duration.subsec_nanos() as f64 / 1_000_000_000.0
+        );
+        warn!("{}", err_msg);
+        return Err(HttpErrorJson::new(Status::BadRequest, err_msg));
+    }
     // The returned event spans every merged/replaced event, so invalidating its
     // extent covers the stored previous event even if it had a different range.
     let heartbeat_range = event_range(&heartbeat);
@@ -298,7 +310,7 @@ pub fn bucket_events_delete_by_id(
     commit: Option<bool>,
     state: &State<ServerState>,
 ) -> Result<(), HttpErrorJson> {
-    let _guard = state.write_lock.lock().unwrap();
+    let _guard = lock_ignoring_poison(&state.write_lock);
     let datastore = &state.datastore;
     let old = datastore.get_event(bucket_id, event_id).ok();
     match datastore.delete_events_by_id_with_commit(
@@ -348,7 +360,7 @@ pub fn bucket_events_delete_many(
     // with one of the same id at a different range; the delete would remove
     // that new event while only the stale range was invalidated, and the
     // returned count could include ids another request had already deleted.
-    let _guard = state.write_lock.lock().unwrap();
+    let _guard = lock_ignoring_poison(&state.write_lock);
     let datastore = &state.datastore;
 
     // Validate bucket exists before iterating (handles empty-ids case too).

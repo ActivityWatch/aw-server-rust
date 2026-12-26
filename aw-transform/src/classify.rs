@@ -2,13 +2,16 @@
 ///
 /// Based on code in aw_research: https://github.com/ActivityWatch/aw-research/blob/master/aw_research/classify.py
 use aw_models::Event;
-use fancy_regex::Regex;
+use fancy_regex::{Regex, RegexBuilder};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const REGEX_CACHE_CAPACITY: usize = 512;
+// Limit each delegated automaton before admitting a rule to the shared cache.
+// fancy-regex applies these per delegated subexpression, not to the total VM.
+const REGEX_DELEGATE_SIZE_LIMIT: usize = 256 * 1024;
 
 static REGEX_CACHE: OnceLock<Mutex<LruCache<String, Arc<Regex>>>> = OnceLock::new();
 
@@ -108,9 +111,24 @@ impl RegexRule {
         let regex = if let Some(re) = cache.get(&full_regex_str) {
             re.clone()
         } else {
-            let re = Arc::new(Regex::new(&full_regex_str)?);
-            cache.put(full_regex_str.clone(), re.clone());
-            re
+            match RegexBuilder::new(&full_regex_str)
+                .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
+                .build()
+            {
+                Ok(regex) => {
+                    let re = Arc::new(regex);
+                    cache.put(full_regex_str.clone(), re.clone());
+                    re
+                }
+                Err(_) => {
+                    // The cache budget is not a validity limit: ordinary Unicode
+                    // classes and bounded repetitions can exceed it. Compile with
+                    // the crate's default limit, but keep larger rules query-local.
+                    // Do not block cache users during this more expensive compile.
+                    drop(cache);
+                    Arc::new(Regex::new(&full_regex_str)?)
+                }
+            }
         };
 
         Ok(RegexRule {
@@ -792,6 +810,55 @@ fn test_valid_regex_patterns_are_accepted() {
             pattern,
             result.err()
         );
+    }
+}
+
+#[test]
+fn test_small_regex_rules_are_cached() {
+    let first = RegexRule::new("small-cache-rule", false, None).unwrap();
+    let second = RegexRule::new("small-cache-rule", false, None).unwrap();
+    assert!(Arc::ptr_eq(&first.regex, &second.regex));
+}
+
+#[test]
+fn test_large_regex_rules_are_not_cached() {
+    // The original amplification example can compile, but is no longer retained
+    // in the global LRU. A live rule set still owns its compiled regexes.
+    let first = RegexRule::new("a{200000}z", false, None).unwrap();
+    let second = RegexRule::new("a{200000}z", false, None).unwrap();
+    assert!(!Arc::ptr_eq(&first.regex, &second.regex));
+}
+
+// Large Unicode classes and bounded repetitions must compile even when they
+// exceed the cache budget.
+#[test]
+fn test_ordinary_regex_rules_over_the_cache_budget_compile() {
+    for pattern in [r"foo.{0,300}bar", r"\w{10}", r"\w{0,100}"] {
+        for ignore_case in [false, true] {
+            let rule = RegexRule::new(pattern, ignore_case, None).unwrap();
+            assert!(
+                rule.regex.is_match("fooabcdefghijbar").unwrap(),
+                "{pattern}"
+            );
+        }
+    }
+}
+
+// Rules over the cache budget must not remain resident in the process-wide
+// cache after the rule set is dropped. The budget counts heap bytes, so a
+// compiled automaton is about half as large on 32-bit targets: on i686,
+// `foo.{0,300}bar` fits the budget and is cached (ActivityWatch/aw-server-rust#977).
+// These patterns are at least twice the budget on both 32- and 64-bit.
+#[test]
+fn test_large_ordinary_regex_rules_are_not_cached() {
+    let haystack = format!("foo{}bar", "x".repeat(40));
+    for pattern in [r"foo.{0,1000}bar", r"\w{30}", r"\w{0,100}"] {
+        for ignore_case in [false, true] {
+            let first = RegexRule::new(pattern, ignore_case, None).unwrap();
+            let second = RegexRule::new(pattern, ignore_case, None).unwrap();
+            assert!(!Arc::ptr_eq(&first.regex, &second.regex), "{pattern}");
+            assert!(first.regex.is_match(&haystack).unwrap(), "{pattern}");
+        }
     }
 }
 

@@ -124,13 +124,22 @@ impl SyncReport {
 
     /// Record a per-host pull abort on an aggregate report.
     ///
-    /// Simple host-based sync (`aw-sync sync --host a --host b`) merges each
+    /// Simple host-based sync (`aw-sync sync --host a,b`) merges each
     /// host's report. If a later host fails, the `?` would drop earlier hosts
     /// from `last-sync-report.json`. The caller records this, persists, then
     /// returns the `Err`.
     pub fn record_pull_failure(&mut self, host: &str, err: impl fmt::Display) {
         self.warnings
             .push(format!("pull from {host} failed: {err}"));
+    }
+
+    /// Record a failed pull phase on a report whose push still ran.
+    ///
+    /// A total pull failure no longer skips the push
+    /// (ActivityWatch/aw-server-rust#875, item 8), so the failure has to stay
+    /// visible next to the pushed buckets instead of being the only outcome.
+    pub fn record_pull_phase_failure(&mut self, err: impl fmt::Display) {
+        self.warnings.push(format!("pull failed: {err}"));
     }
 
     pub fn events_new(&self) -> i64 {
@@ -613,7 +622,7 @@ mod tests {
     }
 
     /// A later host's pull abort must keep earlier hosts on disk. The
-    /// `--host a --host b` path merges into one report; dropping it on `?`
+    /// `--host a,b` path merges into one report; dropping it on `?`
     /// would leave only the failing host's inner persist.
     #[test]
     fn later_host_pull_failure_keeps_earlier_hosts_on_disk() {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use aw_models::Event;
@@ -45,6 +46,15 @@ use aw_models::Event;
 ///   { duration: 1.0, data: { "a": 1, "b": 2 } }
 /// ```
 pub fn merge_events_by_keys(events: Vec<Event>, keys: Vec<String>) -> Vec<Event> {
+    merge_cow_events_by_keys(events.into_iter().map(Cow::Owned), &keys)
+}
+
+/// Like [`merge_events_by_keys`], but takes borrowed or owned events. Only the
+/// first event of each key group is kept: cloned if borrowed, moved if owned.
+pub fn merge_cow_events_by_keys<'a, I>(events: I, keys: &[String]) -> Vec<Event>
+where
+    I: IntoIterator<Item = Cow<'a, Event>>,
+{
     if keys.is_empty() {
         return vec![];
     }
@@ -52,23 +62,26 @@ pub fn merge_events_by_keys(events: Vec<Event>, keys: Vec<String>) -> Vec<Event>
     // instead of HashMap iteration order, which differs between runs.
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut merged: Vec<Event> = Vec::new();
-    'event: for mut event in events {
-        let mut key_values = Vec::new();
-        for key in &keys {
+    'event: for event in events {
+        let mut key_values = Vec::with_capacity(keys.len());
+        for key in keys {
             match event.data.get(key) {
-                Some(v) => key_values.push(v.to_string()),
+                Some(v) => key_values.push(v),
                 None => continue 'event,
             }
         }
-        let summed_key = key_values.join(".");
+        // Serialize the values as one JSON array: joining them with a separator is
+        // ambiguous ({a: 1, b: 5.2} and {a: 1.5, b: 2} would share a key).
+        let summed_key = serde_json::to_string(&key_values).expect("JSON values always serialize");
         match index.entry(summed_key) {
             std::collections::hash_map::Entry::Occupied(entry) => {
                 merged[*entry.get()].duration += event.duration;
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                event.id = None;
+                let mut owned = event.into_owned();
+                owned.id = None;
                 entry.insert(merged.len());
-                merged.push(event);
+                merged.push(owned);
             }
         }
     }
@@ -88,6 +101,23 @@ mod tests {
     use crate::sort_by_timestamp;
 
     use super::merge_events_by_keys;
+
+    #[test]
+    fn merge_does_not_conflate_float_values_across_keys() {
+        // Joining the key values with "." made {a: 1, b: 5.2} and {a: 1.5, b: 2}
+        // both "1.5.2", so two different groups were summed into one.
+        let base = Event {
+            id: None,
+            timestamp: DateTime::from_str("2000-01-01T00:00:01Z").unwrap(),
+            duration: Duration::seconds(1),
+            data: json_map! {"a": json!(1), "b": json!(5.2)},
+        };
+        let mut other = base.clone();
+        other.data = json_map! {"a": json!(1.5), "b": json!(2)};
+        let result = merge_events_by_keys(vec![base, other], vec!["a".into(), "b".into()]);
+        assert_eq!(result.len(), 2);
+        assert!(result.iter().all(|e| e.duration == Duration::seconds(1)));
+    }
 
     #[test]
     fn merge_preserves_first_payload_and_clears_id() {
@@ -186,5 +216,30 @@ mod tests {
         assert_eq!(order, apps);
         assert_eq!(res[0].duration, Duration::seconds(2));
         assert_eq!(res[3].duration, Duration::seconds(2));
+    }
+
+    #[test]
+    fn merge_borrowed_matches_owned() {
+        let mk = |secs: &str, app: &str, title: &str, id: Option<i64>| Event {
+            id,
+            timestamp: DateTime::from_str(secs).unwrap(),
+            duration: Duration::seconds(3),
+            data: json_map! {"app": json!(app), "title": json!(title)},
+        };
+        let mut missing = mk("2000-01-01T00:00:05Z", "vim", "a.rs", Some(9));
+        missing.data.remove("title");
+        let events = vec![
+            mk("2000-01-01T00:00:01Z", "firefox", "docs", Some(1)),
+            mk("2000-01-01T00:00:02Z", "vim", "main.rs", Some(2)),
+            mk("2000-01-01T00:00:03Z", "firefox", "docs", Some(3)),
+            missing,
+            mk("2000-01-01T00:00:04Z", "vim", "main.rs", Some(4)),
+        ];
+        let keys = vec!["app".to_string(), "title".to_string()];
+        let from_ref =
+            super::merge_cow_events_by_keys(events.iter().map(super::Cow::Borrowed), &keys);
+        let from_owned = merge_events_by_keys(events, keys);
+        assert_eq!(from_ref, from_owned);
+        assert!(from_ref.iter().all(|e| e.id.is_none()));
     }
 }

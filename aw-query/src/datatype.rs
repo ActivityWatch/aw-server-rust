@@ -49,8 +49,9 @@ fn serialize_function<S, F>(_element: &str, _fun: &F, _serializer: S) -> Result<
 where
     S: Serializer,
 {
-    panic!("Query function was unevaluated and was attempted to be serialized, panic!");
-    //element.id.serialize(serializer)
+    Err(serde::ser::Error::custom(
+        "Query function cannot be serialized; call it instead",
+    ))
 }
 
 // Needed because of a limitation in rust where you cannot derive(Debug) on a
@@ -72,6 +73,27 @@ impl fmt::Debug for DataType {
     }
 }
 
+impl DataType {
+    /// Short description of the value's type for error messages. Unlike Debug, it
+    /// never includes the contents, which for event lists can be very large.
+    pub fn describe(&self) -> String {
+        match self {
+            DataType::None() => "None".to_string(),
+            DataType::Bool(_) => "Bool".to_string(),
+            DataType::Number(_) => "Number".to_string(),
+            DataType::String(_) => "String".to_string(),
+            DataType::Event(_) => "Event".to_string(),
+            DataType::List(l) if l.len() == 1 => "List of 1 item".to_string(),
+            DataType::List(l) => format!("List of {} items", l.len()),
+            DataType::Dict(d) if d.len() == 1 => "Dict of 1 entry".to_string(),
+            DataType::Dict(d) => format!("Dict of {} entries", d.len()),
+            DataType::Function(name, _) | DataType::ReadOnlyFunction(name, _) => {
+                format!("Function({name})")
+            }
+        }
+    }
+}
+
 /* Like eq, but raises an error when comparing between different types.
  * Should be used as often as possible */
 impl DataType {
@@ -88,7 +110,9 @@ impl DataType {
             (DataType::Dict(d1), DataType::Dict(d2)) => Ok(d1 == d2),
             // We do not care about comparing functions
             _ => Err(QueryError::InvalidType(format!(
-                "Cannot compare values of different types {self:?} and {other:?}"
+                "Cannot compare values of different types {} and {}",
+                self.describe(),
+                other.describe()
             ))),
         }
     }
@@ -125,7 +149,8 @@ impl TryFrom<DataType> for Vec<DataType> {
         match value {
             DataType::List(s) => Ok(s),
             invalid_type => Err(QueryError::InvalidFunctionParameters(format!(
-                "Expected function parameter of type List, got {invalid_type:?}"
+                "Expected function parameter of type List, got {}",
+                invalid_type.describe()
             ))),
         }
     }
@@ -144,7 +169,8 @@ impl TryFrom<DataType> for String {
         match value {
             DataType::String(s) => Ok(s),
             invalid_type => Err(QueryError::InvalidFunctionParameters(format!(
-                "Expected function parameter of type String, list contains {invalid_type:?}"
+                "Expected function parameter of type String, list contains {}",
+                invalid_type.describe()
             ))),
         }
     }
@@ -186,7 +212,8 @@ impl TryFrom<DataType> for Vec<Event> {
                 DataType::Event(e) => events.push(e),
                 invalid_type => {
                     return Err(QueryError::InvalidFunctionParameters(format!(
-                        "Expected function parameter of type List of Events, list contains {invalid_type:?}"
+                        "Expected function parameter of type List of Events, list contains {}",
+                        invalid_type.describe()
                     )))
                 }
             }
@@ -220,18 +247,19 @@ impl TryFrom<DataType> for Vec<(String, Rule)> {
                     let tag: String = match l.first() {
                         Some(tag) => tag.try_into()?,
                         None => return Err(QueryError::InvalidFunctionParameters(
-                            format!("Expected function parameter of type list of (tag, rule) tuples, list contains {l:?}")))
+                            format!("Expected function parameter of type list of (tag, rule) tuples, got {}", list.describe())))
                     };
                     let rule: Rule = match l.get(1) {
                         Some(rule) => rule.try_into()?,
                         None => return Err(QueryError::InvalidFunctionParameters(
-                            format!("Expected function parameter of type list of (tag, rule) tuples, list contains {l:?}")))
+                            format!("Expected function parameter of type list of (tag, rule) tuples, got {}", list.describe())))
                     };
                     lists.push((tag, rule));
                 }
                 ref invalid_type => {
                     return Err(QueryError::InvalidFunctionParameters(format!(
-                        "Expected function parameter of type list of (tag, rule) tuples, got {invalid_type:?}"
+                        "Expected function parameter of type list of (tag, rule) tuples, got {}",
+                        invalid_type.describe()
                     )))
                 }
             }
@@ -288,12 +316,12 @@ impl TryFrom<DataType> for Vec<CategoryRule> {
                     let category: Vec<String> = match l.first() {
                         Some(category) => category.try_into()?,
                         None => return Err(QueryError::InvalidFunctionParameters(
-                            format!("Expected function parameter of type list of (category, rule) tuples, list contains {l:?}")))
+                            format!("Expected function parameter of type list of (category, rule) tuples, got {}", list.describe())))
                     };
                     let rule_data = match l.get(1) {
                         Some(rule) => rule,
                         None => return Err(QueryError::InvalidFunctionParameters(
-                            format!("Expected function parameter of type list of (category, rule) tuples, list contains {l:?}")))
+                            format!("Expected function parameter of type list of (category, rule) tuples, got {}", list.describe())))
                     };
                     let priority = parse_optional_priority(rule_data)?;
                     let rule: Rule = rule_data.try_into()?;
@@ -305,7 +333,8 @@ impl TryFrom<DataType> for Vec<CategoryRule> {
                 }
                 ref invalid_type => {
                     return Err(QueryError::InvalidFunctionParameters(format!(
-                    "Expected function parameter of type list of (category, rule) tuples, got {invalid_type:?}"
+                    "Expected function parameter of type list of (category, rule) tuples, got {}",
+                    invalid_type.describe()
                 )))
                 }
             }
@@ -319,8 +348,9 @@ impl TryFrom<&DataType> for f64 {
     fn try_from(value: &DataType) -> Result<Self, Self::Error> {
         match value {
             DataType::Number(f) => Ok(*f),
-            ref invalid_type => Err(QueryError::InvalidFunctionParameters(format!(
-                "Expected function parameter of type Number, got {invalid_type:?}"
+            invalid_type => Err(QueryError::InvalidFunctionParameters(format!(
+                "Expected function parameter of type Number, got {}",
+                invalid_type.describe()
             ))),
         }
     }
@@ -348,13 +378,28 @@ impl TryFrom<DataType> for usize {
     }
 }
 
+impl DataType {
+    /// Whether this value is, or contains, a function. Functions can't be serialized,
+    /// so such a value can't be returned from a query.
+    pub(crate) fn contains_function(&self) -> bool {
+        match self {
+            DataType::Function(..) | DataType::ReadOnlyFunction(..) => true,
+            DataType::List(l) => l.iter().any(DataType::contains_function),
+            DataType::Dict(d) => d.values().any(DataType::contains_function),
+            _ => false,
+        }
+    }
+}
+
 impl TryFrom<DataType> for Value {
     type Error = QueryError;
     fn try_from(value: DataType) -> Result<Self, Self::Error> {
         match value {
             DataType::None() => Ok(Value::Null),
             DataType::Bool(b) => Ok(Value::Bool(b)),
-            DataType::Number(n) => Ok(Value::Number(Number::from_f64(n).unwrap())),
+            DataType::Number(n) => Number::from_f64(n)
+                .map(Value::Number)
+                .ok_or_else(|| QueryError::InvalidType(format!("Number {n} is not finite"))),
             DataType::String(s) => Ok(Value::String(s)),
             DataType::List(l) => {
                 let mut values: Vec<Value> = Vec::with_capacity(l.len());
@@ -364,7 +409,8 @@ impl TryFrom<DataType> for Value {
                 Ok(Value::Array(values))
             }
             invalid_type => Err(QueryError::InvalidFunctionParameters(format!(
-                "Query2 support for parsing values is limited, does not support parsing {invalid_type:?}"
+                "Query2 support for parsing values is limited, does not support parsing {}",
+                invalid_type.describe()
             ))),
         }
     }
@@ -404,7 +450,8 @@ impl TryFrom<&DataType> for Rule {
             DataType::Dict(dict) => dict,
             _ => {
                 return Err(QueryError::InvalidFunctionParameters(format!(
-                    "Expected rule dict, got {data:?}"
+                    "Expected rule dict, got {}",
+                    data.describe()
                 )))
             }
         };
@@ -490,5 +537,60 @@ impl TryFrom<&DataType> for Rule {
                 "Unknown rule type '{rtype}'"
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod serialization_tests {
+    use super::{functions, DataType};
+    use crate::VarEnv;
+
+    #[test]
+    fn serializing_function_values_returns_errors() {
+        let mut env = VarEnv::new();
+        functions::fill_env(&mut env);
+        for name in ["print", "query_bucket"] {
+            let function = env.get(name).unwrap().clone();
+            assert!(serde_json::to_string(&function).is_err());
+            assert!(serde_json::to_value(&function).is_err());
+            assert!(serde_json::to_string(&DataType::List(vec![function])).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::DataType;
+    use aw_models::Event;
+    use serde_json::Value;
+
+    #[test]
+    fn value_conversion_error_does_not_dump_events() {
+        let mut event = Event::default();
+        event
+            .data
+            .insert("title".to_string(), Value::String("x".repeat(1000)));
+        let err = Value::try_from(DataType::Event(event)).unwrap_err();
+        assert_eq!(
+            format!("{err:?}"),
+            r#"InvalidFunctionParameters("Query2 support for parsing values is limited, does not support parsing Event")"#
+        );
+    }
+
+    #[test]
+    fn describe_names_types_without_contents() {
+        assert_eq!(DataType::None().describe(), "None");
+        assert_eq!(DataType::Bool(false).describe(), "Bool");
+        assert_eq!(DataType::Number(0.0).describe(), "Number");
+        assert_eq!(DataType::String(String::new()).describe(), "String");
+        assert_eq!(DataType::List(vec![]).describe(), "List of 0 items");
+        assert_eq!(
+            DataType::Dict(Default::default()).describe(),
+            "Dict of 0 entries"
+        );
+        assert_eq!(
+            DataType::List(vec![DataType::None()]).describe(),
+            "List of 1 item"
+        );
     }
 }

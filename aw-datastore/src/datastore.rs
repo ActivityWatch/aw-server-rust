@@ -14,6 +14,7 @@ use aw_models::Event;
 
 use rusqlite::params;
 use rusqlite::types::ToSql;
+use rusqlite::OptionalExtension;
 
 use super::DatastoreError;
 
@@ -361,12 +362,20 @@ pub struct DatastoreInstance {
 /// express in nanoseconds (before 1677 or after 2262), so such a bound means "no limit"
 /// instead of panicking the datastore worker. Bounds that can't match anything are
 /// caught first by [`filter_excludes_everything`].
-fn filter_nanos(dt: DateTime<Utc>) -> i64 {
+pub(crate) fn filter_nanos(dt: DateTime<Utc>) -> i64 {
     dt.timestamp_nanos_opt().unwrap_or(if dt.timestamp() < 0 {
         i64::MIN
     } else {
         i64::MAX
     })
+}
+
+/// Fails on the first event whose start or end can't be stored.
+pub fn validate_event_times(events: &[Event]) -> Result<(), DatastoreError> {
+    for event in events {
+        event_nanos(event)?;
+    }
+    Ok(())
 }
 
 /// Start and end of an event as stored: nanoseconds since the epoch. An event
@@ -386,9 +395,38 @@ fn event_nanos(event: &Event) -> Result<(i64, i64), DatastoreError> {
     Ok((start, end))
 }
 
+/// Explicit IDs may replace events only in their owning bucket. A new bucket
+/// has no row ID yet, so every existing event ID belongs to another bucket.
+fn validate_event_ids(
+    conn: &Connection,
+    bucket_id: &str,
+    bucketrow: Option<i64>,
+    events: &[Event],
+) -> Result<(), DatastoreError> {
+    for event in events {
+        let Some(id) = event.id else { continue };
+        let owner: Option<i64> = conn
+            .query_row("SELECT bucketrow FROM events WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|err| {
+                DatastoreError::InternalError(format!(
+                    "Failed to look up owner of event {id}: {err}"
+                ))
+            })?;
+        if owner.is_some() && owner != bucketrow {
+            return Err(DatastoreError::InvalidEvent(format!(
+                "Event id {id} belongs to a different bucket than '{bucket_id}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a time filter can't match any stored event: a start after 2262 or an end
 /// before 1677, beyond the range event times are stored in.
-fn filter_excludes_everything(
+pub(crate) fn filter_excludes_everything(
     starttime_opt: Option<DateTime<Utc>>,
     endtime_opt: Option<DateTime<Utc>>,
 ) -> bool {
@@ -748,29 +786,188 @@ impl DatastoreInstance {
         legacy_db_path_override: Option<&str>,
         force: bool,
     ) -> Result<bool, ()> {
-        use super::legacy_import::legacy_import;
-        if !self.first_init && !force {
+        self.ensure_legacy_import_with_progress(conn, legacy_db_path_override, force, None)
+    }
+
+    /// Same as [`ensure_legacy_import`], with an optional progress callback.
+    ///
+    /// Tracks import state in `key_value` under [`LEGACY_IMPORT_STATE_KEY`]:
+    /// writes `"in_progress"` before importing and `"done"` once complete. If a
+    /// previous import was interrupted (state is still `"in_progress"`), it
+    /// resumes automatically on the next startup even when `first_init` is
+    /// false. An import that returns an error is retried on the next launch, up
+    /// to `LEGACY_IMPORT_MAX_ATTEMPTS` times (`"in_progress:<n>"`), then records
+    /// `"failed"`; a panic records `"failed"` at once. The source database of an
+    /// unfinished import is recorded under [`LEGACY_IMPORT_SOURCE_KEY`] and a
+    /// resume reads from it, whatever `legacy_db_path_override` this launch has.
+    /// If the `in_progress` marker cannot be written, nothing is imported and
+    /// `Err` is returned; `aw-server --import-legacy` runs it explicitly.
+    #[allow(clippy::result_unit_err)]
+    pub fn ensure_legacy_import_with_progress(
+        &mut self,
+        conn: &Connection,
+        legacy_db_path_override: Option<&str>,
+        force: bool,
+        on_progress: Option<&super::legacy_import::LegacyImportProgressCallback>,
+    ) -> Result<bool, ()> {
+        use super::legacy_import::{
+            legacy_import_failures, legacy_import_with_progress, LEGACY_IMPORT_MAX_ATTEMPTS,
+            LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_DONE, LEGACY_IMPORT_STATE_IN_PROGRESS,
+            LEGACY_IMPORT_STATE_KEY,
+        };
+        let state = self.get_key_value(conn, LEGACY_IMPORT_STATE_KEY);
+        let prior_failures = state.as_deref().ok().and_then(legacy_import_failures);
+        let interrupted = prior_failures.is_some();
+        // Only a durable marker (or `first_init`/`force`) starts an import. Empty
+        // buckets are not evidence: a user who deleted their history must not get
+        // the Python database back on the next launch.
+        if !self.first_init && !force && !interrupted {
             info!(
                 "Datastore was already initialized, skipping legacy import \
                  (use `aw-server --import-legacy` to run it explicitly)"
             );
-            Ok(false)
+            return Ok(false);
+        }
+        if interrupted {
+            info!("Previous legacy import did not complete, resuming");
+        }
+        self.first_init = false;
+        // The source of the unfinished import. An empty string is the default path.
+        // Markers written before the source was recorded have none.
+        let recorded_source = if interrupted {
+            self.get_key_value(conn, LEGACY_IMPORT_SOURCE_KEY).ok()
         } else {
-            self.first_init = false;
-            match legacy_import(self, conn, legacy_db_path_override) {
-                Ok(imported) => {
-                    if imported {
-                        info!("Successfully imported legacy database");
-                        self.get_stored_buckets(conn).unwrap();
-                    }
-                    Ok(imported)
-                }
-                Err(err) => {
-                    warn!("Failed to import legacy database: {:?}", err);
-                    Err(())
-                }
+            None
+        };
+        // Recorded absolute and normalized: a resume may run from another working
+        // directory, where a relative `--legacy-dbpath` would name some other file,
+        // and `./x.db` / `x.db` must compare equal to the recorded source.
+        let launch_source = legacy_db_path_override
+            .map(|path| {
+                std::fs::canonicalize(path)
+                    .or_else(|_| std::path::absolute(path))
+                    .map(|abs| abs.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.to_string())
+            })
+            .unwrap_or_default();
+        // A resume reads from the source it started with, so a launch without the
+        // `--legacy-dbpath` of the interrupted run still finishes that import.
+        // An explicit `--import-legacy` honours the override it was given.
+        let import_source = match &recorded_source {
+            Some(source) if !force => source.clone(),
+            _ => launch_source,
+        };
+        let import_override = Some(import_source.as_str()).filter(|source| !source.is_empty());
+        // Without a durable marker a kill mid-import could never be resumed, so
+        // refuse to start rather than commit batches we cannot retry. A resumed
+        // import keeps its marker (and failure count) as it is.
+        if !interrupted {
+            let marked = self
+                .insert_key_value(conn, LEGACY_IMPORT_SOURCE_KEY, &import_source)
+                .and_then(|()| {
+                    self.insert_key_value(
+                        conn,
+                        LEGACY_IMPORT_STATE_KEY,
+                        LEGACY_IMPORT_STATE_IN_PROGRESS,
+                    )
+                });
+            if let Err(err) = marked {
+                warn!(
+                    "Failed to record legacy import in_progress marker, not importing: {:?}",
+                    err
+                );
+                return Err(());
             }
         }
+        // `in_progress` survives a killed process and a bounded number of returned
+        // errors (see `LEGACY_IMPORT_MAX_ATTEMPTS`). A panic or the last failed
+        // attempt records `failed`, so startup never retries forever;
+        // `--import-legacy` still runs it explicitly.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            legacy_import_with_progress(self, conn, import_override, on_progress)
+        }));
+        match result {
+            Ok(Ok(imported)) => {
+                if interrupted && !imported {
+                    // The source is not where this launch looked (e.g. the earlier run
+                    // used `--legacy-dbpath`). Keep `in_progress` so a launch that can
+                    // find it still resumes, instead of dropping the unfinished import.
+                    warn!(
+                        "Interrupted legacy import could not find its source database; \
+                         keeping it pending for the next launch"
+                    );
+                    return Ok(false);
+                }
+                // A forced import of some other file does not finish the unfinished one.
+                if recorded_source.is_some_and(|source| source != import_source) {
+                    warn!(
+                        "Imported a different legacy database than the unfinished import's; \
+                         keeping that one pending for the next launch"
+                    );
+                    return Ok(imported);
+                }
+                if let Err(err) =
+                    self.insert_key_value(conn, LEGACY_IMPORT_STATE_KEY, LEGACY_IMPORT_STATE_DONE)
+                {
+                    warn!("Failed to record legacy import done marker: {:?}", err);
+                    return Err(());
+                }
+                if imported {
+                    info!("Successfully imported legacy database");
+                    self.get_stored_buckets(conn).unwrap();
+                }
+                Ok(imported)
+            }
+            Ok(Err(err)) => {
+                // A forced import of another file must not use up the retries of the
+                // unfinished one: that source was not attempted.
+                if recorded_source.is_some_and(|source| source != import_source) {
+                    warn!("Failed to import a different legacy database: {:?}", err);
+                    return Err(());
+                }
+                let failures = prior_failures.unwrap_or(0) + 1;
+                warn!(
+                    "Failed to import legacy database (failure {} of {}): {:?}",
+                    failures, LEGACY_IMPORT_MAX_ATTEMPTS, err
+                );
+                if failures >= LEGACY_IMPORT_MAX_ATTEMPTS {
+                    self.mark_legacy_import_failed(conn);
+                } else if let Err(err) = self.insert_key_value(
+                    conn,
+                    LEGACY_IMPORT_STATE_KEY,
+                    &format!("{LEGACY_IMPORT_STATE_IN_PROGRESS}:{failures}"),
+                ) {
+                    warn!("Failed to record legacy import failure count: {:?}", err);
+                }
+                Err(())
+            }
+            Err(panic) => {
+                self.mark_legacy_import_failed(conn);
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    fn mark_legacy_import_failed(&self, conn: &Connection) {
+        use super::legacy_import::{LEGACY_IMPORT_STATE_FAILED, LEGACY_IMPORT_STATE_KEY};
+        if let Err(err) =
+            self.insert_key_value(conn, LEGACY_IMPORT_STATE_KEY, LEGACY_IMPORT_STATE_FAILED)
+        {
+            warn!("Failed to record legacy import failed marker: {:?}", err);
+        }
+    }
+
+    pub fn bucket_exists(
+        &self,
+        conn: &Connection,
+        bucket_id: &str,
+    ) -> Result<bool, DatastoreError> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM buckets WHERE name = ?1)",
+            [bucket_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| DatastoreError::InternalError(format!("Failed to look up bucket: {err}")))
     }
 
     pub fn create_bucket(
@@ -778,18 +975,36 @@ impl DatastoreInstance {
         conn: &Connection,
         mut bucket: Bucket,
     ) -> Result<(), DatastoreError> {
+        // Reject unstorable events before the bucket row is written, so an
+        // import with a bad event doesn't leave an empty bucket behind.
+        // Taking them out also keeps them out of the bucket cache.
+        let events = bucket
+            .events
+            .take()
+            .map(|events| events.take_inner())
+            .unwrap_or_default();
+        self.create_bucket_with_events(conn, bucket, events)
+    }
+
+    pub fn create_bucket_with_events(
+        &mut self,
+        conn: &Connection,
+        mut bucket: Bucket,
+        events: Vec<Event>,
+    ) -> Result<(), DatastoreError> {
         bucket.created = match bucket.created {
             Some(created) => Some(created),
             None => Some(Utc::now()),
         };
-        // Reject unstorable events before the bucket row is written, so an
-        // import with a bad event doesn't leave an empty bucket behind.
-        // Taking them out also keeps them out of the bucket cache.
-        let events = bucket.events.take().map(|events| events.take_inner());
-        if let Some(events) = &events {
-            for event in events {
-                event_nanos(event)?;
+        bucket.events = None;
+        if !events.is_empty() {
+            validate_event_times(&events)?;
+            // A retry must report the existing bucket before treating its event IDs
+            // as foreign to a new bucket. Read SQLite rather than the bucket cache.
+            if self.bucket_exists(conn, &bucket.id)? {
+                return Err(DatastoreError::BucketAlreadyExists(bucket.id));
             }
+            validate_event_ids(conn, &bucket.id, None, &events)?;
         }
         let mut stmt = match conn.prepare_cached(
             "
@@ -822,7 +1037,7 @@ impl DatastoreInstance {
                 // Cache bucket
                 self.buckets_cache.insert(bucket.id.clone(), bucket.clone());
                 // Insert events
-                if let Some(events) = events {
+                if !events.is_empty() {
                     self.insert_events(conn, &bucket.id, events)?;
                 }
                 Ok(())
@@ -938,6 +1153,11 @@ impl DatastoreInstance {
             .iter()
             .map(event_nanos)
             .collect::<Result<Vec<_>, _>>()?;
+
+        // `events.id` is global to all buckets, so INSERT OR REPLACE would move (and so
+        // delete) another bucket's event when handed its id. Refuse that, up front for the
+        // same all-or-nothing reason as above.
+        validate_event_ids(conn, bucket_id, bucket.bid, &events)?;
 
         let mut stmt = match conn.prepare_cached(
             "
@@ -1563,7 +1783,9 @@ impl DatastoreInstance {
 
     pub fn delete_key_value(&self, conn: &Connection, key: &str) -> Result<(), DatastoreError> {
         conn.execute("DELETE FROM key_value WHERE key = ?1", [key])
-            .expect("Error deleting value from database");
+            .map_err(|err| {
+                DatastoreError::InternalError(format!("Failed to delete key-value pair: {err}"))
+            })?;
         Ok(())
     }
 
@@ -1611,18 +1833,23 @@ impl DatastoreInstance {
         let mut output = HashMap::<String, String>::new();
         // Rusqlite's get wants index and item type as parameters.
         let result = stmt.query_map([pattern], |row| {
-            Ok((row.get::<usize, String>(0)?, row.get::<usize, String>(1)?))
+            Ok((row.get::<usize, String>(0)?, row.get::<usize, String>(1)))
         });
         match result {
             Ok(settings) => {
                 for row in settings {
-                    // Unwrap to String or panic on SQL row if type is invalid. Can't happen with a
-                    // properly initialized table.
-                    let (key, value) = row.unwrap();
+                    let (key, value) = row.map_err(|err| {
+                        DatastoreError::InternalError(format!("Failed to read settings row: {err}"))
+                    })?;
                     // Only return keys starting with "settings.".
                     if !key.starts_with("settings.") {
                         continue;
                     }
+                    let value = value.map_err(|err| {
+                        DatastoreError::InternalError(format!(
+                            "Failed to read settings value for key {key:?}: {err}"
+                        ))
+                    })?;
                     output.insert(key, value);
                 }
                 Ok(output)

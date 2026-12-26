@@ -829,16 +829,35 @@ fn test_large_regex_rules_are_not_cached() {
     assert!(!Arc::ptr_eq(&first.regex, &second.regex));
 }
 
-// Large Unicode classes and bounded repetitions still work, but must not
-// remain resident in the process-wide cache after the rule set is dropped.
+// Large Unicode classes and bounded repetitions must compile even when they
+// exceed the cache budget.
+#[test]
+fn test_ordinary_regex_rules_over_the_cache_budget_compile() {
+    for pattern in [r"foo.{0,300}bar", r"\w{10}", r"\w{0,100}"] {
+        for ignore_case in [false, true] {
+            let rule = RegexRule::new(pattern, ignore_case, None).unwrap();
+            assert!(
+                rule.regex.is_match("fooabcdefghijbar").unwrap(),
+                "{pattern}"
+            );
+        }
+    }
+}
+
+// Rules over the cache budget must not remain resident in the process-wide
+// cache after the rule set is dropped. The budget counts heap bytes, so a
+// compiled automaton is about half as large on 32-bit targets: on i686,
+// `foo.{0,300}bar` fits the budget and is cached (ActivityWatch/aw-server-rust#977).
+// These patterns are at least twice the budget on both 32- and 64-bit.
 #[test]
 fn test_large_ordinary_regex_rules_are_not_cached() {
-    for pattern in [r"foo.{0,300}bar", r"\w{10}", r"\w{0,100}"] {
+    let haystack = format!("foo{}bar", "x".repeat(40));
+    for pattern in [r"foo.{0,1000}bar", r"\w{30}", r"\w{0,100}"] {
         for ignore_case in [false, true] {
             let first = RegexRule::new(pattern, ignore_case, None).unwrap();
             let second = RegexRule::new(pattern, ignore_case, None).unwrap();
             assert!(!Arc::ptr_eq(&first.regex, &second.regex), "{pattern}");
-            assert!(first.regex.is_match("fooabcdefghijbar").unwrap());
+            assert!(first.regex.is_match(&haystack).unwrap(), "{pattern}");
         }
     }
 }

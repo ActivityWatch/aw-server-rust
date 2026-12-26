@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::DataType;
 use crate::QueryError;
 use crate::VarEnv;
@@ -6,8 +8,10 @@ use aw_datastore::Datastore;
 pub type QueryFn =
     fn(args: Vec<DataType>, env: &VarEnv, ds: &Datastore) -> Result<DataType, QueryError>;
 
+/// Takes variables by reference and computed arguments by value, so a function
+/// can still move out of a value nobody else holds.
 pub type ReadOnlyQueryFn =
-    fn(args: &[&DataType], env: &VarEnv, ds: &Datastore) -> Result<DataType, QueryError>;
+    fn(args: Vec<Cow<'_, DataType>>, env: &VarEnv, ds: &Datastore) -> Result<DataType, QueryError>;
 
 pub fn fill_env(env: &mut VarEnv) {
     env.insert(
@@ -58,7 +62,7 @@ pub fn fill_env(env: &mut VarEnv) {
     );
     env.insert(
         "merge_events_by_keys".to_string(),
-        DataType::Function(
+        DataType::ReadOnlyFunction(
             "merge_events_by_keys".to_string(),
             qfunctions::merge_events_by_keys,
         ),
@@ -129,6 +133,7 @@ mod qfunctions {
     use aw_datastore::Datastore;
     use aw_models::Event;
     use aw_transform::classify::{CategoryRule, Rule};
+    use std::borrow::Cow;
 
     use super::validate;
     use crate::DataType;
@@ -136,7 +141,7 @@ mod qfunctions {
     use crate::VarEnv;
 
     pub fn print(
-        args: &[&DataType],
+        args: Vec<Cow<'_, DataType>>,
         _env: &VarEnv,
         _ds: &Datastore,
     ) -> Result<DataType, QueryError> {
@@ -246,16 +251,16 @@ mod qfunctions {
     }
 
     pub fn contains(
-        args: &[&DataType],
+        args: Vec<Cow<'_, DataType>>,
         _env: &VarEnv,
         _ds: &Datastore,
     ) -> Result<DataType, QueryError> {
         // typecheck
-        validate::args_length(args, 2)?;
-        match args[0] {
-            DataType::List(list) => Ok(DataType::Bool(list.contains(args[1]))),
-            DataType::Dict(ref dict) => {
-                let s = match &args[1] {
+        validate::args_length(&args, 2)?;
+        match args[0].as_ref() {
+            DataType::List(list) => Ok(DataType::Bool(list.contains(args[1].as_ref()))),
+            DataType::Dict(dict) => {
+                let s = match args[1].as_ref() {
                     DataType::String(s) => s.as_str(),
                     _ => {
                         return Err(QueryError::InvalidFunctionParameters(format!(
@@ -406,13 +411,13 @@ mod qfunctions {
     }
 
     pub fn sum_durations(
-        args: &[&DataType],
+        args: Vec<Cow<'_, DataType>>,
         _env: &VarEnv,
         _ds: &Datastore,
     ) -> Result<DataType, QueryError> {
         // typecheck
-        validate::args_length(args, 1)?;
-        let events = match args[0] {
+        validate::args_length(&args, 1)?;
+        let events = match args[0].as_ref() {
             DataType::List(events) => events,
             invalid_type => {
                 return Err(QueryError::InvalidFunctionParameters(format!(
@@ -450,21 +455,45 @@ mod qfunctions {
     }
 
     pub fn merge_events_by_keys(
-        args: Vec<DataType>,
+        args: Vec<Cow<'_, DataType>>,
         _env: &VarEnv,
         _ds: &Datastore,
     ) -> Result<DataType, QueryError> {
         // typecheck
         validate::args_length(&args, 2)?;
+        let not_events = |found: &DataType| {
+            QueryError::InvalidFunctionParameters(format!(
+                "Expected function parameter of type List of Events, list contains {}",
+                found.describe()
+            ))
+        };
         let mut args = args.into_iter();
-        let events: Vec<Event> = args.next().unwrap().try_into()?;
-        let keys: Vec<String> = args.next().unwrap().try_into()?;
+        let events: Vec<Cow<'_, Event>> = match args.next().unwrap() {
+            Cow::Borrowed(DataType::List(items)) => items
+                .iter()
+                .map(|item| match item {
+                    DataType::Event(event) => Ok(Cow::Borrowed(event)),
+                    other => Err(not_events(other)),
+                })
+                .collect::<Result<_, _>>()?,
+            Cow::Owned(DataType::List(items)) => items
+                .into_iter()
+                .map(|item| match item {
+                    DataType::Event(event) => Ok(Cow::Owned(event)),
+                    other => Err(not_events(&other)),
+                })
+                .collect::<Result<_, _>>()?,
+            invalid_type => {
+                return Err(QueryError::InvalidFunctionParameters(format!(
+                    "Expected function parameter of type List, got {}",
+                    invalid_type.describe()
+                )))
+            }
+        };
+        let keys: Vec<String> = args.next().unwrap().as_ref().try_into()?;
 
-        let mut merged_events = aw_transform::merge_events_by_keys(events, keys);
-        let mut merged_tagged_events = Vec::new();
-        for event in merged_events.drain(..) {
-            merged_tagged_events.push(DataType::Event(event));
-        }
+        let merged_events = aw_transform::merge_cow_events_by_keys(events, &keys);
+        let merged_tagged_events = merged_events.into_iter().map(DataType::Event).collect();
         Ok(DataType::List(merged_tagged_events))
     }
 

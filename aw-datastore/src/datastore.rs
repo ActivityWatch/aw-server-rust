@@ -913,6 +913,11 @@ impl DatastoreInstance {
                     );
                     return Ok(false);
                 }
+                // Before the `done` marker: a process killed in between resumes the
+                // import, and the settings come over then.
+                if imported {
+                    crate::legacy_settings::import_legacy_settings(self, conn);
+                }
                 // A forced import of some other file does not finish the unfinished one.
                 if recorded_source.is_some_and(|source| source != import_source) {
                     warn!(

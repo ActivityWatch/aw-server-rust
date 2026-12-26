@@ -19,6 +19,7 @@ macro_rules! json_map {
 
 mod datastore;
 mod export;
+mod index_repair;
 mod legacy_import;
 mod privacy_filter;
 pub mod recovery;

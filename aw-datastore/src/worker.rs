@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::{
     fs::File,
@@ -19,6 +21,7 @@ use aw_models::Bucket;
 use aw_models::Event;
 use aw_models::TryVec;
 
+use crate::index_repair::rebuild_indexes;
 use crate::privacy_filter::PrivacyFilterEngine;
 use crate::request_channel;
 use crate::DatastoreError;
@@ -147,7 +150,10 @@ fn quick_check(path: &str) -> rusqlite::Result<Vec<String>> {
 /// gaps, and nothing says why (ActivityWatch/aw-server-rust#467). The check
 /// reads the whole file, so it runs on its own read-only connection in the
 /// background: WAL readers never block the writer.
-fn spawn_integrity_check(path: String) {
+///
+/// Sets `damaged` when the check fails, for the worker to act on: it holds the
+/// write lock nearly all the time, so nobody else could repair the file.
+fn spawn_integrity_check(path: String, damaged: Arc<AtomicBool>) {
     let spawned = thread::Builder::new()
         .name("aw-datastore-quick-check".to_string())
         .spawn(move || {
@@ -157,19 +163,53 @@ fn spawn_integrity_check(path: String) {
                     "Database integrity check (quick_check) passed in {:.2?}",
                     start.elapsed()
                 ),
-                Ok(problems) => error!(
-                    "Database integrity check FAILED for {path}: {}. \
-                     ActivityWatch may be slow or lose data. Stop aw-server, back up \
-                     the file, then recover it with \
-                     `sqlite3 <db> .recover | sqlite3 <new db>` \
-                     (https://sqlite.org/recovery.html) or restore a backup.",
-                    problems.join("; ")
-                ),
+                Ok(problems) => {
+                    error!(
+                        "Database integrity check FAILED for {path}: {}",
+                        problems.join("; ")
+                    );
+                    damaged.store(true, Ordering::Release);
+                }
                 Err(e) => warn!("Could not run database integrity check on {path}: {e}"),
             }
         });
     if let Err(e) = spawned {
         warn!("Could not start database integrity check thread: {e}");
+    }
+}
+
+/// Repair a database that failed the integrity check, if only its indexes are
+/// damaged. Otherwise say what the user can do.
+fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
+    let start = std::time::Instant::now();
+    match rebuild_indexes(conn, path) {
+        Ok(copy) => {
+            repairs.fetch_add(1, Ordering::Release);
+            // The rebuilt file went through the WAL, which stays that large.
+            checkpoint_wal(conn);
+            warn!(
+                "Repaired {path} in {:.2?}: only indexes were damaged, and they were rebuilt. \
+                 No stored events were lost.",
+                start.elapsed()
+            );
+            if let Some(copy) = copy {
+                warn!(
+                    "The damaged file was kept as {}; you can delete it.",
+                    copy.display()
+                );
+            }
+            true
+        }
+        Err(e) => {
+            error!(
+                "Could not repair {path} by rebuilding its indexes ({e}). \
+                 ActivityWatch may be slow or lose data. Stop aw-server, back up \
+                 the file, then recover it with \
+                 `sqlite3 <db> .recover | sqlite3 <new db>` \
+                 (https://sqlite.org/recovery.html) or restore a backup."
+            );
+            false
+        }
     }
 }
 
@@ -216,6 +256,7 @@ fn probe_user_version(path: &str) -> Result<i32, DatastoreError> {
 #[derive(Clone)]
 pub struct Datastore {
     requester: RequestSender,
+    repairs: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for Datastore {
@@ -360,6 +401,8 @@ struct DatastoreWorker {
     /// `FileReader`: a bucket missing from the cache may have been created by
     /// the writer since we loaded it, so reload once before failing.
     reader: bool,
+    /// See [`Datastore::repairs`].
+    repairs: Arc<AtomicU64>,
 }
 
 impl DatastoreWorker {
@@ -373,6 +416,7 @@ impl DatastoreWorker {
             last_heartbeat: HashMap::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
             reader: false,
+            repairs: Arc::default(),
         }
     }
 
@@ -457,11 +501,25 @@ impl DatastoreWorker {
 
         // After the WAL switch: that needs an exclusive lock a concurrent
         // reader would hold up. Encrypted files would need the key; skipped.
+        let mut damaged = Arc::new(AtomicBool::new(false));
         if let DatastoreMethod::File(path) = &method {
-            spawn_integrity_check(path.clone());
+            spawn_integrity_check(path.clone(), damaged.clone());
         }
 
-        let mut ds = DatastoreInstance::new(&conn, !read_only).unwrap();
+        let mut ds = match (DatastoreInstance::new(&conn, !read_only), &method) {
+            // Loading the buckets reads a whole index. If that is what is
+            // damaged, there is no worker to repair it later.
+            (Err(e), DatastoreMethod::File(path))
+                if quick_check(path).is_ok_and(|problems| !problems.is_empty()) =>
+            {
+                error!("Failed to load the buckets of {path}, which is damaged: {e:?}");
+                repair(&mut conn, path, &self.repairs);
+                // The check above may still be reading the old state.
+                damaged = Arc::default();
+                DatastoreInstance::new(&conn, true).unwrap()
+            }
+            (ds, _) => ds.unwrap(),
+        };
 
         // Load persisted privacy filters before serving inserts. The engine
         // starts empty; without this, rules saved in a previous process sit
@@ -539,6 +597,15 @@ impl DatastoreWorker {
 
         // Start handling and respond to requests
         loop {
+            if let DatastoreMethod::File(path) = &method {
+                if damaged.swap(false, Ordering::AcqRel) && repair(&mut conn, path, &self.repairs) {
+                    // Queries answered from a damaged index may have left
+                    // wrong time spans in the bucket cache.
+                    if let Err(e) = ds.reload_buckets(&conn) {
+                        error!("Failed to reload buckets after the repair: {e:?}");
+                    }
+                }
+            }
             // Monotonic: a wall-clock correction must not stretch the window.
             let last_commit_time = CommitInstant::now();
             let mut tx: Transaction = match conn.transaction_with_behavior(tx_behavior) {
@@ -606,6 +673,7 @@ impl DatastoreWorker {
                     || commit_interval_passed
                     || self.uncommitted_events > 100
                     || self.quit
+                    || damaged.load(Ordering::Acquire)
                 {
                     break;
                 };
@@ -1079,11 +1147,21 @@ impl Datastore {
     fn _new_internal(method: DatastoreMethod, legacy_import_opts: LegacyImportOptions) -> Self {
         let (requester, responder) =
             request_channel::channel::<Command, Result<Response, DatastoreError>>();
+        let repairs = Arc::new(AtomicU64::new(0));
+        let worker_repairs = repairs.clone();
         let _thread = thread::spawn(move || {
             let mut di = DatastoreWorker::new(responder, legacy_import_opts);
+            di.repairs = worker_repairs;
             di.work_loop(method);
         });
-        Datastore { requester }
+        Datastore { requester, repairs }
+    }
+
+    /// How often this datastore has repaired its file since it was opened.
+    /// Anything read before the last repair may lack events, although no
+    /// event was written since.
+    pub fn repairs(&self) -> u64 {
+        self.repairs.load(Ordering::Acquire)
     }
 
     /// Send a command to the worker thread and wait for its response.
@@ -1481,7 +1559,9 @@ mod sqlite_readonly_uri_tests {
 
 #[cfg(test)]
 mod integrity_tests {
-    use super::{quick_check, Datastore};
+    use super::{quick_check, rebuild_indexes, Datastore};
+    use crate::index_repair::replace_indexes;
+    use aw_models::Event;
     use rusqlite::Connection;
     use std::io::{Seek, SeekFrom, Write};
 
@@ -1524,6 +1604,115 @@ mod integrity_tests {
 
         let problems = quick_check(path.to_str().unwrap()).unwrap();
         assert!(!problems.is_empty(), "corruption went unreported");
+    }
+
+    /// A closed database with 5000 events, one page of it overwritten: the
+    /// root of the table or index `name`.
+    fn damaged_db(dir: &tempfile::TempDir, name: &str) -> String {
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        let bucket = serde_json::json!({
+            "id": "b", "type": "t", "client": "c", "hostname": "h"
+        });
+        ds.create_bucket(&serde_json::from_value(bucket).unwrap())
+            .unwrap();
+        let events = (0..5000).map(|i| event(i * 60)).collect::<Vec<_>>();
+        ds.insert_events("b", &events).unwrap();
+        ds.close();
+
+        let conn = Connection::open(&path).unwrap();
+        let page: u64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start((page - 1) * 4096)).unwrap();
+        file.write_all(&[0; 4096]).unwrap();
+        path
+    }
+
+    fn event(second: i64) -> Event {
+        Event {
+            id: None,
+            timestamp: chrono::DateTime::from_timestamp(1_700_000_000 + second, 0).unwrap(),
+            duration: chrono::Duration::seconds(30),
+            data: serde_json::Map::new(),
+        }
+    }
+
+    fn copies(dir: &tempfile::TempDir) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_str().unwrap().contains(".corrupt-"))
+            .collect()
+    }
+
+    #[test]
+    fn damaged_index_is_rebuilt_without_losing_events() {
+        for index in [
+            "bucket_id_index",
+            "events_bucketrow_starttime_endtime_index",
+            "events_bucketrow_endtime_starttime_index",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = damaged_db(&dir, index);
+            assert!(!quick_check(&path).unwrap().is_empty());
+
+            let ds = Datastore::new(path.clone(), false);
+            // The check runs in the background, and the worker repairs after
+            // the first request that follows it.
+            for _ in 0..600 {
+                let _ = ds.get_buckets();
+                if !copies(&dir).is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+            let events = ds.get_events("b", None, None, None).unwrap();
+            assert_eq!(events.len(), 5001, "{index}");
+            assert_eq!(ds.repairs(), 1, "{index}");
+            ds.close();
+
+            assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new(), "{index}");
+            let copies = copies(&dir);
+            assert_eq!(copies.len(), 1, "{index}");
+            let copy = copies[0].to_str().unwrap();
+            assert!(!quick_check(copy).unwrap().is_empty(), "{index}");
+        }
+    }
+
+    #[test]
+    fn leftover_pages_do_not_cause_another_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = damaged_db(&dir, "bucket_id_index");
+        let mut conn = Connection::open(&path).unwrap();
+        // Without the VACUUM, as when that fails.
+        assert!(replace_indexes(&mut conn, &path).unwrap().is_some());
+        assert!(!quick_check(&path).unwrap().is_empty());
+
+        assert!(rebuild_indexes(&mut conn, &path).unwrap().is_none());
+        assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
+        assert_eq!(copies(&dir).len(), 1);
+    }
+
+    #[test]
+    fn damaged_table_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = damaged_db(&dir, "events");
+        let before = std::fs::read(&path).unwrap();
+
+        let mut conn = Connection::open(&path).unwrap();
+        assert!(rebuild_indexes(&mut conn, &path).is_err());
+        drop(conn);
+
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert!(copies(&dir).is_empty());
     }
 
     #[test]

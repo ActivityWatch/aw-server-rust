@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use aw_models::{Bucket, Event};
 
@@ -43,23 +42,23 @@ type SegmentWriteResult = (
 );
 
 /// Segment header (line 1 of each segment JSONL).
-#[derive(Debug, Serialize, Deserialize)]
-struct SegmentHeader {
-    v: u32,
-    device_id: String,
-    bucket_id: String,
-    bucket_type: String,
-    bucket_client: String,
-    bucket_hostname: String,
-    bucket_created: Option<DateTime<Utc>>,
-    generation: u64,
-    written_at: DateTime<Utc>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentHeader {
+    pub v: u32,
+    pub device_id: String,
+    pub bucket_id: String,
+    pub bucket_type: String,
+    pub bucket_client: String,
+    pub bucket_hostname: String,
+    pub bucket_created: Option<DateTime<Utc>>,
+    pub generation: u64,
+    pub written_at: DateTime<Utc>,
     /// `null` for append-only; `{from, to}` for a range-replace segment.
-    replaces: Option<ReplaceRange>,
+    pub replaces: Option<ReplaceRange>,
 }
 
 /// Range-replace marker — reserved for future use; writer always emits null.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct ReplaceRange {
     pub from: DateTime<Utc>,
     pub to: DateTime<Utc>,
@@ -206,9 +205,7 @@ impl SegmentWriter {
                         .iter_mut()
                         .find(|s| s.generation == self.generation)
                     {
-                        let mut h = Sha256::new();
-                        h.update(&bytes);
-                        s.sha256 = format!("{:x}", h.finalize());
+                        s.sha256 = super::sha256_hex(&bytes);
                         s.sealed = true;
                     }
                 }
@@ -339,9 +336,7 @@ impl SegmentWriter {
         let compressed_size = compressed.len() as u64;
 
         // SHA-256 of compressed bytes
-        let mut hasher = Sha256::new();
-        hasher.update(&compressed);
-        let sha256_hex = format!("{:x}", hasher.finalize());
+        let sha256_hex = super::sha256_hex(&compressed);
 
         // Atomic write
         {

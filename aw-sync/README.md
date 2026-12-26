@@ -75,7 +75,7 @@ The default daemon and advanced `sync_run` path write `~/ActivityWatchSync/{devi
 
 #### Experimental v2 folder format (`sync-v2` feature)
 
-Building with `--features sync-v2` compiles a writer for the immutable-segment format (`devices/{device_id}/manifest.json` plus `{slug}.{generation}.jsonl.zst` segments). It is not wired into any command yet.
+Building with `--features sync-v2` compiles a writer and read-only reader (`SegmentWriter` / `SegmentReader`) for the immutable-segment format (`devices/{device_id}/manifest.json` plus `{slug}.{generation}.jsonl.zst` segments). They are not wired into any command yet.
 
 The writer stages every file as `*.tmp` next to its final name and renames it into place, so a file syncer can ship a half-written temp file. Readers ignore unknown names, but tell your syncer to skip them too. For Syncthing, add this to the sync folder's `.stignore`:
 
@@ -112,6 +112,8 @@ We also avoid having to implement complex features such as conflict resolution, 
 - It mirrors events to all devices,
   - If you have a lot of devices you'll get a lot of duplicates, taking up a lot of space and potentially impacting performance.
 - Event deletion is not synced. Owner-originated edits (same timestamp, new data) are reconciled within 7 days of the destination resume cursor; older edits are skipped to keep peak memory bounded.
+- An interrupted pass keeps its original resume cursor in destination-owned `aw-sync.resume.<bucket hash>` settings. Retrying matches already-copied pages before inserting missing occurrences, including intentional partial imports. Successful passes clear their checkpoint. Destination settings must be writable; an unsupported or failed checkpoint write stops the pass before event writes.
+- Run one writer per destination bucket. Checkpoints do not coordinate concurrent sync processes. Recovery reads remain page-bounded apart from complete timestamp cohorts and events overlapping a page boundary. Custom `AccessMethod` destination adapters must implement both sync-state methods with durable writes.
 
 ---
 

@@ -25,6 +25,7 @@ serde_json = "1.0"
 reqwest = { version = "0.12", features = ["json", "blocking"] }
 dirs = "6"
 gethostname = "0.4.3"
+uuid = { version = "1", features = ["v4"] }
 
 # CLI-only dependencies (optional)
 clap = { version = "4.1", features = ["derive"], optional = true }
@@ -33,7 +34,7 @@ rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 
 # sync-v2 dependencies (optional)
 zstd = { version = "0.14", optional = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = "0.11"
 
 aw-server = { path = "../aw-server" }
 aw-models = { path = "../aw-models" }
@@ -47,6 +48,9 @@ openssl = { version = "0.10.80", features = ["vendored"] }  # https://github.com
 jni = { version = "0.21", default-features = false }
 android_logger = "0.13"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 
@@ -56,4 +60,4 @@ tempfile = "3"
 [features]
 default = ["cli"]
 cli = ["clap", "ctrlc", "dep:rusqlite"]
-sync-v2 = ["dep:zstd", "dep:sha2"]
+sync-v2 = ["dep:zstd"]

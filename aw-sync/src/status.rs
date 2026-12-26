@@ -708,7 +708,14 @@ mod tests {
                 newest_event: Some(newest),
                 buckets: vec![],
             };
-            collect_warnings(&[(entry, Some(Ok(info)))], None, &HashSet::new(), false, "")
+            collect_warnings(
+                &[(entry, Some(Ok(info)))],
+                None,
+                &HashSet::new(),
+                false,
+                "",
+                None,
+            )
         };
 
         // An AFK event may end a few minutes ahead.

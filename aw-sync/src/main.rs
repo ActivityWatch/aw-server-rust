@@ -23,6 +23,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
 use aw_client_rust::blocking::AwClient;
+use aw_client_rust::single_instance::SingleInstanceError;
 
 mod accessmethod;
 mod dedupe;
@@ -184,6 +185,20 @@ enum Commands {
     },
 }
 
+impl Commands {
+    /// Whether the command changes nothing, so that it may run beside the daemon.
+    fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Commands::Status {
+                clean_legacy: false,
+                ..
+            } | Commands::Status { dry_run: true, .. }
+                | Commands::Dedupe { dry_run: true, .. }
+        )
+    }
+}
+
 fn parse_start_date(arg: &str) -> Result<DateTime<Utc>, chrono::ParseError> {
     chrono::NaiveDate::parse_from_str(arg, "%Y-%m-%d")
         .map(|nd| nd.and_time(chrono::NaiveTime::MIN).and_utc())
@@ -254,7 +269,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         info!("Using API key from server config for authentication");
     }
     let url_host = util::host_for_url(&opts.host);
-    let client = AwClient::new_with_api_key(&url_host, port, "aw-sync", api_key)?;
+    // The client name is also the name of its single-instance lock, which the daemon holds as
+    // long as it runs. Commands that only read take another one: `status` is what people are
+    // asked to run when sync doesn't do what they expect, and then the daemon is running.
+    let read_only = opts.command.as_ref().is_some_and(Commands::is_read_only);
+    let client_name = if read_only {
+        "aw-sync-status"
+    } else {
+        "aw-sync"
+    };
+    let client =
+        AwClient::new_with_api_key(&url_host, port, client_name, api_key).map_err(|e| {
+            match e.downcast_ref() {
+                Some(SingleInstanceError::AlreadyRunning) if read_only => {
+                    "Another `aw-sync status` or `--dry-run` is still running. \
+                 Wait until it is done."
+                        .into()
+                }
+                Some(SingleInstanceError::AlreadyRunning) => {
+                    "aw-sync is already running, probably as a module of ActivityWatch. \
+                 Stop it first (tray menu: Modules > aw-sync)."
+                        .into()
+                }
+                _ => e,
+            }
+        })?;
 
     // if opts.command is None, then we're using the default subcommand (Daemon)
     match opts.command.unwrap_or(Commands::Daemon {

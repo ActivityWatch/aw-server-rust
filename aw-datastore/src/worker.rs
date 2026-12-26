@@ -259,6 +259,9 @@ fn probe_user_version(path: &str) -> Result<i32, DatastoreError> {
 #[derive(Clone)]
 pub struct Datastore {
     requester: RequestSender,
+    /// Set by the worker when SQLite opened a database that should be
+    /// writable read-only instead. Reads still work; see [`Datastore::is_write_protected`].
+    write_protected: Arc<AtomicBool>,
     repairs: Arc<AtomicU64>,
 }
 
@@ -447,14 +450,20 @@ struct DatastoreWorker {
     /// `FileReader`: a bucket missing from the cache may have been created by
     /// the writer since we loaded it, so reload once before failing.
     reader: bool,
+    write_protected: Arc<AtomicBool>,
     /// See [`Datastore::repairs`].
     repairs: Arc<AtomicU64>,
 }
 
 impl DatastoreWorker {
-    pub fn new(responder: RequestReceiver, legacy_import_opts: LegacyImportOptions) -> Self {
+    pub fn new(
+        responder: RequestReceiver,
+        legacy_import_opts: LegacyImportOptions,
+        write_protected: Arc<AtomicBool>,
+    ) -> Self {
         DatastoreWorker {
             responder,
+            write_protected,
             legacy_import_opts,
             quit: false,
             uncommitted_events: 0,
@@ -521,6 +530,17 @@ impl DatastoreWorker {
             }
         };
 
+        // SQLite opens a file it may not write read-only without an error, and
+        // then every write fails. Reads still work, so keep serving them and
+        // leave it to the embedder to decide (`Datastore::is_write_protected`).
+        if !read_only
+            && conn
+                .is_readonly("main")
+                .expect("Failed to query whether the database is read-only")
+        {
+            self.write_protected.store(true, Ordering::SeqCst);
+        }
+
         // System SQLite may default to foreign keys off; match the bundled build
         // explicitly before opening any transaction.
         conn.pragma_update(None, "foreign_keys", true)
@@ -582,7 +602,8 @@ impl DatastoreWorker {
                 == Some("pending");
 
         // Ensure legacy import.
-        if self.legacy_import_opts.enabled {
+        // Importing writes; a write-protected database cannot take it.
+        if self.legacy_import_opts.enabled && !self.write_protected.load(Ordering::SeqCst) {
             if python_recovery_pending {
                 // Keep windows_python_recovery atomic so a marker-write failure
                 // rolls back the import cleanly and retries on next startup.
@@ -663,7 +684,7 @@ impl DatastoreWorker {
         // connection that is either SQLITE_READONLY (the worker retried
         // forever) or a no-op depending on SQLite version — Deferred is the
         // correct read-only behavior either way.
-        let tx_behavior = if read_only {
+        let tx_behavior = if read_only || self.write_protected.load(Ordering::SeqCst) {
             TransactionBehavior::Deferred
         } else {
             TransactionBehavior::Immediate
@@ -1243,12 +1264,18 @@ impl Datastore {
             request_channel::channel::<Command, Result<Response, DatastoreError>>();
         let repairs = Arc::new(AtomicU64::new(0));
         let worker_repairs = repairs.clone();
+        let write_protected = Arc::new(AtomicBool::new(false));
+        let worker_flag = write_protected.clone();
         let _thread = thread::spawn(move || {
-            let mut di = DatastoreWorker::new(responder, legacy_import_opts);
+            let mut di = DatastoreWorker::new(responder, legacy_import_opts, worker_flag);
             di.repairs = worker_repairs;
             di.work_loop(method);
         });
-        Datastore { requester, repairs }
+        Datastore {
+            requester,
+            write_protected,
+            repairs,
+        }
     }
 
     /// How often this datastore has repaired its file since it was opened.
@@ -1275,6 +1302,23 @@ impl Datastore {
                 "Failed to receive response, datastore worker died while handling request: {e:?}"
             ))
         })?
+    }
+
+    /// Wait until the worker has opened the database (migrations and legacy
+    /// import included). Returns `false` if it died doing so, which leaves a
+    /// datastore that fails every request. A worker that answers with an error
+    /// is alive.
+    pub fn wait_until_open(&self) -> bool {
+        self.requester
+            .request(Command::GetBuckets())
+            .is_ok_and(|receiver| receiver.collect().is_ok())
+    }
+
+    /// True when SQLite could only open the database read-only (a write-protected
+    /// file or mount), so every write fails while reads still work. Meaningful
+    /// once [`Datastore::wait_until_open`] has returned.
+    pub fn is_write_protected(&self) -> bool {
+        self.write_protected.load(Ordering::SeqCst)
     }
 
     pub fn create_bucket(&self, bucket: &Bucket) -> Result<(), DatastoreError> {

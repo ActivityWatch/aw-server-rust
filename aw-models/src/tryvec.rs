@@ -56,6 +56,14 @@ impl<T: JsonSchema> TryVec<T> {
         TryVec { inner: Vec::new() }
     }
 
+    /// Iterates over the items that parsed, like `take_inner` without consuming.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.inner.iter().filter_map(|item| match item {
+            TryParse::Parsed(i) => Some(i),
+            _ => None,
+        })
+    }
+
     pub fn take_inner(self) -> Vec<T> {
         let mut vec: Vec<T> = Vec::new();
         for item in self.inner {

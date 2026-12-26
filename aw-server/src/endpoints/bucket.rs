@@ -16,7 +16,9 @@ use rocket::http::Status;
 use rocket::State;
 
 use crate::endpoints::query_cache::event_range;
-use crate::endpoints::util::{ApiJson, BucketEventsCsvRocket, BucketsExportRocket};
+use crate::endpoints::util::{
+    reject_negative_durations, ApiJson, BucketEventsCsvRocket, BucketsExportRocket,
+};
 use crate::endpoints::{lock_ignoring_poison, HttpErrorJson, ServerState};
 
 #[get("/")]
@@ -55,6 +57,22 @@ pub fn bucket_new(
     let mut bucket = message.into_inner();
     if bucket.id != bucket_id {
         bucket.id = bucket_id.to_string();
+    }
+    // Validate every body, not only those for absent buckets: the check and the
+    // create below are not atomic (a concurrent DELETE or a stale cache entry can
+    // make the existence probe wrong), so skipping validation could store negative
+    // durations. A bucket that already exists answers 304 and stores nothing from
+    // this body, so for it a validation failure still becomes that 304 instead of
+    // turning a harmless idempotent re-create into a 400.
+    // Distinguish "genuinely absent" from "datastore unavailable" (-> 500).
+    if let Some(events) = &bucket.events {
+        if let Err(rejection) = reject_negative_durations(&bucket.id, events.iter()) {
+            match state.datastore.get_bucket(&bucket.id) {
+                Ok(_) => return Err(DatastoreError::BucketAlreadyExists(bucket.id.clone()).into()),
+                Err(DatastoreError::NoSuchBucket(_)) => return Err(rejection),
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
     // Reject client-supplied hostnames containing whitespace. Such hostnames come from
     // misconfigured clients and produce buckets that are awkward to address and query.
@@ -177,18 +195,7 @@ pub fn bucket_events_create(
     // Hold the write lock across (read old ranges + write + invalidate) so a
     // concurrent replacement cannot move an event to a range we never record.
     let _guard = lock_ignoring_poison(&state.write_lock);
-    // Reject events with negative duration; they cannot represent a valid time span
-    // and silently corrupt totals in the Activity view (#602, #239).
-    for event in events.iter() {
-        if event.duration < Duration::zero() {
-            let err_msg = format!(
-                "Invalid event: duration must be non-negative, got {}s",
-                event.duration.num_milliseconds() as f64 / 1000.0
-            );
-            warn!("{}", err_msg);
-            return Err(HttpErrorJson::new(Status::BadRequest, err_msg));
-        }
-    }
+    reject_negative_durations(bucket_id, events.iter())?;
     let datastore = &state.datastore;
     // Every inserted event changes its own extent; an event with an ID replaces
     // a stored one, whose range changes too.

@@ -2,7 +2,8 @@ use std::fs::File;
 use std::io::{copy, pipe, Cursor, PipeReader, PipeWriter, Seek, SeekFrom};
 use std::thread;
 
-use chrono::{DateTime, Utc};
+use aw_models::Event;
+use chrono::{DateTime, Duration, Utc};
 use rocket::data::{self, Data, FromData};
 use rocket::http::ContentType;
 use rocket::http::Header;
@@ -41,6 +42,29 @@ impl<'r> Responder<'r, 'static> for HttpErrorJson {
             .header(ContentType::new("application", "json"))
             .ok()
     }
+}
+
+/// Rejects events with a negative duration; they cannot represent a valid time
+/// span and silently corrupt totals in the Activity view (#602, #239).
+pub fn reject_negative_durations<'a>(
+    bucket_id: &str,
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Result<(), HttpErrorJson> {
+    for event in events {
+        if event.duration < Duration::zero() {
+            // Debug-format the client-supplied ID so it cannot inject newlines
+            // into the log.
+            let err_msg = format!(
+                "Invalid event at {} in bucket {bucket_id:?}: duration must be non-negative, got {}s",
+                event.timestamp.to_rfc3339(),
+                event.duration.num_seconds() as f64
+                    + event.duration.subsec_nanos() as f64 / 1_000_000_000.0
+            );
+            warn!("{}", err_msg);
+            return Err(HttpErrorJson::new(Status::BadRequest, err_msg));
+        }
+    }
+    Ok(())
 }
 
 /// Reason a JSON request body was rejected, stashed in the request-local cache

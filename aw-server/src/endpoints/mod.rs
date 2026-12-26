@@ -168,6 +168,7 @@ impl ServerState {
 #[macro_use]
 mod util;
 mod apikey;
+mod authcode;
 mod bucket;
 mod cors;
 mod export;
@@ -270,6 +271,7 @@ pub fn build_rocket(server_state: ServerState, config: AWConfig) -> rocket::Rock
         .attach(hostcheck)
         .attach(apikey)
         .manage(cors)
+        .manage(authcode::AuthCodes::default())
         .manage(server_state)
         .manage(config)
         .mount(
@@ -305,6 +307,10 @@ pub fn build_rocket(server_state: ServerState, config: AWConfig) -> rocket::Rock
                 bucket::bucket_events_delete_many,
                 bucket::bucket_export
             ],
+        )
+        .mount(
+            "/api/0/auth",
+            routes![authcode::code_mint, authcode::code_exchange],
         )
         .mount("/api/0/query", routes![query::query])
         .mount(

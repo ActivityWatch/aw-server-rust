@@ -14,6 +14,8 @@
 //!
 //! Exempt paths (always public):
 //! - `GET /api/0/info` — health/version endpoint used by clients and the webui
+//! - `POST /api/0/auth/exchange` — redeems a one-time code (see `authcode`); the
+//!   caller has no key yet, and a code is unguessable, single-use and short-lived
 //!
 //! CORS preflight requests (OPTIONS) are also passed through unconditionally so
 //! the browser can obtain allowed headers before sending the actual request.
@@ -44,7 +46,7 @@ static FAIRING_ROUTE_BASE: &str = "/apikey_fairing";
 const API_SEGMENT: &str = "api";
 
 /// Paths that are always accessible without authentication, as decoded segments.
-const PUBLIC_PATHS: &[&[&str]] = &[&["api", "0", "info"]];
+const PUBLIC_PATHS: &[&[&str]] = &[&["api", "0", "info"], &["api", "0", "auth", "exchange"]];
 
 pub struct ApiKeyCheck {
     api_key: Option<String>,

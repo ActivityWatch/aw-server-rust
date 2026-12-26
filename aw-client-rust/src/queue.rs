@@ -25,6 +25,10 @@
 //! to disk before [`RequestQueue::heartbeat`] returns; delivering a heartbeat costs one
 //! small write. A crash can make the queue re-send heartbeats, but never skip one. A
 //! `.lock` file keeps two queues from using the same file at once.
+//!
+//! While the file can't be written (a full disk), heartbeats are kept in memory, up to
+//! 1,000 per bucket as in Python. They're still delivered, and are written to the file
+//! by the first later write that succeeds.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -54,6 +58,9 @@ pub(crate) const DEFAULT_COMMIT_INTERVAL_TESTING: f64 = 5.0;
 /// Upper bound for one request, so stopping the queue never waits on a hung server
 /// for the client's full timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How many heartbeats per bucket to keep in memory while the queue file can't be
+/// written; Python's `_MAX_UNQUEUED_HEARTBEATS`.
+const MAX_UNSAVED: usize = 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QueuedHeartbeat {
@@ -137,6 +144,11 @@ impl Transport {
 
 struct State {
     queue: VecDeque<QueuedHeartbeat>,
+    /// How many heartbeats at the back of `queue` aren't in the queue file, because
+    /// writing them failed.
+    unsaved: usize,
+    /// Unsaved heartbeats dropped since the last successful write.
+    dropped: usize,
     log: QueueFile,
     /// (bucket_id, event_type) to create on every (re)connect.
     buckets: Vec<(String, String)>,
@@ -165,6 +177,54 @@ impl State {
             .iter()
             .find(|(id, _)| id == bucket_id)
             .map(|(_, event_type)| event_type.clone())
+    }
+
+    /// Write the heartbeats that aren't in the queue file yet, as many as fit.
+    fn save(&mut self) -> io::Result<()> {
+        if self.unsaved == 0 {
+            return Ok(());
+        }
+        let saved = self.queue.len() - self.unsaved;
+        let (written, result) = self.log.append(self.queue.range(saved..));
+        self.unsaved -= written;
+        result?;
+        if self.dropped > 0 {
+            log::warn!(
+                "Dropped {} heartbeats while the queue file could not be written",
+                self.dropped
+            );
+            self.dropped = 0;
+        }
+        Ok(())
+    }
+
+    /// Drop the bucket's oldest unsaved heartbeat if it has more than [`MAX_UNSAVED`].
+    fn limit_unsaved(&mut self, bucket_id: &str) {
+        let saved = self.queue.len() - self.unsaved;
+        let of_bucket = |request: &&QueuedHeartbeat| request.bucket_id == bucket_id;
+        if self.queue.range(saved..).filter(of_bucket).count() <= MAX_UNSAVED {
+            return;
+        }
+        // Never the front one: the worker may be sending it, and pops it afterwards.
+        let first = saved.max(1);
+        let oldest = self.queue.range(first..).position(|r| of_bucket(&r));
+        if let Some(index) = oldest {
+            if self.dropped == 0 {
+                log::warn!("Too many unsaved heartbeats for {bucket_id}, dropping the oldest");
+            }
+            self.queue.remove(first + index);
+            self.unsaved -= 1;
+            self.dropped += 1;
+        }
+    }
+
+    /// Remove the front heartbeat, which has been dealt with.
+    fn pop_delivered(&mut self) -> io::Result<()> {
+        self.queue.pop_front();
+        // The unsaved ones are at the back, so the front is only one of them once
+        // nothing in the file is left to deliver.
+        self.unsaved = self.unsaved.min(self.queue.len());
+        self.log.mark_delivered(self.queue.len() - self.unsaved)
     }
 }
 
@@ -271,6 +331,8 @@ impl RequestQueue {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue,
+                unsaved: 0,
+                dropped: 0,
                 log,
                 buckets_pending: !buckets.is_empty(),
                 buckets,
@@ -318,7 +380,8 @@ impl RequestQueue {
     /// Record a heartbeat, pre-merging it with the previous one for the bucket (see the
     /// [module docs](self)). Whatever gets queued is synced to the queue file before this
     /// returns and delivered in order by the background thread. If that write fails, the
-    /// merged heartbeat stays pending, so nothing recorded so far is lost.
+    /// error is returned but the heartbeat is still recorded, in memory (see the
+    /// [module docs](self)), so don't send it again.
     pub fn heartbeat(&self, bucket_id: &str, event: &Event, pulsetime: f64) -> io::Result<()> {
         let mut state = self.shared.lock();
         let Some((last, last_pulsetime)) = state.pending.get(bucket_id).cloned() else {
@@ -336,32 +399,31 @@ impl RequestQueue {
             // Data changed or there was a gap: send what we had, keep the new one.
             None => (Some((last, last_pulsetime)), (event.clone(), pulsetime)),
         };
-        let queued = queue.is_some();
-        if let Some((event, pulsetime)) = queue {
-            // On failure `pending` still holds the previous merged heartbeat.
-            enqueue(&mut state, bucket_id, event, pulsetime)?;
-        }
         state.pending.insert(bucket_id.to_string(), keep);
+        let queued = queue.is_some();
+        let result = match queue {
+            Some((event, pulsetime)) => enqueue(&mut state, bucket_id, event, pulsetime),
+            None => Ok(()),
+        };
         // While disconnected the worker is waiting out the reconnect interval; waking it
         // for every heartbeat would turn that into a reconnect attempt per heartbeat.
         if queued && state.connected {
             self.shared.notify(state);
         }
-        Ok(())
+        result
     }
 
     /// Queue every pending merged heartbeat now, without waiting for the commit interval.
-    /// A heartbeat whose write fails stays pending.
+    /// If writing them fails they're kept in memory, as for [`heartbeat`](Self::heartbeat).
     pub fn flush(&self) -> io::Result<()> {
         let mut state = self.shared.lock();
-        let mut bucket_ids: Vec<String> = state.pending.keys().cloned().collect();
-        bucket_ids.sort();
-        let result = bucket_ids.iter().try_for_each(|bucket_id| {
-            let (event, pulsetime) = state.pending[bucket_id].clone();
-            enqueue(&mut state, bucket_id, event, pulsetime)?;
-            state.pending.remove(bucket_id);
-            Ok(())
-        });
+        let mut pending: Vec<_> = state.pending.drain().collect();
+        pending.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (bucket_id, (event, pulsetime)) in pending {
+            // An error here comes back from `save` below, unless a later write succeeded.
+            let _ = enqueue(&mut state, &bucket_id, event, pulsetime);
+        }
+        let result = state.save();
         if state.connected {
             self.shared.notify(state);
         }
@@ -426,9 +488,13 @@ fn enqueue(state: &mut State, bucket_id: &str, event: Event, pulsetime: f64) -> 
         pulsetime,
         event,
     };
-    state.log.append(&request)?;
     state.queue.push_back(request);
-    Ok(())
+    state.unsaved += 1;
+    let result = state.save();
+    if result.is_err() {
+        state.limit_unsaved(bucket_id);
+    }
+    result
 }
 
 #[derive(Debug, PartialEq)]
@@ -610,9 +676,7 @@ fn run_worker(shared: Arc<Shared>, transport: Transport) {
                     );
                 }
                 let mut state = shared.lock();
-                state.queue.pop_front();
-                let remaining = state.queue.len();
-                if let Err(err) = state.log.mark_delivered(remaining) {
+                if let Err(err) = state.pop_delivered() {
                     log::error!("Failed to update queue file: {err}");
                 }
             }
@@ -758,23 +822,33 @@ impl QueueFile {
         ))
     }
 
-    fn append(&mut self, request: &QueuedHeartbeat) -> io::Result<()> {
-        let mut line = serde_json::to_vec(request)?;
-        line.push(b'\n');
-        let len = self.file.seek(SeekFrom::End(0))?;
-        let written = self
-            .file
-            .write_all(&line)
-            .and_then(|()| self.file.sync_data());
-        if let Err(err) = written {
+    /// Append `requests` in order, as many as can be written. Returns how many were, and
+    /// the error that stopped it, if any. A full disk then keeps taking whatever still
+    /// fits, rather than refusing a backlog because it doesn't fit all at once.
+    fn append<'a>(
+        &mut self,
+        requests: impl Iterator<Item = &'a QueuedHeartbeat>,
+    ) -> (usize, io::Result<()>) {
+        let len = match self.file.seek(SeekFrom::End(0)) {
+            Ok(len) => len,
+            Err(err) => return (0, Err(err)),
+        };
+        let (bytes, mut count, mut result) = write_lines(&mut self.file, requests);
+        if result.is_err() {
             // Don't leave part of a line for the next append to run into.
-            let _ = self.file.set_len(len);
-            return Err(err);
+            let _ = self.file.set_len(len + bytes);
         }
-        Ok(())
+        if count > 0 {
+            if let Err(err) = self.file.sync_data() {
+                // Unknown which lines reached the disk: none count as saved.
+                let _ = self.file.set_len(len);
+                (count, result) = (0, Err(err));
+            }
+        }
+        (count, result)
     }
 
-    /// Record one more delivered line; once nothing is left, empty both files.
+    /// Record one more delivered line; once no undelivered line is left, empty both files.
     fn mark_delivered(&mut self, remaining: usize) -> io::Result<()> {
         if remaining == 0 {
             // Offset first: a crash in between re-sends heartbeats rather than leaving a
@@ -792,8 +866,241 @@ impl QueueFile {
     }
 }
 
+/// Write one line per request until one fails. Returns the bytes and lines written
+/// completely, and the error that stopped it. The last write may have left part of a line.
+fn write_lines<'a>(
+    out: &mut impl Write,
+    requests: impl Iterator<Item = &'a QueuedHeartbeat>,
+) -> (u64, usize, io::Result<()>) {
+    let (mut bytes, mut count) = (0, 0);
+    for request in requests {
+        let mut line = match serde_json::to_vec(request) {
+            Ok(line) => line,
+            Err(err) => return (bytes, count, Err(err.into())),
+        };
+        line.push(b'\n');
+        if let Err(err) = out.write_all(&line) {
+            return (bytes, count, Err(err));
+        }
+        bytes += line.len() as u64;
+        count += 1;
+    }
+    (bytes, count, Ok(()))
+}
+
 impl std::fmt::Debug for QueueFile {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "QueueFile({:?})", self.path)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    use super::*;
+
+    fn event(second: i64) -> Event {
+        let start: chrono::DateTime<chrono::Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
+        let mut data = Map::new();
+        data.insert("n".to_string(), json!(second));
+        Event {
+            id: None,
+            timestamp: start + chrono::Duration::seconds(second),
+            duration: chrono::Duration::zero(),
+            data,
+        }
+    }
+
+    fn queue(label: &str, port: u16) -> RequestQueue {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir()
+            .join(format!("aw-client-rust-full-disk-{label}-{nanos}"))
+            .join("queue.v1.jsonl");
+        let transport = Transport {
+            client: reqwest::Client::new(),
+            baseurl: format!("http://127.0.0.1:{port}").parse().unwrap(),
+            name: label.to_string(),
+            hostname: "host".to_string(),
+        };
+        RequestQueue::start(transport, path).unwrap()
+    }
+
+    /// Nothing can listen on port 0, so the worker never reaches a server.
+    const NO_SERVER: u16 = 0;
+
+    /// Make every write to the queue file fail with ENOSPC; returns the real file.
+    fn fill_disk(queue: &RequestQueue) -> File {
+        let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        std::mem::replace(&mut queue.shared.lock().log.file, full)
+    }
+
+    fn saved(path: &Path) -> Vec<serde_json::Value> {
+        let (_, queue) = QueueFile::open(path).unwrap();
+        queue.iter().map(|r| r.event.data["n"].clone()).collect()
+    }
+
+    fn numbers(range: std::ops::Range<i64>) -> Vec<serde_json::Value> {
+        range.map(|n| json!(n)).collect()
+    }
+
+    #[test]
+    fn heartbeats_on_a_full_disk_are_saved_once_there_is_room() {
+        let queue = queue("saved-later", NO_SERVER);
+        for n in 0..3 {
+            queue.heartbeat("b", &event(n), 0.0).unwrap();
+        }
+        let file = fill_disk(&queue);
+        for n in 3..6 {
+            let err = queue.heartbeat("b", &event(n), 0.0).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        }
+        queue.shared.lock().log.file = file;
+        queue.heartbeat("b", &event(6), 0.0).unwrap();
+
+        let path = queue.path().to_path_buf();
+        queue.stop();
+        assert_eq!(saved(&path), numbers(0..7));
+    }
+
+    #[test]
+    fn heartbeats_on_a_full_disk_are_delivered() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Answers 200 to everything; the thread ends with the test process.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                io::Read::read_exact(&mut reader, &mut vec![0; length]).unwrap();
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        let queue = queue("delivered", port);
+        let _file = fill_disk(&queue);
+        for n in 0..5 {
+            let _ = queue.heartbeat("b", &event(n), 0.0);
+        }
+        assert!(queue.flush().is_err());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !queue.is_empty() {
+            assert!(Instant::now() < deadline, "not delivered");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(queue.shared.lock().unsaved, 0);
+        queue.flush().unwrap();
+    }
+
+    #[test]
+    fn delivering_unsaved_heartbeats_does_not_skip_saved_ones() {
+        let queue = queue("offset", NO_SERVER);
+        for n in 0..3 {
+            queue.heartbeat("b", &event(n), 0.0).unwrap();
+        }
+        let file = fill_disk(&queue);
+        for n in 3..6 {
+            queue.heartbeat("b", &event(n), 0.0).unwrap_err();
+        }
+        {
+            // 0 and 1 are in the file, 2 to 4 only in memory, 5 is pending.
+            let mut state = queue.shared.lock();
+            assert_eq!((state.queue.len(), state.unsaved), (5, 3));
+            state.log.file = file;
+            for _ in 0..3 {
+                state.pop_delivered().unwrap();
+            }
+            assert_eq!((state.queue.len(), state.unsaved), (2, 2));
+        }
+        let path = queue.path().to_path_buf();
+        queue.stop();
+        assert_eq!(saved(&path), numbers(3..6));
+    }
+
+    #[test]
+    fn unsaved_heartbeats_are_bounded_per_bucket() {
+        let queue = queue("bounded", NO_SERVER);
+        let file = fill_disk(&queue);
+        let max = MAX_UNSAVED as i64;
+        queue.heartbeat("other", &event(0), 0.0).unwrap();
+        queue.heartbeat("other", &event(1), 0.0).unwrap_err();
+        for n in 0..max + 4 {
+            let _ = queue.heartbeat("b", &event(n), 0.0);
+        }
+        {
+            let state = queue.shared.lock();
+            assert_eq!(state.unsaved, MAX_UNSAVED + 1);
+            // The oldest of the full bucket went; the other bucket kept its own.
+            assert_eq!(state.queue[0].bucket_id, "other");
+            assert_eq!(state.queue[1].event.data["n"], json!(3));
+        }
+        queue.shared.lock().log.file = file;
+        queue.flush().unwrap();
+        assert_eq!(queue.shared.lock().unsaved, 0);
+    }
+
+    /// A writer that has room for `room` more bytes and then reports a full disk.
+    struct Limited {
+        room: usize,
+        written: Vec<u8>,
+    }
+
+    impl Write for Limited {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            let n = buf.len().min(self.room);
+            self.room -= n;
+            self.written.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_backlog_that_does_not_fit_still_saves_what_does() {
+        let requests: Vec<_> = (0..5)
+            .map(|n| QueuedHeartbeat {
+                bucket_id: "b".to_string(),
+                bucket_type: None,
+                pulsetime: 0.0,
+                event: event(n),
+            })
+            .collect();
+        let line = serde_json::to_vec(&requests[0]).unwrap().len() + 1;
+        // Room for two whole lines and half of a third.
+        let mut out = Limited {
+            room: 2 * line + line / 2,
+            written: Vec::new(),
+        };
+        let (bytes, count, result) = write_lines(&mut out, requests.iter());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!((bytes as usize, count), (2 * line, 2));
+        // What `append` keeps: the two whole lines, parsing back to the first two.
+        let kept = &out.written[..bytes as usize];
+        let parsed: Vec<QueuedHeartbeat> = kept
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        let got: Vec<_> = parsed.iter().map(|r| r.event.data["n"].clone()).collect();
+        assert_eq!(got, numbers(0..2));
     }
 }

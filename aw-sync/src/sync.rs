@@ -3444,8 +3444,15 @@ mod peer_isolation_tests {
         let db = peer_db("dev-a", "host-ok", PathBuf::from("/nonexistent-a.db"));
         let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = vec![(&db, &src)];
         let mut report = dummy_report();
-        pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report, true)
-            .expect("one bucket failing must stay Ok");
+        pull_from_remotes(
+            &remotes,
+            &dest,
+            &SyncSpec::default(),
+            &mut report,
+            true,
+            None,
+        )
+        .expect("one bucket failing must stay Ok");
 
         assert!(
             dest.get_buckets()
@@ -4121,12 +4128,9 @@ mod rowid_cursor_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cursors.db");
         fs::write(&path, b"not a sqlite database").unwrap();
-        match open_or_create_cursor_ds(&path) {
-            Ok(ds) => {
-                ds.close();
-                panic!("a broken cursor store must trigger timestamp fallback");
-            }
-            Err(_) => {}
+        if let Ok(ds) = open_or_create_cursor_ds(&path) {
+            ds.close();
+            panic!("a broken cursor store must trigger timestamp fallback");
         }
     }
 
@@ -4485,7 +4489,9 @@ mod rowid_cursor_tests {
             .unwrap();
         let base = Utc::now() - Duration::seconds(3600);
         let event = make_event_full(base, 0, initial, serde_json::json!({"app": "firefox"}));
-        source.insert_events(bucket_id, &[event.clone()]).unwrap();
+        source
+            .insert_events(bucket_id, std::slice::from_ref(&event))
+            .unwrap();
         let spec = SyncSpec::default();
         let pull = || {
             sync_datastores_with_cursor(
@@ -5626,7 +5632,9 @@ mod rowid_cursor_tests {
             "data": {"seq": 40, "kind": "y"}
         }))
         .unwrap();
-        ds_src.insert_events(bucket_id, &[ev_y.clone()]).unwrap();
+        ds_src
+            .insert_events(bucket_id, std::slice::from_ref(&ev_y))
+            .unwrap();
         ds_src.force_commit().unwrap();
         pull();
         assert_eq!(
@@ -5647,7 +5655,9 @@ mod rowid_cursor_tests {
             "data": {"seq": 40, "kind": "x"}
         }))
         .unwrap();
-        ds_src.insert_events(bucket_id, &[ev_x.clone()]).unwrap();
+        ds_src
+            .insert_events(bucket_id, std::slice::from_ref(&ev_x))
+            .unwrap();
         ds_src.force_commit().unwrap();
         pull();
 
@@ -5707,7 +5717,7 @@ mod rowid_cursor_tests {
         // E1: a long event at T that will later have a "clipped" dest copy.
         let ev_e1_long = make_event_full(base, 0, 3600, serde_json::json!({"kind": "long"}));
         ds_src
-            .insert_events(bucket_id, &[ev_e1_long.clone()])
+            .insert_events(bucket_id, std::slice::from_ref(&ev_e1_long))
             .unwrap();
         ds_src.force_commit().unwrap();
 
@@ -5746,7 +5756,9 @@ mod rowid_cursor_tests {
         // E2: a new late-arriving event at the SAME timestamp T with different data.
         // Its rowid is above the cursor, so it enters the rowid chunk on the next pull.
         let ev_e2 = make_event_full(base, 0, 1, serde_json::json!({"kind": "backfill"}));
-        ds_src.insert_events(bucket_id, &[ev_e2.clone()]).unwrap();
+        ds_src
+            .insert_events(bucket_id, std::slice::from_ref(&ev_e2))
+            .unwrap();
         ds_src.force_commit().unwrap();
 
         // Second pull: chunk = [E2].  The stale-row check must NOT delete dest's

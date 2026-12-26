@@ -629,11 +629,8 @@ mod qfunctions {
         validate::args_length(&args, 1)?;
         let mut events: Vec<Event> = args.into_iter().next().unwrap().try_into()?;
 
-        let mut tagged_split_url_events = Vec::new();
-        for mut event in events.drain(..) {
-            aw_transform::split_url_event(&mut event);
-            tagged_split_url_events.push(DataType::Event(event));
-        }
+        aw_transform::split_url_events(&mut events);
+        let tagged_split_url_events = events.into_iter().map(DataType::Event).collect();
         Ok(DataType::List(tagged_split_url_events))
     }
 

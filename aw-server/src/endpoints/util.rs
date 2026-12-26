@@ -2,7 +2,8 @@ use std::fs::File;
 use std::io::{copy, pipe, Cursor, PipeReader, PipeWriter, Seek, SeekFrom};
 use std::thread;
 
-use chrono::{DateTime, Utc};
+use aw_models::Event;
+use chrono::{DateTime, Duration, Utc};
 use rocket::data::{self, Data, FromData};
 use rocket::http::ContentType;
 use rocket::http::Header;
@@ -41,6 +42,29 @@ impl<'r> Responder<'r, 'static> for HttpErrorJson {
             .header(ContentType::new("application", "json"))
             .ok()
     }
+}
+
+/// Rejects events with a negative duration; they cannot represent a valid time
+/// span and silently corrupt totals in the Activity view (#602, #239).
+pub fn reject_negative_durations<'a>(
+    bucket_id: &str,
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Result<(), HttpErrorJson> {
+    for event in events {
+        if event.duration < Duration::zero() {
+            // Debug-format the client-supplied ID so it cannot inject newlines
+            // into the log.
+            let err_msg = format!(
+                "Invalid event at {} in bucket {bucket_id:?}: duration must be non-negative, got {}s",
+                event.timestamp.to_rfc3339(),
+                event.duration.num_seconds() as f64
+                    + event.duration.subsec_nanos() as f64 / 1_000_000_000.0
+            );
+            warn!("{}", err_msg);
+            return Err(HttpErrorJson::new(Status::BadRequest, err_msg));
+        }
+    }
+    Ok(())
 }
 
 /// Reason a JSON request body was rejected, stashed in the request-local cache
@@ -95,6 +119,8 @@ pub fn api_error_json(status: Status, req: &Request) -> HttpErrorJson {
 pub struct BucketsExportRocket {
     datastore: aw_datastore::Datastore,
     bucket_id: Option<String>,
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
     filename: String,
 }
 
@@ -178,6 +204,8 @@ fn pipe_writer_to_file(writer: PipeWriter) -> File {
 fn spawn_export_stream(
     datastore: aw_datastore::Datastore,
     bucket_id: Option<String>,
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
     writer: PipeWriter,
 ) {
     thread::spawn(move || {
@@ -188,7 +216,8 @@ fn spawn_export_stream(
                 return;
             }
         };
-        let mut staging = match datastore.export_to_file(bucket_id.as_deref(), staging) {
+        let mut staging = match datastore.export_to_file(bucket_id.as_deref(), start, end, staging)
+        {
             Ok((file, _)) => file,
             Err(err) => {
                 error!("Export stream failed: {err:?}");
@@ -210,6 +239,8 @@ impl BucketsExportRocket {
     pub fn new(
         datastore: &aw_datastore::Datastore,
         bucket_id: Option<&str>,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
     ) -> Result<Self, HttpErrorJson> {
         // Resolve the download name and 404 missing buckets before the
         // response is built. Serialization itself runs after headers so a
@@ -218,6 +249,8 @@ impl BucketsExportRocket {
         Ok(Self {
             datastore: datastore.clone(),
             bucket_id: bucket_id.map(str::to_owned),
+            start,
+            end,
             filename,
         })
     }
@@ -229,7 +262,7 @@ impl<'r> Responder<'r, 'static> for BucketsExportRocket {
             error!("Failed to open export pipe: {err}");
             Status::InternalServerError
         })?;
-        spawn_export_stream(self.datastore, self.bucket_id, writer);
+        spawn_export_stream(self.datastore, self.bucket_id, self.start, self.end, writer);
         Response::build()
             .status(Status::Ok)
             .header(Header::new("Content-Disposition", self.filename))

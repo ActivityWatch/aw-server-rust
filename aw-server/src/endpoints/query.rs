@@ -90,6 +90,7 @@ pub fn query(
     // cache any period it touched. A per-period generation read later would
     // already include such a write and let the stale result through.
     let request_generation = state.query_cache.generation();
+    let repairs = state.datastore.repairs();
     // Whether results computed here may be stored. A failed flush leaves
     // overlapping writes invisible to the reader.
     let mut store_results = use_cache;
@@ -199,7 +200,7 @@ pub fn query(
         }
         let period = (interval.start().to_owned(), interval.end().to_owned());
         if use_cache && state.query_cache.cacheable(period) {
-            let key = CacheKey::new(&query_code, period);
+            let key = CacheKey::new(&query_code, period).after_repairs(repairs);
             if let Some(cached) = state.query_cache.get(&key) {
                 bodies.push(cached);
                 continue;

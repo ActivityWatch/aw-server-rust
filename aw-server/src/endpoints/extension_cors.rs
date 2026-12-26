@@ -1,10 +1,15 @@
-//! Endpoint scoping for the blanket `moz-extension://` CORS origin.
+//! Endpoint scoping for the blanket extension CORS origins.
 //!
 //! Firefox gives every install of every extension its own random origin, so
 //! there is no way to allowlist *only* `aw-watcher-web` up front — hence the
 //! `moz-extension://.*` wildcard in [`crate::endpoints::cors`]. The cost is
 //! that any installed extension can talk to the local API, with no host
 //! permission and therefore no install-time prompt naming ActivityWatch.
+//!
+//! Chrome extension IDs are stable, but the testing profile still allows any
+//! `chrome-extension://` origin (the same wildcard), so it gets the same
+//! scoping as Firefox. Without this, every installed Chrome extension has full
+//! read/write/delete access to a testing or debug server.
 //!
 //! This fairing narrows that blanket trust to the endpoints `aw-watcher-web`
 //! actually uses:
@@ -66,8 +71,8 @@ use crate::endpoints::HttpErrorJson;
 
 static FAIRING_ROUTE_BASE: &str = "/extension_cors_fairing";
 
-/// Scheme of the origins covered by the built-in wildcard.
-const EXTENSION_ORIGIN_SCHEME: &str = "moz-extension://";
+/// Schemes of the origins covered by the built-in extension wildcards.
+const EXTENSION_ORIGIN_SCHEMES: &[&str] = &["moz-extension://", "chrome-extension://"];
 
 /// CORS response headers to strip when an extension origin is out of scope.
 const CORS_HEADERS: &[&str] = &[
@@ -135,11 +140,13 @@ impl ExtensionCorsScope {
     }
 }
 
-/// Origins matched by the built-in `moz-extension://.*` wildcard.
+/// Origins matched by the built-in extension wildcards (`moz-extension://.*`
+/// and, in testing mode, `chrome-extension://.*`).
 fn is_extension_origin(origin: &str) -> bool {
-    origin
-        .to_ascii_lowercase()
-        .starts_with(EXTENSION_ORIGIN_SCHEME)
+    let origin = origin.to_ascii_lowercase();
+    EXTENSION_ORIGIN_SCHEMES
+        .iter()
+        .any(|scheme| origin.starts_with(scheme))
 }
 
 /// The method the browser will actually use: for a preflight that is the
@@ -270,6 +277,70 @@ mod tests {
 
     fn client() -> Client {
         Client::tracked(setup_testserver(vec![])).expect("valid instance")
+    }
+
+    /// The testing profile allows any `chrome-extension://` origin, so that
+    /// wildcard must get the same endpoint scoping as the Firefox one.
+    fn testing_client() -> Client {
+        let state = endpoints::ServerState::new(
+            aw_datastore::Datastore::new_in_memory(false),
+            endpoints::AssetResolver::new(None),
+            "test_id".to_string(),
+        );
+        let aw_config = AWConfig {
+            port: 5600,
+            testing: true,
+            ..Default::default()
+        };
+        Client::tracked(endpoints::build_rocket(state, aw_config)).expect("valid instance")
+    }
+
+    const CHROME_EXT_ORIGIN: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+
+    #[test]
+    fn test_chrome_extension_origin_blocked_from_export_in_testing() {
+        let client = testing_client();
+        let res = client
+            .get("/api/0/export")
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", CHROME_EXT_ORIGIN))
+            .dispatch();
+        assert_eq!(res.status(), Status::Forbidden);
+        assert_eq!(allow_origin(&res), None, "export readable by any extension");
+    }
+
+    #[test]
+    fn test_chrome_extension_watcher_endpoints_still_allowed_in_testing() {
+        let client = testing_client();
+        let res = client
+            .get("/api/0/info")
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", CHROME_EXT_ORIGIN))
+            .dispatch();
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(allow_origin(&res).as_deref(), Some(CHROME_EXT_ORIGIN));
+
+        let res = client
+            .post("/api/0/buckets/aw-watcher-web-chrome_testhost")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", CHROME_EXT_ORIGIN))
+            .body(r#"{"type":"web.tab.current","client":"aw-client-web","hostname":"testhost"}"#)
+            .dispatch();
+        assert_ne!(res.status(), Status::Forbidden, "ensureBucket blocked");
+
+        let res = client
+            .post("/api/0/buckets/aw-watcher-web-chrome_testhost/heartbeat?pulsetime=60")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", CHROME_EXT_ORIGIN))
+            .body(
+                r#"{"timestamp":"2026-07-28T09:00:00+00:00","duration":0,
+                    "data":{"url":"https://example.com","title":"Example","audible":false,
+                    "incognito":false,"tabCount":1}}"#,
+            )
+            .dispatch();
+        assert_eq!(res.status(), Status::Ok, "heartbeat blocked");
     }
 
     fn allow_origin(res: &rocket::local::blocking::LocalResponse) -> Option<String> {

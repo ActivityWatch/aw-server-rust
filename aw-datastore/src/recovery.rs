@@ -277,6 +277,7 @@ mod tests {
             enabled: true,
             force: false,
             db_path_override: Some(legacy.to_str().unwrap().into()),
+            ..Default::default()
         };
         {
             let ds = Datastore::new_with_legacy_import_opts(
@@ -322,6 +323,7 @@ mod tests {
             enabled: true,
             force: false,
             db_path_override: Some(legacy.to_str().unwrap().into()),
+            ..Default::default()
         };
         {
             let ds = Datastore::new_with_legacy_import_opts(
@@ -346,6 +348,80 @@ mod tests {
         let ds = Datastore::new_with_legacy_import_opts(target.to_str().unwrap().into(), opts);
         assert_eq!(ds.get_event_count("python", None, None).unwrap(), 1);
         assert_eq!(ds.get_key_value("windows_python_recovery").unwrap(), "done");
+    }
+
+    fn stored_value(path: &Path, key: &str) -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT value FROM key_value WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    /// A database with a pending recovery, and options to import `legacy`.
+    fn pending_recovery(target: &Path, legacy: &Path) -> crate::LegacyImportOptions {
+        populate(target, &[]);
+        Connection::open(target)
+            .unwrap()
+            .execute("INSERT INTO key_value(key, value, last_modified) VALUES ('windows_python_recovery', 'pending', 0)", [])
+            .unwrap();
+        crate::LegacyImportOptions {
+            enabled: true,
+            db_path_override: Some(legacy.to_str().unwrap().into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn recovery_that_keeps_failing_ends_after_the_attempt_limit() {
+        use crate::{Datastore, LEGACY_IMPORT_MAX_ATTEMPTS, LEGACY_IMPORT_STATE_KEY};
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target.db");
+        let legacy = root.path().join("legacy.db");
+        std::fs::write(&legacy, "not a database, but long enough to be read as one").unwrap();
+        let opts = pending_recovery(&target, &legacy);
+        for attempt in 1..=LEGACY_IMPORT_MAX_ATTEMPTS {
+            assert_eq!(stored_value(&target, "windows_python_recovery"), "pending");
+            let ds = Datastore::new_with_legacy_import_opts(
+                target.to_str().unwrap().into(),
+                opts.clone(),
+            );
+            // Answered only after the import: the datastore stays usable.
+            assert!(ds.get_buckets().unwrap().is_empty());
+            ds.close();
+            let expected = if attempt < LEGACY_IMPORT_MAX_ATTEMPTS {
+                format!("in_progress:{attempt}")
+            } else {
+                "failed".to_string()
+            };
+            assert_eq!(stored_value(&target, LEGACY_IMPORT_STATE_KEY), expected);
+        }
+        assert_eq!(stored_value(&target, "windows_python_recovery"), "failed");
+    }
+
+    #[test]
+    fn recovery_that_panics_is_not_retried_on_the_next_launch() {
+        use crate::{Datastore, LEGACY_IMPORT_STATE_KEY};
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target.db");
+        let legacy = root.path().join("legacy.db");
+        Connection::open(&legacy).unwrap().execute_batch("CREATE TABLE bucketmodel (key INTEGER PRIMARY KEY, id TEXT, type TEXT, client TEXT, hostname TEXT, created TEXT);
+            CREATE TABLE eventmodel (id INTEGER PRIMARY KEY, bucket_id INTEGER, timestamp TEXT, duration REAL, datastr TEXT);").unwrap();
+        let mut opts = pending_recovery(&target, &legacy);
+        opts.on_progress = Some(std::sync::Arc::new(|_| panic!("made to panic")));
+        {
+            let ds = Datastore::new_with_legacy_import_opts(
+                target.to_str().unwrap().into(),
+                opts.clone(),
+            );
+            assert!(ds.get_buckets().is_err());
+        }
+        assert_eq!(stored_value(&target, "windows_python_recovery"), "failed");
+        assert_eq!(stored_value(&target, LEGACY_IMPORT_STATE_KEY), "failed");
+        // The callback still panics, so this would fail if the import ran again.
+        let ds = Datastore::new_with_legacy_import_opts(target.to_str().unwrap().into(), opts);
+        assert!(ds.get_buckets().unwrap().is_empty());
     }
 
     #[test]

@@ -91,13 +91,18 @@ jobs:
         name: windows-disposable-profile-evidence
         path: ${{ runner.temp }}/windows-disposable-profile-evidence.json
         if-no-files-found: warn
+        retention-days: 7
     - name: Run tests
       run: cargo test --workspace --verbose
     - name: Run aw-sync v2 tests (sync-v2 feature)
       run: cargo test -p aw-sync --features sync-v2 v2 --verbose
     - name: Run aw-client CLI tests (cli feature)
       run: cargo test -p aw-client-rust --features cli --verbose
-    - uses: actions/upload-artifact@v7
+    # Only upload debug binaries on branch pushes (aw-webui's CI downloads
+    # binaries-Linux from master push runs); PR runs do not consume them.
+    # Keep default 90-day retention so aw-webui CI stays green across quiet periods.
+    - if: github.event_name == 'push'
+      uses: actions/upload-artifact@v7
       with:
         # TODO: These binaries are debug builds
         name: binaries-${{runner.os}}
@@ -127,10 +132,12 @@ jobs:
       run: |
         export ANDROID_NDK_HOME=   # needed because GitHub Actions sets it by default...
         make android
-    - uses: actions/upload-artifact@v7
+    - if: github.event_name == 'push'
+      uses: actions/upload-artifact@v7
       with:
         # TODO: These binaries are debug builds
         name: binaries-android
+        retention-days: 14
         path: |
           target/*/*/libaw_server.so
 

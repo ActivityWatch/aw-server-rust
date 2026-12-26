@@ -3,11 +3,17 @@ use aw_server::{config::AWConfig, endpoints};
 use rocket::http::{ContentType, Header, Status};
 use rocket::local::blocking::Client;
 use serde_json::{json, Value};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, MutexGuard, Once};
 
 /// Warnings logged by any test in this binary, so a test can check what the
 /// server said about the events it left out.
 static LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A failed assertion while the lock is held must not make every later warning
+/// in this binary panic too, so a poisoned lock is used as it is.
+fn logs() -> MutexGuard<'static, Vec<String>> {
+    LOGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 struct Capture;
 
@@ -16,7 +22,7 @@ impl log::Log for Capture {
         true
     }
     fn log(&self, record: &log::Record) {
-        LOGS.lock().unwrap().push(record.args().to_string());
+        logs().push(record.args().to_string());
     }
     fn flush(&self) {}
 }
@@ -175,7 +181,7 @@ fn import_leaves_out_negative_events_and_logs_how_many() {
     kept.sort();
     assert_eq!(kept, vec![1, 3], "{events}");
 
-    let logs = LOGS.lock().unwrap();
+    let logs = logs();
     assert!(
         logs.iter().any(|line| line
             == "Import left out 1 event(s) with a negative duration in bucket \"three-events\""),

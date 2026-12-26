@@ -614,6 +614,25 @@ mod tests {
     }
 
     #[test]
+    fn test_is_loopback_url() {
+        for (host, local) in [
+            ("127.0.0.1", true),
+            ("127.0.0.2", true),
+            ("[::1]", true),
+            ("localhost", true),
+            ("LOCALHOST.", true),
+            ("aw.localhost", true),
+            ("notlocalhost", false),
+            ("localhost.example", false),
+            ("192.168.1.2", false),
+            ("[2001:db8::1]", false),
+        ] {
+            let url = reqwest::Url::parse(&format!("http://{host}:5600")).unwrap();
+            assert_eq!(super::is_loopback_url(&url), local, "{host}");
+        }
+    }
+
+    #[test]
     fn test_answer_once_skips_silent_connections() {
         // Connections that never send anything (like attempts abandoned mid-handshake on
         // Windows) must not delay the mock from answering the next one, however many are

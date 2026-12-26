@@ -121,6 +121,11 @@ pub fn setting_set(
         }
     };
 
+    if setting_key == "settings.privacy_filters" {
+        aw_datastore::validate_privacy_filters(&value_str)
+            .map_err(|e| HttpErrorJson::new(Status::BadRequest, e))?;
+    }
+
     let datastore = &state.datastore;
     let result = datastore.set_key_value(&setting_key, &value_str);
 

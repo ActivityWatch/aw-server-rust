@@ -451,6 +451,27 @@ impl DatastoreWorker {
         }
     }
 
+    /// Load the stored filters at startup. There is no previous engine to keep
+    /// here, so an invalid rule must not take the valid ones down with it.
+    fn load_privacy_engine(&mut self, ds: &DatastoreInstance, conn: &Connection) {
+        match ds.get_key_value(conn, PRIVACY_FILTERS_KEY) {
+            Ok(json_str) => match PrivacyFilterEngine::from_json_skipping_invalid(&json_str) {
+                Ok((engine, errors)) => {
+                    // Read workers load the same setting; report it once.
+                    if !self.reader {
+                        for e in errors {
+                            error!("{e}. It is NOT applied.");
+                        }
+                    }
+                    self.privacy_engine = engine;
+                }
+                Err(e) => error!("{e}. No privacy filters are applied."),
+            },
+            Err(DatastoreError::NoSuchKey(_)) => {}
+            Err(e) => warn!("Failed to load privacy_filters setting: {e:?}"),
+        }
+    }
+
     fn work_loop(&mut self, method: DatastoreMethod) {
         let read_only = matches!(
             &method,
@@ -537,7 +558,7 @@ impl DatastoreWorker {
         // Load persisted privacy filters before serving inserts. The engine
         // starts empty; without this, rules saved in a previous process sit
         // unused until something happens to send RefreshPrivacyFilter.
-        self.reload_privacy_engine(&ds, &conn);
+        self.load_privacy_engine(&ds, &conn);
 
         // A durable migration request survives a process dying between path
         // resolution and actual Python import (including embedded/Tauri startup).

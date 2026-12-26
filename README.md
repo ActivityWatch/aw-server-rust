@@ -68,9 +68,10 @@ Notes:
 
  - The server binds to `127.0.0.1` by default, which is unreachable from outside
    the container. Pass `--host 0.0.0.0` (as above) to make it reachable.
- - Reach it as `http://localhost:5600` or by IP. A `Host` header that is a DNS
-   name is rejected; to serve the container under a hostname (reverse proxy),
-   list that hostname in `hostnames` in the config file.
+ - Reach it as `http://localhost:5600`, by IP or by name. Names are served, but
+   a web page you visit can then use DNS rebinding to read your data. To turn
+   the Host check on, list the names the server is reached by in `hostnames` in
+   the config file; any other name is then rejected.
  - The server runs as the unprivileged user `aw` (uid/gid `10001`). When using a
    bind mount instead of a named volume, the host directory must be writable by
    that uid (`sudo chown -R 10001:10001 <dir>`).
@@ -106,8 +107,9 @@ Available options:
 #cors_regex = ["chrome-extension://yourextensionidhere"]
 
 # Hostnames accepted in the Host header, in addition to IP literals and
-# localhost. Only needed when the server is reached by name (reverse proxy,
-# container DNS). Host headers that are DNS names are rejected otherwise.
+# localhost. When set on a server that is not bound to a loopback address, Host
+# headers that are any other DNS name are rejected (protects against DNS
+# rebinding). When unset, such a server accepts every Host (a warning is logged).
 #hostnames = ["aw.example.com"]
 ```
 

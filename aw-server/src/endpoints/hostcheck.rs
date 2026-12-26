@@ -5,11 +5,14 @@
 //! If the Host header is not valid, the request will be rerouted to a
 //! BadRequest
 //!
-//! The check runs for every bind, not just loopback ones: a request is only
-//! served when the Host header is an IP literal, `localhost`, or a hostname the
-//! user listed in the root-level `hostnames` config key. A name that resolves to the server is
-//! exactly what a rebinding page controls, so names are not accepted by default.
+//! The check runs on a loopback bind, and on any other bind once the user has
+//! set the root-level `hostnames` config key. A request is then only served
+//! when the Host header is an IP literal, `localhost`, or a listed hostname. A
+//! name that resolves to the server is exactly what a rebinding page controls.
 //! A server bound to a loopback address additionally rejects non-loopback IPs.
+//!
+//! A non-loopback bind with no `hostnames` serves every Host as before (people
+//! reach a container or home server by name), and logs a warning at startup.
 //!
 //! [1]: https://github.com/ActivityWatch/activitywatch/security/advisories/GHSA-v9fg-6g9j-h4x4
 use rocket::fairing::Fairing;
@@ -33,6 +36,9 @@ pub struct HostCheck {
     /// The bound address, accepted as a Host in addition to the loopback names
     /// (a server bound to 127.0.0.2 is reached as http://127.0.0.2:5600).
     bound_host: Option<IpAddr>,
+    /// Whether Host headers are checked at all: a loopback bind always does, any
+    /// other bind only when `hostnames` is set.
+    validate: bool,
     /// Hostnames the user explicitly allowed in the root-level `hostnames`
     /// config key, lowercased.
     allowed_hostnames: Vec<String>,
@@ -51,21 +57,19 @@ impl HostCheck {
             .map(|hostname| hostname.to_ascii_lowercase())
             .collect();
 
-        // A non-loopback bind now rejects DNS-name Host headers. Setups that
-        // reached the server by name (container DNS, reverse proxy) need the
-        // new `hostnames` key, so say so at startup instead of failing every
-        // request with a bare 400.
-        if !loopback_bind && allowed_hostnames.is_empty() {
+        let validate = loopback_bind || !allowed_hostnames.is_empty();
+        if !validate {
             warn!(
                 "Server bound to {} (not loopback) with no `hostnames` configured: \
-                 requests whose Host header is a DNS name will be rejected. \
-                 If the server is reached by name, add that name to the root-level \
-                 `hostnames` config key.",
+                 Host header validation is turned off, which exposes the server to \
+                 DNS rebinding. List the names it is reached by in the root-level \
+                 `hostnames` config key to turn it on.",
                 config.address
             );
         }
 
         HostCheck {
+            validate,
             loopback_bind,
             bound_host: config
                 .address
@@ -190,10 +194,17 @@ impl Fairing for HostCheck {
     }
 
     async fn on_ignite(&self, rocket: Rocket<rocket::Build>) -> rocket::fairing::Result {
-        Ok(rocket.mount(FAIRING_ROUTE_BASE, vec![fairing_route()]))
+        match self.validate {
+            true => Ok(rocket.mount(FAIRING_ROUTE_BASE, vec![fairing_route()])),
+            false => Ok(rocket),
+        }
     }
 
     async fn on_request(&self, request: &mut Request<'_>, _: &mut Data<'_>) {
+        if !self.validate {
+            return;
+        }
+
         // Fetch header
         let hostheader_opt = request.headers().get_one("host");
         if hostheader_opt.is_none() {
@@ -245,12 +256,55 @@ mod tests {
         endpoints::build_rocket(state, aw_config)
     }
 
-    /// A non-loopback bind still rejects requests without a Host header, and
-    /// rejects a Host that is a DNS name (the only thing a rebinding page can
-    /// serve under).
+    fn setup_public_server_with_hostnames(hostnames: Vec<String>) -> Rocket<rocket::Build> {
+        let state = endpoints::ServerState::new(
+            aw_datastore::Datastore::new_in_memory(false),
+            endpoints::AssetResolver::new(None),
+            "test_id".to_string(),
+        );
+        let aw_config = AWConfig {
+            address: "0.0.0.0".to_string(),
+            hostnames,
+            ..AWConfig::default()
+        };
+        endpoints::build_rocket(state, aw_config)
+    }
+
+    /// A non-loopback bind with no `hostnames` set keeps serving every Host, as
+    /// before: a server reached by name (Docker, a home server) must not lose
+    /// its recording on update. Validation turns on only with `hostnames`.
     #[test]
-    fn test_public_address_rejects_missing_or_named_host() {
+    fn test_public_address_without_hostnames_serves_any_host() {
         let server = setup_testserver("0.0.0.0".to_string());
+        let client = rocket::local::blocking::Client::tracked(server).expect("valid instance");
+
+        let res = client
+            .get("/api/0/info")
+            .header(ContentType::JSON)
+            .dispatch();
+        assert_eq!(res.status(), Status::Ok, "missing Host rejected");
+
+        for host in [
+            "aw.example.com:5600",
+            "my-nas:5600",
+            "rebind.attacker.example",
+            "192.168.0.10:5600",
+            "localhost:5600",
+        ] {
+            let res = client
+                .get("/api/0/info")
+                .header(Header::new("Host", host))
+                .dispatch();
+            assert_eq!(res.status(), Status::Ok, "Host {host} rejected");
+        }
+    }
+
+    /// With `hostnames` set on a non-loopback bind, a DNS name that is not
+    /// listed (the only thing a rebinding page can serve under) and a missing
+    /// Host are refused, and the body names the host and the config key.
+    #[test]
+    fn test_public_address_with_hostnames_rejects_other_names() {
+        let server = setup_public_server_with_hostnames(vec!["aw.example.com".to_string()]);
         let client = rocket::local::blocking::Client::tracked(server).expect("valid instance");
 
         let res = client
@@ -259,43 +313,28 @@ mod tests {
             .dispatch();
         assert_eq!(res.status(), Status::BadRequest, "missing Host accepted");
 
-        for host in [
-            "rebind.attacker.example:5600",
-            "rebind.attacker.example",
-            "aw.example.com:5600",
-        ] {
+        for host in ["rebind.attacker.example:5600", "rebind.attacker.example"] {
             let res = client
                 .get("/api/0/info")
                 .header(Header::new("Host", host))
                 .dispatch();
             assert_eq!(res.status(), Status::BadRequest, "Host {host} accepted");
         }
-    }
-
-    /// A setup that reached the server by name (container DNS, reverse proxy)
-    /// now gets a 400. The body has to name the offending host and the config
-    /// key that allows it, otherwise the breakage is undiagnosable from the
-    /// response alone.
-    #[test]
-    fn test_rejection_message_names_the_host_and_the_fix() {
-        let server = setup_testserver("0.0.0.0".to_string());
-        let client = rocket::local::blocking::Client::tracked(server).expect("valid instance");
 
         let res = client
             .get("/api/0/info")
-            .header(Header::new("Host", "aw.example.com:5600"))
+            .header(Header::new("Host", "other.example.com:5600"))
             .dispatch();
         assert_eq!(res.status(), Status::BadRequest);
         let body = res.into_string().unwrap_or_default();
-        assert!(body.contains("aw.example.com:5600"), "body: {body}");
+        assert!(body.contains("other.example.com:5600"), "body: {body}");
         assert!(body.contains("hostnames"), "body: {body}");
     }
 
-    /// Legitimate clients of a non-loopback bind are unaffected: they use an IP
-    /// literal or localhost.
+    /// With `hostnames` set, IP literals and localhost are still served.
     #[test]
-    fn test_public_address_accepts_ip_literals() {
-        let server = setup_testserver("0.0.0.0".to_string());
+    fn test_public_address_with_hostnames_accepts_ip_literals() {
+        let server = setup_public_server_with_hostnames(vec!["aw.example.com".to_string()]);
         let client = rocket::local::blocking::Client::tracked(server).expect("valid instance");
 
         for host in [

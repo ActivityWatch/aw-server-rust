@@ -1002,6 +1002,22 @@ fn start_cohort(timestamp: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(timestamp.timestamp_millis()).unwrap()
 }
 
+/// A destination that floors starts (Python) stores a source row with its start cut to the
+/// millisecond. That is the same row: rewriting it would only be floored again, on every pass.
+fn same_row_as_stored(src: &Event, dst: &Event) -> bool {
+    dst == src
+        || (dst.timestamp == start_cohort(src.timestamp)
+            && dst.duration == src.duration
+            && dst.data == src.data)
+}
+
+/// Position of the destination row that is `src`, preferring one that is exactly equal.
+fn position_of_stored(dsts: &[Event], src: &Event) -> Option<usize> {
+    dsts.iter()
+        .position(|dst| dst == src)
+        .or_else(|| dsts.iter().position(|dst| same_row_as_stored(src, dst)))
+}
+
 /// Recognize a retained tail from an intentional partial first import.
 fn is_partial_import(src: &Event, dst: &Event) -> bool {
     // Python may floor the original cut and round its retained duration.
@@ -1182,7 +1198,7 @@ fn reconcile_updated_events(
         };
         let mut remaining = Vec::new();
         for src in srcs.drain(..) {
-            if let Some(idx) = dsts.iter().position(|dst| dst == &src) {
+            if let Some(idx) = position_of_stored(dsts, &src) {
                 dsts.remove(idx);
                 reconciled.source_ids.insert(
                     src.id
@@ -1282,15 +1298,16 @@ fn reconcile_updated_events(
                 .id
                 .ok_or("Cannot reconcile a source event without an ID")?;
             reconciled.source_ids.insert(id);
-            if let Some(idx) = dsts.iter().position(|dst| dst == &src) {
+            if let Some(idx) = position_of_stored(&dsts, &src) {
                 dsts.remove(idx);
             } else {
                 unmatched.push(src);
             }
         }
-        // Non-exact matches are always rewritten with the original source
+        // Other non-exact matches are rewritten with the original source
         // timestamp. A floored destination may be Python, but it may also be a
         // native row whose start was edited: never infer a storage capability.
+        // A row whose only difference is that floor counted as equal above.
         let mut replacements = Vec::new();
         let mut title_edits = Vec::new();
         // Match payloads across the whole group before title edits: A/10, B/20
@@ -2295,6 +2312,69 @@ mod interrupted_sync_tests {
         assert!(
             partial_passes >= 3,
             "the passes were not interrupted halfway"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_checkpoint_is_ignored_not_fatal() {
+        // A newer aw-sync's checkpoint, or a damaged setting, must not stop the bucket.
+        let unreadable = [
+            serde_json::json!({"version": 1, "from_the_future": true}),
+            serde_json::json!({"version": 2, "source_id": "bucket-0"}),
+            serde_json::json!("garbage"),
+        ];
+        for value in unreadable {
+            let (src, _) = source();
+            let dest = Datastore::new_in_memory(false);
+            sync_datastores(&src, &dest, false, None, &SyncSpec::default()).unwrap();
+            let key = checkpoint::key(&AccessMethod::get_bucket(&dest, SYNCED).unwrap());
+            AccessMethod::set_sync_state(&dest, &key, &value).unwrap();
+
+            let more = event(Utc::now() - Duration::minutes(5), 8, "late");
+            src.insert_events("bucket-0", &[more]).unwrap();
+            src.force_commit().unwrap();
+            sync_datastores(&src, &dest, false, None, &SyncSpec::default())
+                .unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert_eq!(events(&dest, SYNCED), events(&src, "bucket-0"), "{value}");
+            assert!(
+                AccessMethod::get_sync_state(&dest, &key).unwrap().is_null(),
+                "{value}: the first write of the pass replaces the setting"
+            );
+        }
+    }
+
+    #[test]
+    fn later_passes_write_nothing_to_a_destination_that_floors_starts() {
+        // Python stores `.345ms` starts as `.000ms`. A row stored that way is the
+        // source row, so an idle pass has nothing to rewrite.
+        let ds = Datastore::new_in_memory(false);
+        let bucket: Bucket = serde_json::from_value(serde_json::json!({
+            "id": "bucket-0", "type": "test", "hostname": "device-0", "client": "test"
+        }))
+        .unwrap();
+        ds.create_bucket(&bucket).unwrap();
+        let first = start_cohort(Utc::now() - Duration::hours(1)) + Duration::microseconds(345);
+        let all: Vec<Event> = (0..50)
+            .map(|i| event(first + Duration::seconds(i * 10), 8, &format!("e{i}")))
+            .collect();
+        ds.insert_events("bucket-0", &all).unwrap();
+        ds.force_commit().unwrap();
+        let floored: Vec<_> = all.iter().map(|e| start_cohort(e.timestamp)).collect();
+
+        let dest = Datastore::new_in_memory(false);
+        let mut proxy = Proxy::new(&dest);
+        proxy.floors_starts = true;
+        let mut writes = Vec::new();
+        for _ in 0..4 {
+            sync_datastores(&ds, &proxy, false, None, &SyncSpec::default()).unwrap();
+            writes.push(proxy.writes.get());
+        }
+        assert_eq!(times(&dest, SYNCED), floored);
+        assert!(writes[0] > 0, "the first pass copied nothing");
+        assert_eq!(
+            writes,
+            vec![writes[0]; 4],
+            "later passes wrote rows that were already there"
         );
     }
 

@@ -840,17 +840,30 @@ fn python_submillisecond_cohort_larger_than_page_keeps_every_occurrence() {
     }
 }
 
-/// A floored-looking row does not establish that the destination is Python.
-/// A native source can move its start within the millisecond without changing
-/// its payload or duration. Always preserve that edit's original timestamp.
+/// A destination row at the millisecond below the source start is the source row: Python
+/// stores every such row that way, and rewriting it would write the whole window again on every
+/// pass. The cost is that a native source start moved by less than a millisecond, with nothing
+/// else changed, is not copied. Every other edit (payload, duration, start by a millisecond or
+/// more) still is.
 #[test]
-fn native_start_edit_within_millisecond_is_not_mistaken_for_python_flooring() {
+fn native_start_edit_within_millisecond_is_not_copied_but_other_edits_are() {
     let (source, _, timestamp) = setup();
     let dest = Datastore::new_in_memory(false);
     write(&source, &[event(timestamp, Duration::seconds(10), "same")]);
     sync_with(&source, &dest, &SyncSpec::default()).unwrap();
-    let mut edited = source.get_events(SOURCE, None, None, None).unwrap()[0].clone();
-    edited.timestamp += Duration::microseconds(345);
+    let original = source.get_events(SOURCE, None, None, None).unwrap()[0].clone();
+    let mut moved = original.clone();
+    moved.timestamp += Duration::microseconds(345);
+    write(&source, std::slice::from_ref(&moved));
+    for _ in 0..3 {
+        sync_with(&source, &dest, &SyncSpec::default()).unwrap();
+        assert_multiset(
+            dest.get_events(DEST, None, None, None).unwrap(),
+            std::slice::from_ref(&original),
+        );
+    }
+    let mut edited = moved.clone();
+    edited.data = serde_json::from_value(serde_json::json!({"label": "edited"})).unwrap();
     write(&source, std::slice::from_ref(&edited));
     for _ in 0..3 {
         sync_with(&source, &dest, &SyncSpec::default()).unwrap();

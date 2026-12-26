@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use aw_datastore::DatastoreError;
 use aw_models::{Bucket, Event};
 use chrono::{DateTime, Utc};
+use log::warn;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -66,13 +67,22 @@ impl Checkpoint {
         if value.is_null() {
             return Ok(None);
         }
-        let state: Self =
-            serde_json::from_value(value).map_err(|e| format!("Invalid sync checkpoint: {e}"))?;
+        // A value this build cannot read (written by a newer aw-sync, edited by hand or
+        // damaged) must not stop the bucket for good: the pass starts from the destination's
+        // newest event instead, and overwrites it on its first write.
+        let state: Self = match serde_json::from_value(value) {
+            Ok(state) => state,
+            Err(e) => {
+                warn!("Ignoring unreadable sync checkpoint {key}: {e}");
+                return Ok(None);
+            }
+        };
         if state.version != 1 {
-            return Err(format!(
-                "Unsupported sync checkpoint version {}",
+            warn!(
+                "Ignoring sync checkpoint {key} of unsupported version {}",
                 state.version
-            ));
+            );
+            return Ok(None);
         }
         // A re-created source or destination bucket starts a new import.
         if state.source_id != source.id

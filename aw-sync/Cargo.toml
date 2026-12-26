@@ -33,7 +33,7 @@ rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 
 # sync-v2 dependencies (optional)
 zstd = { version = "0.14", optional = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = { version = "0.11", optional = true }
 
 aw-server = { path = "../aw-server" }
 aw-models = { path = "../aw-models" }
@@ -46,6 +46,9 @@ openssl = { version = "0.10.80", features = ["vendored"] }  # https://github.com
 [target.'cfg(target_os="android")'.dependencies]
 jni = { version = "0.21", default-features = false }
 android_logger = "0.13"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }

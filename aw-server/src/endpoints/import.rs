@@ -5,6 +5,8 @@ use rocket::State;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use chrono::Duration;
+
 use aw_models::{BucketsExport, Event};
 
 use aw_datastore::{validate_event_times, Datastore, DatastoreError};
@@ -64,6 +66,20 @@ fn import(datastore: &Datastore, import: BucketsExport) -> Result<(), HttpErrorJ
             .take()
             .map(|e| e.take_inner())
             .unwrap_or_default();
+        // An event with a negative duration is not a valid time span and corrupts
+        // totals (#602, #239). POST /events refuses it, but refusing a whole backup
+        // over one such event would leave the user with nothing, so leave it out.
+        // This has to happen before the ids are saved, which are matched by position.
+        let before = events.len();
+        events.retain(|event| event.duration >= Duration::zero());
+        let skipped = before - events.len();
+        if skipped > 0 {
+            // Debug-format the client-supplied ID so it cannot inject newlines.
+            warn!(
+                "Import left out {skipped} event(s) with a negative duration in bucket {:?}",
+                bucket.id
+            );
+        }
         let original_ids: Vec<Option<i64>> = events.iter().map(|e| e.id).collect();
         for event in &mut events {
             event.id = None;

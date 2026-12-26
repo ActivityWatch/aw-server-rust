@@ -277,6 +277,7 @@ mod tests {
             enabled: true,
             force: false,
             db_path_override: Some(legacy.to_str().unwrap().into()),
+            ..Default::default()
         };
         {
             let ds = Datastore::new_with_legacy_import_opts(
@@ -322,6 +323,7 @@ mod tests {
             enabled: true,
             force: false,
             db_path_override: Some(legacy.to_str().unwrap().into()),
+            ..Default::default()
         };
         {
             let ds = Datastore::new_with_legacy_import_opts(

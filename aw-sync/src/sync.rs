@@ -1098,11 +1098,12 @@ fn pull_from_remotes(
         attempted += 1;
         let identity = cursor_ds.map(|_| source_cursor_identity(db)).transpose();
         let result = identity.and_then(|identity| {
-            sync_datastores_with_cursor(
+            sync_buckets(
                 *ds_from,
                 dest,
                 false,
                 None,
+                Some(&db.device_id),
                 sync_spec,
                 cursor_ds,
                 identity.as_deref(),
@@ -1195,7 +1196,19 @@ fn get_or_create_sync_bucket(
     bucket_from: &Bucket,
     ds_to: &dyn AccessMethod,
     is_push: bool,
+    origin_did: Option<&str>,
 ) -> Result<Bucket, String> {
+    // A found bucket belongs to another device if it is stamped with a different origin
+    // device ID. Then this device gets a bucket of its own (see the end of this function).
+    let mut taken = false;
+    let mut reusable = |bucket: Bucket| -> Option<Bucket> {
+        if is_other_device(&bucket, origin_did) {
+            taken = true;
+            None
+        } else {
+            Some(bucket)
+        }
+    };
     // On pull/import: derive the origin from $aw.sync.origin metadata (preferred) or the
     // hostname (legacy fallback for buckets that predate the metadata field).  On push-staging
     // the bucket keeps its original ID and we do NOT stamp $aw.sync.origin — staging copies
@@ -1230,7 +1243,11 @@ fn get_or_create_sync_bucket(
     // `…-synced-from-POCO F8 Ultra`) or a case-only fork (`…-synced-from-PIXEL8`).
     // Keep using that ID to avoid a full re-import (ActivityWatch/activitywatch#1373).
     match ds_to.get_bucket(new_id.as_str()) {
-        Ok(bucket) => return Ok(bucket),
+        Ok(bucket) => {
+            if let Some(bucket) = reusable(bucket) {
+                return Ok(bucket);
+            }
+        }
         Err(DatastoreError::NoSuchBucket(_)) => {}
         Err(e) => return Err(format!("Failed to get bucket '{new_id}': {e:?}")),
     }
@@ -1276,7 +1293,11 @@ fn get_or_create_sync_bucket(
     }
     if sanitized_id != new_id {
         match ds_to.get_bucket(sanitized_id.as_str()) {
-            Ok(bucket) => return Ok(bucket),
+            Ok(bucket) => {
+                if let Some(bucket) = reusable(bucket) {
+                    return Ok(bucket);
+                }
+            }
             Err(DatastoreError::NoSuchBucket(_)) => {}
             Err(e) => return Err(format!("Failed to get bucket '{sanitized_id}': {e:?}")),
         }
@@ -1319,6 +1340,11 @@ fn get_or_create_sync_bucket(
                     .map(|s| sanitize_hostname(s) == target_sanitized)
                     .unwrap_or(false)
             })
+            .filter(|b| {
+                let other = is_other_device(b, origin_did);
+                taken |= other;
+                !other
+            })
             .collect();
         match candidates.len() {
             0 => {} // fall through to create a new bucket
@@ -1344,7 +1370,34 @@ fn get_or_create_sync_bucket(
         }
     }
 
-    let (final_id, final_hostname) = (sanitized_id, sanitized_hostname);
+    // Another device already has the destination bucket: its name sanitizes to the same string
+    // (`Galaxy Маши` and `Galaxy Пети` are both `galaxy`, ActivityWatch/aw-server-rust#875 item
+    // 17). Give this device a bucket of its own, named after its device ID, instead of merging
+    // the two histories. Later passes find it by that name.
+    let final_id = match (taken, origin_did) {
+        (true, Some(did)) => {
+            let own_id = format!("{sanitized_id}-{}", did_suffix(did));
+            match ds_to.get_bucket(own_id.as_str()) {
+                Ok(bucket) if !is_other_device(&bucket, origin_did) => return Ok(bucket),
+                Ok(_) => {
+                    return Err(format!(
+                        "Cannot resolve destination for '{}': '{own_id}' belongs to another \
+                         device",
+                        bucket_from.id
+                    ))
+                }
+                Err(DatastoreError::NoSuchBucket(_)) => {}
+                Err(e) => return Err(format!("Failed to get bucket '{own_id}': {e:?}")),
+            }
+            info!(
+                "   + '{sanitized_id}' belongs to another device, syncing '{}' into '{own_id}'",
+                bucket_from.id
+            );
+            own_id
+        }
+        _ => sanitized_id,
+    };
+    let final_hostname = sanitized_hostname;
 
     let mut bucket_new = bucket_from.clone();
     bucket_new.id = final_id.clone();
@@ -1355,11 +1408,19 @@ fn get_or_create_sync_bucket(
         bucket_new
             .data
             .insert("$aw.sync.origin".to_string(), serde_json::json!(origin));
+        match origin_did {
+            Some(did) => bucket_new
+                .data
+                .insert(ORIGIN_DEVICE_ID_KEY.to_string(), serde_json::json!(did)),
+            // Never carry another device's stamp over from the source bucket.
+            None => bucket_new.data.remove(ORIGIN_DEVICE_ID_KEY),
+        };
     } else {
         // Push path: strip any stale $aw.sync.origin that bucket_from may carry
         // (e.g. if it was previously imported by a pull).  Staging copies must
         // never look like synced-from-remote buckets.
         bucket_new.data.remove("$aw.sync.origin");
+        bucket_new.data.remove(ORIGIN_DEVICE_ID_KEY);
     }
     ds_to
         .create_bucket(&bucket_new)
@@ -1367,6 +1428,35 @@ fn get_or_create_sync_bucket(
     ds_to
         .get_bucket(final_id.as_str())
         .map_err(|e| format!("Failed to read back bucket '{final_id}': {e:?}"))
+}
+
+/// Bucket metadata naming the device a pulled bucket was synced from. It tells apart devices whose
+/// hostnames sanitize to the same string, which `$aw.sync.origin` cannot.
+const ORIGIN_DEVICE_ID_KEY: &str = "$aw.sync.origin_device_id";
+
+/// Whether `bucket` was pulled from a device other than `origin_did`. A bucket without the stamp
+/// (created before it existed, or by `sync_datastores` without a device ID) belongs to nobody in
+/// particular and is reused as before.
+fn is_other_device(bucket: &Bucket, origin_did: Option<&str>) -> bool {
+    match (origin_did, bucket.data.get(ORIGIN_DEVICE_ID_KEY)) {
+        (Some(did), Some(stamped)) => stamped.as_str() != Some(did),
+        _ => false,
+    }
+}
+
+/// The part of a device ID used to name its own bucket on a collision: the first 8 characters
+/// that are legal in a bucket ID.
+fn did_suffix(did: &str) -> String {
+    let suffix: String = did
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    if suffix.is_empty() {
+        "device".to_string()
+    } else {
+        suffix.to_lowercase()
+    }
 }
 
 /// Number of events fetched per page in the chunked-fetch loop in `sync_one`.
@@ -1433,6 +1523,32 @@ pub fn sync_datastores(
     sync_datastores_with_cursor(ds_from, ds_to, is_push, src_did, sync_spec, None, None)
 }
 
+/// Pulls the buckets of the peer with device ID `peer_did` into `ds_to`.
+///
+/// Like `sync_datastores` on pull, but the destination buckets are stamped with `peer_did`, so
+/// two devices whose names sanitize to the same string get a bucket each instead of one shared
+/// bucket (ActivityWatch/aw-server-rust#875 item 17).
+// The aw-sync binary compiles this module itself and pulls through `sync_buckets`; the
+// function is the library's public entry point.
+#[allow(dead_code)]
+pub fn sync_from_peer(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    peer_did: &str,
+    sync_spec: &SyncSpec,
+) -> Result<Vec<BucketReport>, String> {
+    sync_buckets(
+        ds_from,
+        ds_to,
+        false,
+        None,
+        Some(peer_did),
+        sync_spec,
+        None,
+        None,
+    )
+}
+
 /// Core bucket-sync loop used by both `sync_datastores` (no cursor state) and
 /// cursor-aware internal callers.  When `cursor_ds` and `src_device_id` are both
 /// provided and the source supports rowid queries, each bucket's sync resumes
@@ -1443,6 +1559,31 @@ fn sync_datastores_with_cursor(
     ds_to: &dyn AccessMethod,
     is_push: bool,
     src_did: Option<&str>,
+    sync_spec: &SyncSpec,
+    cursor_ds: Option<&Datastore>,
+    src_device_id: Option<&str>,
+) -> Result<Vec<BucketReport>, String> {
+    sync_buckets(
+        ds_from,
+        ds_to,
+        is_push,
+        src_did,
+        None,
+        sync_spec,
+        cursor_ds,
+        src_device_id,
+    )
+}
+
+/// `sync_datastores_with_cursor` plus `origin_did`: the device ID that stamps pulled buckets, so
+/// devices whose names sanitize alike keep separate buckets (see `sync_from_peer`).
+#[allow(clippy::too_many_arguments)]
+fn sync_buckets(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    is_push: bool,
+    src_did: Option<&str>,
+    origin_did: Option<&str>,
     sync_spec: &SyncSpec,
     cursor_ds: Option<&Datastore>,
     src_device_id: Option<&str>,
@@ -1514,7 +1655,7 @@ fn sync_datastores_with_cursor(
     for bucket_from in buckets_from {
         attempted += 1;
         let bucket_id = bucket_from.id.clone();
-        let bucket_to = match get_or_create_sync_bucket(&bucket_from, ds_to, is_push) {
+        let bucket_to = match get_or_create_sync_bucket(&bucket_from, ds_to, is_push, origin_did) {
             Ok(b) => b,
             Err(e) => {
                 warn!(" ! Skipping bucket '{}': {}", bucket_id, e);

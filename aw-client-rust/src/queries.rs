@@ -159,8 +159,23 @@ fn serialize_classes(classes: &[ClassRule]) -> String {
         let mut spec_parts = Vec::new();
         spec_parts.push(format!("\"type\": \"{}\"", category_spec.spec_type));
 
-        // Only include regex for non-"none" types; escape only double quotes (see above)
-        if category_spec.spec_type != "none" {
+        // Only include patterns for non-"none" types; escape only double quotes (see above)
+        if let (true, Some(fields)) = (category_spec.spec_type != "none", &category_spec.fields) {
+            let patterns: Vec<String> = fields
+                .iter()
+                .map(|(field, pattern)| {
+                    format!(
+                        "\"{}\": \"{}\"",
+                        escape_doublequote(field),
+                        escape_doublequote(pattern)
+                    )
+                })
+                .collect();
+            // The empty regex is for servers that don't know `fields`: they match
+            // nothing for it, and fail the whole query if it is missing.
+            spec_parts.push("\"regex\": \"\"".to_string());
+            spec_parts.push(format!("\"fields\": {{{}}}", patterns.join(", ")));
+        } else if category_spec.spec_type != "none" {
             spec_parts.push(format!(
                 "\"regex\": \"{}\"",
                 escape_doublequote(&category_spec.regex)
@@ -451,6 +466,7 @@ mod tests {
                         spec_type: "regex".to_string(),
                         regex: r#"say "hi""#.to_string(),
                         ignore_case: false,
+                        fields: None,
                     },
                 )],
                 filter_classes: vec![],
@@ -520,6 +536,7 @@ mod tests {
                     spec_type: "regex".to_string(),
                     regex: "Google Docs".to_string(),
                     ignore_case: false,
+                    fields: None,
                 },
             ),
             (
@@ -528,6 +545,7 @@ mod tests {
                     spec_type: "regex".to_string(),
                     regex: "GitHub|vim".to_string(),
                     ignore_case: true,
+                    fields: None,
                 },
             ),
         ];
@@ -542,6 +560,19 @@ mod tests {
         assert!(serialized.contains("\"type\": \"regex\""));
         assert!(serialized.contains("\"ignore_case\": false"));
         assert!(serialized.contains("\"ignore_case\": true"));
+    }
+
+    #[test]
+    fn test_classes_serialization_with_fields() {
+        // A pattern per field, and no regex of its own.
+        let classes = crate::classes::classes_from_settings_json(&serde_json::json!([{
+            "name": ["Remote"],
+            "rule": {"type": "regex", "fields": {"app": "mstsc\\.exe", "title": "say \"hi\""}}
+        }]));
+        assert_eq!(
+            serialize_classes(&classes),
+            r#"[[["Remote"], {"type": "regex", "regex": "", "fields": {"app": "mstsc\.exe", "title": "say \"hi\""}, "ignore_case": false}]]"#
+        );
     }
 
     #[test]
@@ -575,6 +606,7 @@ mod tests {
                 spec_type: "regex".to_string(),
                 regex: "test".to_string(),
                 ignore_case: false,
+                fields: None,
             },
         )];
 

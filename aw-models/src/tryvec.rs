@@ -123,12 +123,23 @@ where
         M: SeqAccess<'de>,
     {
         let mut vec = Vec::new();
+        let mut last_error: Option<String> = None;
 
         loop {
             let res = match access.next_element() {
                 Ok(val) => val,
                 Err(err) => {
-                    println!("Failed to parse event because '{err}', the event will be discarded");
+                    // The message holds the position. The same one twice means that the
+                    // parser is stuck, e.g. at the end of a truncated file, and would
+                    // return this error forever.
+                    let message = err.to_string();
+                    if last_error.as_ref() == Some(&message) {
+                        return Err(err);
+                    }
+                    println!(
+                        "Failed to parse event because '{message}', the event will be discarded"
+                    );
+                    last_error = Some(message);
                     continue;
                 }
             };
@@ -206,6 +217,28 @@ mod test {
 
         println!("test invalid utf-8/16, skip event");
         assert_serialized_deserialized_eq(r#"[{"data":"\ud835"}]"#, r#"[]"#);
+    }
+
+    #[test]
+    fn test_broken_json_is_an_error() {
+        // Each of these used to loop forever
+        for data in [
+            r#"[{"data":"test"},{"data":"te"#,
+            r#"[{"data":"test"},"#,
+            r#"[{"data":"test"}"#,
+            r#"["#,
+            r#"[{"data":"\ud83d x"},{"data":"test"}]"#,
+        ] {
+            // In a thread, so that a loop fails this test instead of hanging it
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                sender.send(serde_json::from_str::<TryVec<TestEvent>>(data).is_err())
+            });
+            let is_err = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("no result for {data}"));
+            assert!(is_err, "{data}");
+        }
     }
 
     #[test]

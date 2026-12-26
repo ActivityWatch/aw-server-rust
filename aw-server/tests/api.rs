@@ -395,10 +395,9 @@ mod api_tests {
             )
             .dispatch();
         assert_eq!(res.status(), rocket::http::Status::NotModified);
-        assert_eq!(
-            res.into_string().unwrap(),
-            r#"{"message":"Bucket 'id' already exists"}"#
-        );
+        // A 304 response cannot carry a body (RFC 9110, section 15.4.5).
+        // Rocket 0.5.4 drops it before it reaches the client.
+        assert_eq!(res.into_string().unwrap_or_default(), "");
 
         // Get list of buckets (1 bucket)
         res = client
@@ -809,6 +808,16 @@ mod api_tests {
             .dispatch();
         assert_eq!(res.status(), rocket::http::Status::Ok);
 
+        let stored_events = || {
+            client
+                .get("/api/0/buckets/id/events")
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .dispatch()
+                .into_json::<serde_json::Value>()
+                .unwrap()
+        };
+        let events_before = stored_events();
+
         // Heartbeat with negative pulsetime — must be rejected with 400
         let res = client
             .post("/api/0/buckets/id/heartbeat?pulsetime=-1")
@@ -823,6 +832,7 @@ mod api_tests {
             .header(Header::new("Host", "127.0.0.1:5600"))
             .dispatch();
         assert_eq!(count_res.into_string().unwrap(), "1");
+        assert_eq!(stored_events(), events_before);
 
         // Heartbeat with zero pulsetime is allowed
         let res = client
@@ -832,6 +842,62 @@ mod api_tests {
             .body(r#"{"timestamp":"2018-01-01T01:01:01Z","duration":1.0,"data":{}}"#)
             .dispatch();
         assert_eq!(res.status(), rocket::http::Status::Ok);
+
+        let events_before = stored_events();
+        let count_before = client
+            .get("/api/0/buckets/id/events/count")
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .dispatch()
+            .into_string()
+            .unwrap();
+
+        // Heartbeat with negative duration — rejected like POST /events
+        let res = client
+            .post("/api/0/buckets/id/heartbeat?pulsetime=10")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .body(r#"{"timestamp":"2018-01-01T01:01:02Z","duration":-5.0,"data":{}}"#)
+            .dispatch();
+        assert_eq!(res.status(), rocket::http::Status::BadRequest);
+
+        assert_eq!(stored_events(), events_before);
+
+        // Sub-millisecond negative durations must remain visible in the error.
+        for duration in ["-0.0005", "-0.000000001"] {
+            let res = client
+                .post("/api/0/buckets/id/heartbeat?pulsetime=10")
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .body(format!(
+                    r#"{{"timestamp":"2018-01-01T01:01:02Z","duration":{duration},"data":{{}}}}"#
+                ))
+                .dispatch();
+            assert_eq!(res.status(), rocket::http::Status::BadRequest);
+            let error = res.into_string().unwrap();
+            assert!(error.contains(&format!("got {duration}s")), "{error}");
+            assert_eq!(stored_events(), events_before);
+        }
+
+        // Non-finite pulsetime — rejected
+        for pt in ["NaN", "inf"] {
+            let res = client
+                .post(format!("/api/0/buckets/id/heartbeat?pulsetime={pt}"))
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .body(r#"{"timestamp":"2018-01-01T01:01:03Z","duration":1.0,"data":{}}"#)
+                .dispatch();
+            assert_eq!(
+                res.status(),
+                rocket::http::Status::BadRequest,
+                "pulsetime={pt}"
+            );
+            assert_eq!(stored_events(), events_before, "pulsetime={pt}");
+        }
+        let count_res = client
+            .get("/api/0/buckets/id/events/count")
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .dispatch();
+        assert_eq!(count_res.into_string().unwrap(), count_before);
     }
 
     #[test]
@@ -911,6 +977,137 @@ mod api_tests {
             .dispatch();
         assert_eq!(res.status(), rocket::http::Status::Ok);
         assert_eq!(count(&client), "1");
+    }
+
+    #[test]
+    fn test_far_future_event_returns_400_without_poisoning_the_write_lock() {
+        // #873: a timestamp far enough in the future that `timestamp + duration`
+        // overflows chrono's representable range used to panic inside the
+        // `write_lock` critical section. That poisoned the Mutex, so every later
+        // write returned 500 until the server restarted. Both write endpoints must
+        // reject such an event with 400 and leave the lock usable.
+        let server = setup_testserver();
+        let client = Client::untracked(server).expect("valid instance");
+        let host = || Header::new("Host", "127.0.0.1:5600");
+        let count = |client: &Client| {
+            client
+                .get("/api/0/buckets/id/events/count")
+                .header(host())
+                .dispatch()
+                .into_string()
+                .unwrap()
+        };
+
+        client
+            .post("/api/0/buckets/id")
+            .header(ContentType::JSON)
+            .header(host())
+            .body(r#"{"id":"id","type":"test","client":"test","hostname":"127.0.0.1"}"#)
+            .dispatch();
+
+        // `duration` is ~285 years, so the end overflows even a far-future start.
+        let far_future_heartbeat = client
+            .post("/api/0/buckets/id/heartbeat?pulsetime=1")
+            .header(ContentType::JSON)
+            .header(host())
+            .body(r#"{"timestamp":"+262000-01-01T00:00:00Z","duration":9000000000,"data":{}}"#)
+            .dispatch();
+        assert_eq!(
+            far_future_heartbeat.status(),
+            rocket::http::Status::BadRequest
+        );
+        assert_eq!(count(&client), "0");
+
+        let far_future_events = client
+            .post("/api/0/buckets/id/events")
+            .header(ContentType::JSON)
+            .header(host())
+            .body(r#"[{"timestamp":"+262000-01-01T00:00:00Z","duration":9000000000,"data":{}}]"#)
+            .dispatch();
+        assert_eq!(far_future_events.status(), rocket::http::Status::BadRequest);
+        assert_eq!(count(&client), "0");
+
+        // The write lock is not poisoned: an ordinary heartbeat still succeeds.
+        let ok = client
+            .post("/api/0/buckets/id/heartbeat?pulsetime=10")
+            .header(ContentType::JSON)
+            .header(host())
+            .body(r#"{"timestamp":"2018-01-01T00:00:00Z","duration":1.0,"data":{}}"#)
+            .dispatch();
+        assert_eq!(ok.status(), rocket::http::Status::Ok);
+        assert_eq!(count(&client), "1");
+    }
+
+    #[test]
+    fn test_poisoned_write_lock_still_accepts_writes() {
+        // Defense in depth for #873: the write lock guards only request ordering
+        // and protects no invariant, so a panic while any handler holds it must
+        // not leave it poisoned and turn every later write into a 500.
+        let state = endpoints::ServerState::new(
+            aw_datastore::Datastore::new_in_memory(false),
+            endpoints::AssetResolver::new(None),
+            "test_id".to_string(),
+        );
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.write_lock.lock().unwrap();
+            panic!("simulated handler panic while holding the write lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(state.write_lock.is_poisoned());
+
+        let client = Client::untracked(endpoints::build_rocket(state, config::AWConfig::default()))
+            .expect("valid instance");
+        let host = || Header::new("Host", "127.0.0.1:5600");
+        client
+            .post("/api/0/buckets/id")
+            .header(ContentType::JSON)
+            .header(host())
+            .body(r#"{"id":"id","type":"test","client":"test","hostname":"127.0.0.1"}"#)
+            .dispatch();
+        let res = client
+            .post("/api/0/buckets/id/heartbeat?pulsetime=10")
+            .header(ContentType::JSON)
+            .header(host())
+            .body(r#"{"timestamp":"2018-01-01T00:00:00Z","duration":1.0,"data":{}}"#)
+            .dispatch();
+        assert_eq!(res.status(), rocket::http::Status::Ok);
+    }
+
+    #[test]
+    fn test_import_existing_bucket_rejects_out_of_range_event_times() {
+        let client = Client::untracked(setup_testserver()).expect("valid instance");
+        let host = Header::new("Host", "127.0.0.1:5600");
+        let response = client
+            .post("/api/0/buckets/existing")
+            .header(ContentType::JSON)
+            .header(host.clone())
+            .body(r#"{"type":"test","client":"test","hostname":"test"}"#)
+            .dispatch();
+        assert_eq!(response.status(), Status::Ok);
+
+        for timestamp in ["3000-01-01T00:00:00Z", "+262142-12-31T23:59:59Z"] {
+            let response = client
+                .post("/api/0/import")
+                .header(ContentType::JSON)
+                .header(host.clone())
+                .body(
+                    json!({"buckets": {"existing": {
+                        "id": "existing", "type": "test", "client": "test",
+                        "hostname": "test", "events": [{
+                            "timestamp": timestamp, "duration": 2, "data": {}
+                        }]
+                    }}})
+                    .to_string(),
+                )
+                .dispatch();
+            assert_eq!(response.status(), Status::BadRequest, "{timestamp}");
+            let response = client
+                .get("/api/0/buckets/existing/events")
+                .header(host.clone())
+                .dispatch();
+            assert_eq!(response.status(), Status::Ok);
+            assert_eq!(response.into_json::<Value>().unwrap(), json!([]));
+        }
     }
 
     #[test]
@@ -2046,6 +2243,124 @@ mod api_tests {
             .dispatch();
         assert_eq!(res.status(), rocket::http::Status::Ok);
     }
+    #[test]
+    fn empty_query_periods_preserve_pending_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty-periods.sqlite");
+        let server = setup_file_testserver(path.to_str().unwrap());
+        let state = server.state::<endpoints::ServerState>().unwrap();
+        assert!(state.reader.is_some());
+        let cache = std::sync::Arc::clone(&state.query_cache);
+        let bucket: Bucket = serde_json::from_value(json!({
+            "id": "empty-periods", "type": "test", "client": "test", "hostname": "test"
+        }))
+        .unwrap();
+        state.datastore.create_bucket(&bucket).unwrap();
+        state.datastore.force_commit().unwrap();
+        let client = Client::untracked(server).expect("valid instance");
+        let res = client
+            .post("/api/0/buckets/empty-periods/events")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .body(
+                json!([{
+                    "timestamp": "2010-01-01T12:00:00Z", "duration": 60, "data": {}
+                }])
+                .to_string(),
+            )
+            .dispatch();
+        assert_eq!(res.status(), Status::Ok);
+        let pending = cache.pending_generation();
+        assert!(pending.is_some());
+
+        for cache_enabled in [true, false] {
+            let res = client
+                .post(format!("/api/0/query?cache={cache_enabled}"))
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .body(
+                    json!({
+                        "timeperiods": [],
+                        "query": ["TIMEINTERVAL = 1; RETURN = 1;"]
+                    })
+                    .to_string(),
+                )
+                .dispatch();
+            assert_eq!(res.status(), Status::Ok);
+            assert_eq!(res.into_json::<Value>().unwrap(), json!([]));
+            assert_eq!(cache.pending_generation(), pending);
+            assert_eq!(cache.stats().entries, 0);
+        }
+    }
+
+    #[test]
+    fn query_cache_skips_queries_that_reassign_timeinterval() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reassigned.sqlite");
+        let server = setup_file_testserver(path.to_str().unwrap());
+        let state = server.state::<endpoints::ServerState>().unwrap();
+        let cache: Arc<endpoints::query_cache::QueryCache> = Arc::clone(&state.query_cache);
+        let bucket: Bucket = serde_json::from_value(json!({
+            "id": "reassigned", "type": "test", "client": "test", "hostname": "test"
+        }))
+        .unwrap();
+        state.datastore.create_bucket(&bucket).unwrap();
+        state.datastore.force_commit().unwrap();
+        let client = Client::untracked(server).expect("valid instance");
+        let post_query = |query: &str, cache_enabled: bool| {
+            client
+                .post(format!("/api/0/query?cache={cache_enabled}"))
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .body(
+                    json!({
+                        "timeperiods": ["2000-01-01T00:00:00Z/2000-01-02T00:00:00Z"],
+                        "query": [query]
+                    })
+                    .to_string(),
+                )
+                .dispatch()
+        };
+
+        // Reads a range other than the requested period, so a write there
+        // could never invalidate a cached result: don't store it.
+        let query = "TIMEINTERVAL = \"2010-01-01T00:00:00Z/2011-01-01T00:00:00Z\"; RETURN = query_bucket(\"reassigned\");";
+        let res = post_query(query, true);
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(res.into_json::<Value>().unwrap(), json!([[]]));
+        assert_eq!(cache.stats().entries, 0);
+
+        // Writes in 2010 do not overlap the requested 2000 period. They must
+        // still be flushed to the reader, even when caching is disabled.
+        for (i, cache_enabled) in [true, false].into_iter().enumerate() {
+            let res = client
+                .post("/api/0/buckets/reassigned/events")
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .body(
+                    json!([{
+                        "timestamp": format!("2010-01-0{}T12:00:00Z", i + 1),
+                        "duration": 60, "data": {"insert": i}
+                    }])
+                    .to_string(),
+                )
+                .dispatch();
+            assert_eq!(res.status(), Status::Ok);
+            let res = post_query(query, cache_enabled);
+            assert_eq!(res.status(), Status::Ok);
+            let body = res.into_json::<Value>().unwrap();
+            assert_eq!(body[0].as_array().unwrap().len(), i + 1);
+            assert_eq!(cache.stats().entries, 0);
+        }
+
+        // An ordinary query for the same past period is still cached.
+        let res = post_query("RETURN = TIMEINTERVAL;", true);
+        assert_eq!(res.status(), Status::Ok);
+        assert_eq!(cache.stats().entries, 1);
+    }
+
     /// End-to-end check of the finished-period query cache: a past period is
     /// served from cache, and a write overlapping it invalidates the entry.
     #[test]

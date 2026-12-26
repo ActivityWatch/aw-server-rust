@@ -905,7 +905,11 @@ pub fn sync_datastores(
         })
         .map(|tup| {
             // TODO: Refuse to sync buckets without hostname/device ID set, or if set to 'unknown'
-            if tup.1.hostname == "unknown" {
+            // On push, a name that only sanitizes to "unknown" (no ASCII letter or digit) is as
+            // unusable to a peer as a literal one, so it gets the device ID too.
+            if tup.1.hostname == "unknown"
+                || (is_push && sanitize_hostname(&tup.1.hostname) == "unknown")
+            {
                 // Only the push path carries a source device ID to substitute.
                 // On pull there is none, and continuing would give the bucket a
                 // `-synced-from-unknown` destination ID shared by every remote
@@ -2768,5 +2772,50 @@ mod daemon_peer_discovery_tests {
         );
 
         let _ = fs::remove_dir_all(&sync_root);
+    }
+}
+
+#[cfg(test)]
+mod push_hostname_tests {
+    use super::*;
+
+    /// A hostname with no ASCII letter or digit sanitizes to "unknown", which
+    /// every peer refuses, so push must substitute the device ID for it as it
+    /// does for a literal "unknown" (ActivityWatch/aw-server-rust#875 item 6).
+    #[test]
+    fn hostname_that_sanitizes_to_unknown_survives_push_then_pull() {
+        for hostname in ["компьютер", "我的电脑", " * ", "Unknown"] {
+            let device_a = Datastore::new_in_memory(false);
+            let staging = Datastore::new_in_memory(false);
+            let device_b = Datastore::new_in_memory(false);
+            let bucket: Bucket = serde_json::from_value(serde_json::json!({
+                "id": "bucket-0",
+                "type": "test",
+                "hostname": hostname,
+                "client": "test"
+            }))
+            .unwrap();
+            device_a.create_bucket(&bucket).unwrap();
+            let event: Event = serde_json::from_value(serde_json::json!({
+                "timestamp": "2026-01-01T00:00:00Z",
+                "duration": 1,
+                "data": {}
+            }))
+            .unwrap();
+            device_a.insert_events("bucket-0", &[event]).unwrap();
+            device_a.force_commit().unwrap();
+
+            let spec = SyncSpec::default();
+            sync_datastores(&device_a, &staging, true, Some("device-a"), &spec).unwrap();
+            sync_datastores(&staging, &device_b, false, None, &spec).unwrap();
+
+            assert_eq!(
+                device_b
+                    .get_event_count("bucket-0-synced-from-device-a", None, None)
+                    .unwrap(),
+                1,
+                "hostname {hostname:?} did not reach the peer"
+            );
+        }
     }
 }

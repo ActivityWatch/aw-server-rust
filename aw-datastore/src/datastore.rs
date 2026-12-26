@@ -684,7 +684,26 @@ impl DatastoreInstance {
     fn get_stored_buckets(&mut self, conn: &Connection) -> Result<(), DatastoreError> {
         // Read before the list so a concurrent change lands in the next check.
         let signature = Self::read_buckets_signature(conn)?;
-        let mut stmt = match conn.prepare_cached(
+        // min()/max() over a join reads every event. With the v6 indexes, one seek
+        // per bucket gives the same bounds; older read-only dbs keep the join.
+        let sql = if self.db_version >= 6 {
+            "
+            SELECT  buckets.id, buckets.name, buckets.type, buckets.client,
+                    buckets.hostname, buckets.created,
+                    (SELECT starttime
+                     FROM events INDEXED BY events_bucketrow_starttime_endtime_index
+                     WHERE bucketrow = buckets.id
+                     ORDER BY starttime ASC
+                     LIMIT 1),
+                    (SELECT endtime
+                     FROM events INDEXED BY events_bucketrow_endtime_starttime_index
+                     WHERE bucketrow = buckets.id
+                     ORDER BY endtime DESC
+                     LIMIT 1),
+                    buckets.data
+            FROM buckets
+            ;"
+        } else {
             "
             SELECT  buckets.id, buckets.name, buckets.type, buckets.client,
                     buckets.hostname, buckets.created,
@@ -693,8 +712,9 @@ impl DatastoreInstance {
             FROM buckets
             LEFT OUTER JOIN events ON buckets.id = events.bucketrow
             GROUP BY buckets.id
-            ;",
-        ) {
+            ;"
+        };
+        let mut stmt = match conn.prepare_cached(sql) {
             Ok(stmt) => stmt,
             Err(err) => {
                 return Err(DatastoreError::InternalError(format!(
@@ -1481,10 +1501,27 @@ impl DatastoreInstance {
             self.db_version,
             prefer_endtime_index(&bucket, starttime_filter_ns, endtime_filter_ns, limit_opt),
         );
+        // A large page over a short tail (aw-sync's resume) rarely fills, and the
+        // ordered starttime scan then walks the whole bucket. Stop it at the
+        // oldest start that can still match. Finding that start reads the whole
+        // tail, so only do it for the newest page (no `end`), not for every page
+        // of a long walk back.
+        let floor = if self.db_version >= 6
+            && endtime_opt.is_none()
+            && limit_opt.is_some_and(|limit| limit >= 500)
+            && prefer_endtime_index(&bucket, starttime_filter_ns, endtime_filter_ns, None)
+        {
+            "AND starttime >= (
+                 SELECT min(starttime)
+                 FROM events INDEXED BY events_bucketrow_endtime_starttime_index
+                 WHERE bucketrow = ?1 AND endtime >= ?2)"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT id, starttime, endtime, data
              FROM {source}
-             WHERE bucketrow = ?1 AND endtime >= ?2 AND starttime <= ?3
+             WHERE bucketrow = ?1 AND endtime >= ?2 AND starttime <= ?3 {floor}
              ORDER BY starttime DESC, endtime ASC, id ASC LIMIT ?4"
         );
         let mut stmt = match conn.prepare_cached(&sql) {
@@ -2093,5 +2130,159 @@ mod inference_tests {
     fn infer_db_version_zero_for_empty_db() {
         let conn = Connection::open_in_memory().unwrap();
         assert_eq!(_infer_db_version(&conn), 0);
+    }
+
+    /// The v6 per-bucket seeks must report the same bounds as the join that older
+    /// dbs still use, including for an event that starts earlier but ends last.
+    #[test]
+    fn get_stored_buckets_indexed_matches_group_by() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        assert_eq!(ds.db_version, NEWEST_DB_VERSION);
+
+        let make_bucket = |id: &str| Bucket {
+            bid: None,
+            id: id.to_string(),
+            _type: "test".to_string(),
+            client: "test".to_string(),
+            hostname: "host".to_string(),
+            created: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+            data: serde_json::Map::new(),
+            metadata: BucketMetadata::default(),
+            events: None,
+            last_updated: None,
+        };
+        for id in ["empty", "pre_epoch", "overlapping_long", "single_zero_dur"] {
+            ds.create_bucket(&conn, make_bucket(id)).unwrap();
+        }
+
+        let mk_event = |secs: i64, nanos: u32, dur_ms: i64| Event {
+            id: None,
+            timestamp: DateTime::from_timestamp(secs, nanos).unwrap(),
+            duration: Duration::milliseconds(dur_ms),
+            data: serde_json::Map::new(),
+        };
+
+        ds.insert_events(
+            &conn,
+            "pre_epoch",
+            vec![mk_event(-100, 500_000_000, 2_000), mk_event(10, 0, 5_000)],
+        )
+        .unwrap();
+        // Earlier event spans past the later-starting event's endtime.
+        ds.insert_events(
+            &conn,
+            "overlapping_long",
+            vec![
+                mk_event(1_000, 0, 600_000), // ends at 1600
+                mk_event(1_200, 0, 10_000),  // starts later, ends at 1210
+            ],
+        )
+        .unwrap();
+        ds.insert_events(&conn, "single_zero_dur", vec![mk_event(500, 123, 0)])
+            .unwrap();
+
+        // Reload with v6 indexed subqueries.
+        let ds_v6 = DatastoreInstance::new(&conn, false).unwrap();
+        let v6_buckets = ds_v6.get_buckets();
+
+        // Force the legacy GROUP BY path on the same connection by setting db_version = 5.
+        let mut ds_legacy = DatastoreInstance::new(&conn, false).unwrap();
+        ds_legacy.db_version = 5;
+        ds_legacy.reload_buckets(&conn).unwrap();
+        let legacy_buckets = ds_legacy.get_buckets();
+
+        assert_eq!(v6_buckets.len(), legacy_buckets.len());
+        for (id, legacy_b) in &legacy_buckets {
+            let v6_b = v6_buckets.get(id).expect("bucket present in v6 result");
+            assert_eq!(
+                (v6_b.metadata.start, v6_b.metadata.end),
+                (legacy_b.metadata.start, legacy_b.metadata.end),
+                "metadata mismatch for bucket '{id}'"
+            );
+            assert_eq!(v6_b.bid, legacy_b.bid);
+            assert_eq!(v6_b.hostname, legacy_b.hostname);
+        }
+
+        // Spot-check the tricky cases directly.
+        assert_eq!(v6_buckets["empty"].metadata.start, None);
+        assert_eq!(v6_buckets["empty"].metadata.end, None);
+        assert_eq!(
+            v6_buckets["overlapping_long"].metadata.start,
+            Some(DateTime::from_timestamp(1_000, 0).unwrap())
+        );
+        assert_eq!(
+            v6_buckets["overlapping_long"].metadata.end,
+            Some(DateTime::from_timestamp(1_600, 0).unwrap())
+        );
+        assert_eq!(
+            v6_buckets["pre_epoch"].metadata.start,
+            Some(DateTime::from_timestamp(-100, 500_000_000).unwrap())
+        );
+        assert_eq!(
+            v6_buckets["single_zero_dur"].metadata.start,
+            Some(DateTime::from_timestamp(500, 123).unwrap())
+        );
+        assert_eq!(
+            v6_buckets["single_zero_dur"].metadata.end,
+            Some(DateTime::from_timestamp(500, 123).unwrap())
+        );
+    }
+
+    /// The floor on large limited reads must not drop a row: an event that
+    /// started long before the queried tail still overlaps it.
+    #[test]
+    fn limited_tail_read_keeps_events_that_started_earlier() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        let base = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let at = |secs: i64| base + Duration::seconds(secs);
+        ds.create_bucket(
+            &conn,
+            Bucket {
+                bid: None,
+                id: "tail".to_string(),
+                _type: "test".to_string(),
+                client: "test".to_string(),
+                hostname: "host".to_string(),
+                created: Some(base),
+                data: serde_json::Map::new(),
+                metadata: BucketMetadata::default(),
+                events: None,
+                last_updated: None,
+            },
+        )
+        .unwrap();
+        let mk = |start: i64, duration: i64| Event {
+            id: None,
+            timestamp: at(start),
+            duration: Duration::seconds(duration),
+            data: serde_json::Map::new(),
+        };
+        // The second event starts far before the tail and ends inside it.
+        ds.insert_events(
+            &conn,
+            "tail",
+            vec![
+                mk(0, 60),
+                mk(100, 1_000_000),
+                mk(999_900, 60),
+                mk(1_000_000, 10),
+            ],
+        )
+        .unwrap();
+
+        let tail = ds
+            .get_events(&conn, "tail", Some(at(999_900)), None, Some(5000))
+            .unwrap();
+        assert_eq!(
+            tail.iter().map(|e| e.timestamp).collect::<Vec<_>>(),
+            vec![at(1_000_000), at(999_900), at(999_900)],
+            "the long event is returned, clipped to the query start"
+        );
+        let nothing = ds
+            .get_events(&conn, "tail", Some(at(2_000_000)), None, Some(5000))
+            .unwrap();
+        assert!(nothing.is_empty());
     }
 }

@@ -1,7 +1,8 @@
 use std::cmp::{max, min};
+use std::collections::BinaryHeap;
 
 use aw_models::Event;
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 
 /// Fills short gaps between events and merges nearby events with the same data.
 ///
@@ -16,10 +17,11 @@ use chrono::Duration;
 ///    that have the same data.
 ///
 /// Events are processed in (timestamp, duration) order. The output never contains overlapping
-/// events: where events with different data overlap, the later event takes precedence and the
-/// earlier one is cut off at its start (see ActivityWatch/activitywatch#1369). Negative-duration
+/// events: where events with different data overlap, the later event takes precedence (see
+/// ActivityWatch/activitywatch#1369), and what is left of the earlier one after it is kept.
+/// Negative-duration
 /// events are discarded before pairing so invalid imports cannot gain activity time. Zero-duration
-/// markers inside the preceding retained event are skipped before pairing so they cannot
+/// markers inside an earlier event are skipped before pairing so they cannot take its time or
 /// block a short gap. Standalone and endpoint markers can still bridge nearby events.
 ///
 /// # Example
@@ -40,35 +42,36 @@ use chrono::Duration;
 /// output: [a    ] [b    ]
 /// ```
 pub fn flood(events: Vec<Event>, pulsetime: Duration) -> Vec<Event> {
+    let (flooded, overlapped) = flood_pass(events, pulsetime);
+    if !overlapped {
+        return flooded;
+    }
+    // The rest of an outer event was never compared with its new neighbours, so there may be gaps
+    // left to fill. Nothing overlaps any more, so one more pass is enough.
+    flood_pass(flooded, pulsetime).0
+}
+
+/// One pass of filling gaps between neighbours, and normalization.
+///
+/// Also returns whether events still overlapped after the gaps were filled.
+fn flood_pass(events: Vec<Event>, pulsetime: Duration) -> (Vec<Event>, bool) {
     let mut events = events;
     // Sort by (timestamp, duration) so shorter same-timestamp events come first.
     events.sort_by_key(|e| (e.timestamp, e.duration));
     let zero = Duration::zero();
-    // Only skip zero markers inside the preceding retained span. Overlapping
-    // same-data events retain their union; different data resets the boundary
-    // because later events take precedence. Do not change the raw events here:
+    // Skip zero markers inside time that an earlier event covers. An outer event comes back once a
+    // nested one has ended, so its whole span counts. Do not change the raw events here:
     // the pairwise pass still owns positive-event midpoint/threshold semantics.
     let mut visible_events: Vec<Event> = Vec::with_capacity(events.len());
-    let mut retained_end = None;
+    let mut covered_until = None;
     for event in events {
         if event.duration < zero {
             continue;
         }
-        if event.duration == zero && retained_end.is_some_and(|end| event.timestamp < end) {
+        if event.duration == zero && covered_until.is_some_and(|end| event.timestamp < end) {
             continue;
         }
-        let event_end = event.calculate_endtime();
-        retained_end = Some(match retained_end {
-            Some(end)
-                if event.timestamp < end
-                    && visible_events
-                        .last()
-                        .is_some_and(|previous| previous.data == event.data) =>
-            {
-                max(end, event_end)
-            }
-            _ => event_end,
-        });
+        covered_until = max(covered_until, Some(event.calculate_endtime()));
         visible_events.push(event);
     }
     let mut events = visible_events;
@@ -137,37 +140,84 @@ pub fn flood(events: Vec<Event>, pulsetime: Duration) -> Vec<Event> {
 
     // The pairwise pass can modify an event after it was compared with its predecessor, and does
     // not resolve overlapping events with different data. Normalize the result so that it never
-    // contains overlapping events, and adjacent same-data events are merged. For differing data,
-    // the later event wins.
-    let mut normalized: Vec<Event> = Vec::with_capacity(events.len());
-    for event in events.into_iter().filter(|e| e.duration > zero) {
-        let mut merged = false;
-        while let Some(previous) = normalized.last_mut() {
-            let previous_end = previous.calculate_endtime();
-            let same_data = previous.data == event.data;
-            // Merge same-data events that touch, not only those that overlap: the pairwise pass
-            // leaves a merged-away event as a zero-duration placeholder at the end of the merged
-            // event, so a chain of same-data events can come out as adjacent pieces.
-            if previous_end < event.timestamp || (previous_end == event.timestamp && !same_data) {
-                break;
-            }
-            if same_data {
-                let end = max(previous_end, event.calculate_endtime());
-                previous.duration = end - previous.timestamp;
-                merged = true;
-                break;
-            }
-            previous.duration = event.timestamp - previous.timestamp;
-            if previous.duration > zero {
-                break;
-            }
-            normalized.pop();
+    // contains overlapping events, and adjacent same-data events are merged.
+    events.retain(|e| e.duration > zero);
+    normalize(events)
+}
+
+/// Resolves overlaps: at each point in time the last event in the list that covers it wins, so the
+/// rest of an outer event comes back once a nested one has ended. Touching pieces with the same
+/// data are joined. All events must have a positive duration.
+///
+/// Also returns whether there was any overlap.
+fn normalize(events: Vec<Event>) -> (Vec<Event>, bool) {
+    // (start, end, index)
+    let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>, usize)> = events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.timestamp, e.calculate_endtime(), i))
+        .collect();
+    spans.sort_by_key(|&(start, _, i)| (start, i));
+
+    let mut overlapped = false;
+    let mut max_end: Option<DateTime<Utc>> = None;
+    for &(start, end, _) in &spans {
+        overlapped |= max_end.is_some_and(|m| start < m);
+        max_end = max(max_end, Some(end));
+    }
+
+    let mut boundaries: Vec<DateTime<Utc>> = spans.iter().flat_map(|s| [s.0, s.1]).collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    // (start, end, index of the event that wins)
+    let mut pieces: Vec<(DateTime<Utc>, DateTime<Utc>, usize)> = Vec::with_capacity(events.len());
+    // Started events by index. One that has ended is removed when it comes to the top.
+    let mut active: BinaryHeap<(usize, DateTime<Utc>)> = BinaryHeap::new();
+    let mut upcoming = spans.into_iter().peekable();
+    for bounds in boundaries.windows(2) {
+        let (start, end) = (bounds[0], bounds[1]);
+        while let Some((_, event_end, i)) = upcoming.next_if(|s| s.0 <= start) {
+            active.push((i, event_end));
         }
-        if !merged {
-            normalized.push(event);
+        while active.peek().is_some_and(|&(_, e)| e <= start) {
+            active.pop();
+        }
+        let Some(&(winner, _)) = active.peek() else {
+            continue;
+        };
+        match pieces.last_mut() {
+            Some(last)
+                if last.1 == start
+                    && (last.2 == winner || events[last.2].data == events[winner].data) =>
+            {
+                last.1 = end;
+            }
+            _ => pieces.push((start, end, winner)),
         }
     }
-    normalized
+
+    let mut remaining = vec![0usize; events.len()];
+    for piece in &pieces {
+        remaining[piece.2] += 1;
+    }
+    let mut events: Vec<Option<Event>> = events.into_iter().map(Some).collect();
+    let normalized = pieces
+        .into_iter()
+        .filter_map(|(start, end, i)| {
+            remaining[i] -= 1;
+            // Only an event that was split is copied.
+            let mut event = if remaining[i] == 0 {
+                events[i].take()?
+            } else {
+                events[i].clone()?
+            };
+            event.timestamp = start;
+            event.duration = end - start;
+            Some(event)
+        })
+        .collect();
+    (normalized, overlapped)
 }
 
 #[cfg(test)]
@@ -289,8 +339,9 @@ mod tests {
 
     #[test]
     fn test_flood_containing_diff() {
-        // An event with different data contained within another event takes precedence from its
-        // start, so that the result has no overlap (ActivityWatch/activitywatch#1369).
+        // An event with different data contained within another event takes precedence while it
+        // lasts, so that the result has no overlap (ActivityWatch/activitywatch#1369), and the
+        // rest of the outer event comes after it.
         let e1 = Event {
             id: None,
             timestamp: DateTime::from_str("2000-01-01T00:00:00Z").unwrap(),
@@ -304,11 +355,15 @@ mod tests {
             data: json_map! {"type": "b"},
         };
         let res = flood(vec![e1.clone(), e2.clone()], Duration::seconds(5));
-        assert_eq!(2, res.len());
-        let mut e1_expected = e1;
-        e1_expected.duration = Duration::seconds(1);
-        assert_eq!(&res[0], &e1_expected);
+        assert_eq!(3, res.len());
+        let mut e1_head = e1.clone();
+        e1_head.duration = Duration::seconds(1);
+        let mut e1_tail = e1;
+        e1_tail.timestamp = e2.calculate_endtime();
+        e1_tail.duration = Duration::seconds(4);
+        assert_eq!(&res[0], &e1_head);
         assert_eq!(&res[1], &e2);
+        assert_eq!(&res[2], &e1_tail);
     }
 
     #[test]
@@ -435,6 +490,43 @@ mod tests {
     }
 
     #[test]
+    fn test_flood_doubly_nested() {
+        let res = flood(
+            vec![ev(0., 600., "a"), ev(100., 300., "b"), ev(200., 50., "c")],
+            Duration::seconds(5),
+        );
+        assert_eq!(
+            res,
+            vec![
+                ev(0., 100., "a"),
+                ev(100., 100., "b"),
+                ev(200., 50., "c"),
+                ev(250., 150., "b"),
+                ev(400., 200., "a"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_flood_fills_gap_after_resumed_outer_event() {
+        let pt = Duration::seconds(5);
+        let res = flood(
+            vec![ev(0., 600., "a"), ev(100., 100., "b"), ev(603., 1., "d")],
+            pt,
+        );
+        assert_eq!(
+            res,
+            vec![
+                ev(0., 100., "a"),
+                ev(100., 100., "b"),
+                ev(200., 401.5, "a"),
+                ev(601.5, 2.5, "d"),
+            ]
+        );
+        assert_eq!(flood(res.clone(), pt), res);
+    }
+
+    #[test]
     fn test_flood_drops_zero_duration() {
         let res = flood(
             vec![ev(0., 0., "x"), ev(60., 10., "y")],
@@ -515,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn test_flood_zero_marker_after_later_wins_event_still_bridges() {
+    fn test_flood_zero_marker_in_the_rest_of_an_outer_event_is_skipped() {
         let res = flood(
             vec![
                 ev(0., 10., "a"),
@@ -529,9 +621,9 @@ mod tests {
             res,
             vec![
                 ev(0., 5., "a"),
-                ev(5., 2., "nested"),
-                ev(7., 3., "marker"),
-                ev(10., 3., "b")
+                ev(5., 1., "nested"),
+                ev(6., 5., "a"),
+                ev(11., 2., "b")
             ]
         );
     }
@@ -679,6 +771,7 @@ mod tests {
                 .collect();
             let res = flood(events, Duration::seconds(5));
             assert_no_overlap(&res);
+            assert_eq!(flood(res.clone(), Duration::seconds(5)), res);
             assert!(res.iter().all(|e| e.duration > Duration::zero()));
         }
     }

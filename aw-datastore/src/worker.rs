@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::{
@@ -21,6 +21,10 @@ use aw_models::Bucket;
 use aw_models::Event;
 use aw_models::TryVec;
 
+use crate::index_repair::rebuild_indexes;
+use crate::legacy_import::{
+    LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_FAILED, LEGACY_IMPORT_STATE_KEY,
+};
 use crate::privacy_filter::PrivacyFilterEngine;
 use crate::request_channel;
 use crate::DatastoreError;
@@ -149,7 +153,10 @@ fn quick_check(path: &str) -> rusqlite::Result<Vec<String>> {
 /// gaps, and nothing says why (ActivityWatch/aw-server-rust#467). The check
 /// reads the whole file, so it runs on its own read-only connection in the
 /// background: WAL readers never block the writer.
-fn spawn_integrity_check(path: String) {
+///
+/// Sets `damaged` when the check fails, for the worker to act on: it holds the
+/// write lock nearly all the time, so nobody else could repair the file.
+fn spawn_integrity_check(path: String, damaged: Arc<AtomicBool>) {
     let spawned = thread::Builder::new()
         .name("aw-datastore-quick-check".to_string())
         .spawn(move || {
@@ -159,19 +166,53 @@ fn spawn_integrity_check(path: String) {
                     "Database integrity check (quick_check) passed in {:.2?}",
                     start.elapsed()
                 ),
-                Ok(problems) => error!(
-                    "Database integrity check FAILED for {path}: {}. \
-                     ActivityWatch may be slow or lose data. Stop aw-server, back up \
-                     the file, then recover it with \
-                     `sqlite3 <db> .recover | sqlite3 <new db>` \
-                     (https://sqlite.org/recovery.html) or restore a backup.",
-                    problems.join("; ")
-                ),
+                Ok(problems) => {
+                    error!(
+                        "Database integrity check FAILED for {path}: {}",
+                        problems.join("; ")
+                    );
+                    damaged.store(true, Ordering::Release);
+                }
                 Err(e) => warn!("Could not run database integrity check on {path}: {e}"),
             }
         });
     if let Err(e) = spawned {
         warn!("Could not start database integrity check thread: {e}");
+    }
+}
+
+/// Repair a database that failed the integrity check, if only its indexes are
+/// damaged. Otherwise say what the user can do.
+fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
+    let start = std::time::Instant::now();
+    match rebuild_indexes(conn, path) {
+        Ok(copy) => {
+            repairs.fetch_add(1, Ordering::Release);
+            // The rebuilt file went through the WAL, which stays that large.
+            checkpoint_wal(conn);
+            warn!(
+                "Repaired {path} in {:.2?}: only indexes were damaged, and they were rebuilt. \
+                 No stored events were lost.",
+                start.elapsed()
+            );
+            if let Some(copy) = copy {
+                warn!(
+                    "The damaged file was kept as {}; you can delete it.",
+                    copy.display()
+                );
+            }
+            true
+        }
+        Err(e) => {
+            error!(
+                "Could not repair {path} by rebuilding its indexes ({e}). \
+                 ActivityWatch may be slow or lose data. Stop aw-server, back up \
+                 the file, then recover it with \
+                 `sqlite3 <db> .recover | sqlite3 <new db>` \
+                 (https://sqlite.org/recovery.html) or restore a backup."
+            );
+            false
+        }
     }
 }
 
@@ -221,6 +262,7 @@ pub struct Datastore {
     /// Set by the worker when SQLite opened a database that should be
     /// writable read-only instead. Reads still work; see [`Datastore::is_write_protected`].
     write_protected: Arc<AtomicBool>,
+    repairs: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for Datastore {
@@ -250,6 +292,7 @@ pub enum Response {
     Count(i64),
     KeyValue(String),
     KeyValues(HashMap<String, String>),
+    CreateBucketConflict(Bucket, Vec<Event>),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -264,12 +307,14 @@ pub enum Command {
         File,
     ),
     CreateBucket(Bucket),
+    CreateBucketWithEvents(Bucket, Vec<Event>),
     DeleteBucket(String),
     GetBucket(String),
     GetBuckets(),
-    InsertEvents(String, Vec<Event>),
+    /// Bucket, events, and whether to acknowledge only after the commit.
+    InsertEvents(String, Vec<Event>, bool),
     FilterEvents(String, Vec<Event>),
-    Heartbeat(String, Event, f64),
+    Heartbeat(String, Event, f64, bool),
     GetEvent(String, i64),
     GetEvents(
         String,
@@ -279,7 +324,7 @@ pub enum Command {
         bool,
     ),
     GetEventCount(String, Option<DateTime<Utc>>, Option<DateTime<Utc>>),
-    DeleteEventsById(String, Vec<i64>),
+    DeleteEventsById(String, Vec<i64>, bool),
     ForceCommit(),
     GetKeyValues(String),
     GetKeyValue(String),
@@ -315,6 +360,23 @@ impl Command {
 const PRIVACY_FILTERS_KEY: &str = "settings.privacy_filters";
 const STOPWATCH_BUCKET_TYPE: &str = "general.stopwatch";
 
+/// Resync the in-memory caches with the database after a failed commit.
+///
+/// Requests in the batch updated the bucket cache (creates, deletes, renames,
+/// bucket bounds) and the last-heartbeat cache as they ran. A failed `COMMIT`
+/// is retried once on drop and otherwise rolled back, so the database may hold
+/// either outcome: re-read it instead of undoing the changes by hand.
+fn resync_after_failed_commit(
+    ds: &mut DatastoreInstance,
+    last_heartbeat: &mut HashMap<String, Option<Event>>,
+    conn: &Connection,
+) {
+    last_heartbeat.clear();
+    if let Err(err) = ds.reload_buckets(conn) {
+        error!("Failed to reload buckets after a failed commit: {err:?}");
+    }
+}
+
 fn _unwrap_empty_response(response: Response) -> Result<(), DatastoreError> {
     match response {
         Response::Empty() => Ok(()),
@@ -325,7 +387,7 @@ fn _unwrap_empty_response(response: Response) -> Result<(), DatastoreError> {
 /// Controls whether/how `Datastore::new*` attempts a legacy (Python
 /// aw-server) database import on startup. See `ensure_legacy_import` for the
 /// semantics of `force` and `db_path_override`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct LegacyImportOptions {
     /// Whether a legacy import should be attempted at all.
     pub enabled: bool,
@@ -335,6 +397,46 @@ pub struct LegacyImportOptions {
     /// Override the default `peewee-sqlite.v2.db` lookup path.
     /// Corresponds to `aw-server --legacy-dbpath <PATH>`.
     pub db_path_override: Option<String>,
+    /// Optional callback invoked periodically with import progress.
+    pub on_progress: Option<crate::LegacyImportProgressCallback>,
+}
+
+impl std::fmt::Debug for LegacyImportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LegacyImportOptions")
+            .field("enabled", &self.enabled)
+            .field("force", &self.force)
+            .field("db_path_override", &self.db_path_override)
+            .field("on_progress", &self.on_progress.is_some())
+            .finish()
+    }
+}
+
+/// Keeps what a rolled-back `windows_python_recovery` import recorded about its
+/// failure. With `give_up` the request ends as `failed` and is not tried again at
+/// startup; `aw-server --import-legacy` still runs the import explicitly.
+fn record_failed_recovery(
+    conn: &mut Connection,
+    ds: &DatastoreInstance,
+    source: Option<&str>,
+    state: Option<&str>,
+    give_up: bool,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    let entries = [
+        (LEGACY_IMPORT_SOURCE_KEY, source),
+        (LEGACY_IMPORT_STATE_KEY, state),
+        ("windows_python_recovery", give_up.then_some("failed")),
+    ];
+    for (key, value) in entries {
+        if let Some(value) = value {
+            ds.insert_key_value(&tx, key, value)
+                .map_err(|err| format!("{err:?}"))?;
+        }
+    }
+    tx.commit().map_err(|err| err.to_string())
 }
 
 struct DatastoreWorker {
@@ -349,6 +451,8 @@ struct DatastoreWorker {
     /// the writer since we loaded it, so reload once before failing.
     reader: bool,
     write_protected: Arc<AtomicBool>,
+    /// See [`Datastore::repairs`].
+    repairs: Arc<AtomicU64>,
 }
 
 impl DatastoreWorker {
@@ -367,6 +471,7 @@ impl DatastoreWorker {
             last_heartbeat: HashMap::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
             reader: false,
+            repairs: Arc::default(),
         }
     }
 
@@ -462,11 +567,25 @@ impl DatastoreWorker {
 
         // After the WAL switch: that needs an exclusive lock a concurrent
         // reader would hold up. Encrypted files would need the key; skipped.
+        let mut damaged = Arc::new(AtomicBool::new(false));
         if let DatastoreMethod::File(path) = &method {
-            spawn_integrity_check(path.clone());
+            spawn_integrity_check(path.clone(), damaged.clone());
         }
 
-        let mut ds = DatastoreInstance::new(&conn, !read_only).unwrap();
+        let mut ds = match (DatastoreInstance::new(&conn, !read_only), &method) {
+            // Loading the buckets reads a whole index. If that is what is
+            // damaged, there is no worker to repair it later.
+            (Err(e), DatastoreMethod::File(path))
+                if quick_check(path).is_ok_and(|problems| !problems.is_empty()) =>
+            {
+                error!("Failed to load the buckets of {path}, which is damaged: {e:?}");
+                repair(&mut conn, path, &self.repairs);
+                // The check above may still be reading the old state.
+                damaged = Arc::default();
+                DatastoreInstance::new(&conn, true).unwrap()
+            }
+            (ds, _) => ds.unwrap(),
+        };
 
         // Load persisted privacy filters before serving inserts. The engine
         // starts empty; without this, rules saved in a previous process sit
@@ -482,54 +601,82 @@ impl DatastoreWorker {
                 .as_deref()
                 == Some("pending");
 
-        // Ensure legacy import
+        // Ensure legacy import.
         // Importing writes; a write-protected database cannot take it.
         if self.legacy_import_opts.enabled && !self.write_protected.load(Ordering::SeqCst) {
-            let transaction = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-                Ok(transaction) => transaction,
-                Err(err) => {
-                    panic!("Unable to start immediate transaction on SQLite database! {err}")
-                }
-            };
-            match ds.ensure_legacy_import(
-                &transaction,
-                self.legacy_import_opts.db_path_override.as_deref(),
-                self.legacy_import_opts.force || python_recovery_pending,
-            ) {
-                Ok(_imported) => {
-                    // Mark the obligation satisfied whenever the attempt completed
-                    // without error — a missing legacy database (_imported=false)
-                    // still means there is nothing left to import.
-                    let marked = if python_recovery_pending {
-                        ds.insert_key_value(&transaction, "windows_python_recovery", "done")
-                    } else {
-                        Ok(())
-                    };
-                    match marked {
-                        Ok(()) => {
-                            if let Err(err) = transaction.commit() {
-                                error!("Failed to commit legacy import transaction: {err}");
+            if python_recovery_pending {
+                // Keep windows_python_recovery atomic so a marker-write failure
+                // rolls back the import cleanly and retries on next startup.
+                let transaction = match conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                {
+                    Ok(transaction) => transaction,
+                    Err(err) => {
+                        panic!("Unable to start immediate transaction on SQLite database! {err}")
+                    }
+                };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ds.ensure_legacy_import_with_progress(
+                        &transaction,
+                        self.legacy_import_opts.db_path_override.as_deref(),
+                        true,
+                        self.legacy_import_opts.on_progress.as_ref(),
+                    )
+                }));
+                match result {
+                    Ok(Ok(_imported)) => {
+                        match ds.insert_key_value(&transaction, "windows_python_recovery", "done") {
+                            Ok(()) => {
+                                if let Err(err) = transaction.commit() {
+                                    error!("Failed to commit legacy import transaction: {err}");
+                                }
+                            }
+                            Err(err) => {
+                                error!(
+                                    "Failed to mark windows_python_recovery done (rolling back legacy import): {err:?}"
+                                );
+                                drop(transaction);
                             }
                         }
-                        Err(err) => {
-                            // A panic here would kill the worker and leave the
-                            // datastore unusable. Roll the import back with the
-                            // marker so the still-pending request retries on the
-                            // next start.
-                            error!(
-                                "Failed to mark windows_python_recovery done (rolling back legacy import): {err:?}"
-                            );
-                            drop(transaction);
+                    }
+                    failure => {
+                        error!("Failed to do legacy import (rolling back)");
+                        // The rollback also takes back the failure count, and
+                        // without it every launch would try again.
+                        let source = ds.get_key_value(&transaction, LEGACY_IMPORT_SOURCE_KEY);
+                        let state = ds.get_key_value(&transaction, LEGACY_IMPORT_STATE_KEY);
+                        drop(transaction);
+                        let give_up = failure.is_err()
+                            || state.as_deref().ok() == Some(LEGACY_IMPORT_STATE_FAILED);
+                        if let Err(err) = record_failed_recovery(
+                            &mut conn,
+                            &ds,
+                            source.ok().as_deref(),
+                            state.ok().as_deref(),
+                            give_up,
+                        ) {
+                            error!("Failed to record the failed legacy import: {err}");
+                        }
+                        if let Err(panic) = failure {
+                            std::panic::resume_unwind(panic);
                         }
                     }
                 }
-                Err(err) => {
-                    error!("Failed to do legacy import (rolling back): {:?}", err);
-                    drop(transaction);
+            } else {
+                // Run with autocommit active so the `in_progress` marker and
+                // each event batch commit independently (keeping WAL size
+                // bounded on multi-GB legacy DBs and allowing clean resume if
+                // killed mid-import).
+                if let Err(err) = ds.ensure_legacy_import_with_progress(
+                    &conn,
+                    self.legacy_import_opts.db_path_override.as_deref(),
+                    self.legacy_import_opts.force,
+                    self.legacy_import_opts.on_progress.as_ref(),
+                ) {
+                    error!("Failed to do legacy import: {:?}", err);
                 }
             }
-            // Both create_bucket and ensure_legacy_import mutate caches before
-            // commit. Rebuild them after rollback/commit, never serve phantom rows.
+            // Rebuild caches after import so in-memory state matches disk.
             ds = DatastoreInstance::new(&conn, false).unwrap();
         }
 
@@ -545,6 +692,15 @@ impl DatastoreWorker {
 
         // Start handling and respond to requests
         loop {
+            if let DatastoreMethod::File(path) = &method {
+                if damaged.swap(false, Ordering::AcqRel) && repair(&mut conn, path, &self.repairs) {
+                    // Queries answered from a damaged index may have left
+                    // wrong time spans in the bucket cache.
+                    if let Err(e) = ds.reload_buckets(&conn) {
+                        error!("Failed to reload buckets after the repair: {e:?}");
+                    }
+                }
+            }
             // Monotonic: a wall-clock correction must not stretch the window.
             let last_commit_time = CommitInstant::now();
             let mut tx: Transaction = match conn.transaction_with_behavior(tx_behavior) {
@@ -612,6 +768,7 @@ impl DatastoreWorker {
                     || commit_interval_passed
                     || self.uncommitted_events > 100
                     || self.quit
+                    || damaged.load(Ordering::Acquire)
                 {
                     break;
                 };
@@ -646,6 +803,7 @@ impl DatastoreWorker {
                     // connection is not enough: if that read fails, keep-on-error would
                     // preserve the uncommitted engine (empty after a rolled-back delete).
                     self.privacy_engine = privacy_engine_at_tx_start;
+                    resync_after_failed_commit(&mut ds, &mut self.last_heartbeat, &conn);
                     if let Some((sender, _)) = deferred_ack.take() {
                         sender.respond(Err(DatastoreError::InternalError(format!(
                             "Failed to commit datastore transaction: {err}"
@@ -736,6 +894,23 @@ impl DatastoreWorker {
                     Err(e) => Err(e),
                 }
             }
+            Command::CreateBucketWithEvents(bucket, events) => {
+                if ds.bucket_exists(tx, &bucket.id)? {
+                    return Ok(Response::CreateBucketConflict(bucket, events));
+                }
+                let filtered = if events.is_empty() {
+                    events
+                } else {
+                    self.privacy_engine.filter_events(&bucket.id, events)
+                };
+                match ds.create_bucket_with_events(tx, bucket, filtered) {
+                    Ok(_) => {
+                        self.commit = true;
+                        Ok(Response::Empty())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Command::DeleteBucket(bucketname) => {
                 // A bucket re-created under this id must not merge into the
                 // deleted bucket's cached last event.
@@ -753,7 +928,7 @@ impl DatastoreWorker {
                 Err(e) => Err(e),
             },
             Command::GetBuckets() => Ok(Response::BucketMap(ds.get_buckets())),
-            Command::InsertEvents(bucketname, events) => {
+            Command::InsertEvents(bucketname, events, commit) => {
                 let filtered = self.privacy_engine.filter_events(&bucketname, events);
                 if filtered.is_empty() {
                     return Ok(Response::EventList(vec![]));
@@ -764,7 +939,8 @@ impl DatastoreWorker {
                         self.last_heartbeat.insert(bucketname.to_string(), None); // invalidate last_heartbeat cache
 
                         // Manual timer changes must be durable before the UI confirms them.
-                        self.commit |= ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
+                        self.commit |=
+                            commit || ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
                         Ok(Response::EventList(events))
                     }
                     Err(e) => Err(e),
@@ -776,7 +952,8 @@ impl DatastoreWorker {
                     .map(|e| self.privacy_engine.filter_event(&bucketname, e))
                     .collect(),
             )),
-            Command::Heartbeat(bucketname, event, pulsetime) => {
+            Command::Heartbeat(bucketname, event, pulsetime, commit) => {
+                self.commit |= commit;
                 // Apply privacy filter to heartbeat
                 let filtered = match self.privacy_engine.filter_event(&bucketname, event.clone()) {
                     Some(event) => event,
@@ -831,7 +1008,8 @@ impl DatastoreWorker {
                     Err(e) => Err(e),
                 }
             }
-            Command::DeleteEventsById(bucketname, event_ids) => {
+            Command::DeleteEventsById(bucketname, event_ids, commit) => {
+                self.commit |= commit;
                 // The cached last event may be one of the deleted events; a
                 // heartbeat merging into it would update a missing row. Drop
                 // it even if the delete fails partway.
@@ -1084,16 +1262,27 @@ impl Datastore {
     fn _new_internal(method: DatastoreMethod, legacy_import_opts: LegacyImportOptions) -> Self {
         let (requester, responder) =
             request_channel::channel::<Command, Result<Response, DatastoreError>>();
+        let repairs = Arc::new(AtomicU64::new(0));
+        let worker_repairs = repairs.clone();
         let write_protected = Arc::new(AtomicBool::new(false));
         let worker_flag = write_protected.clone();
         let _thread = thread::spawn(move || {
             let mut di = DatastoreWorker::new(responder, legacy_import_opts, worker_flag);
+            di.repairs = worker_repairs;
             di.work_loop(method);
         });
         Datastore {
             requester,
             write_protected,
+            repairs,
         }
+    }
+
+    /// How often this datastore has repaired its file since it was opened.
+    /// Anything read before the last repair may lack events, although no
+    /// event was written since.
+    pub fn repairs(&self) -> u64 {
+        self.repairs.load(Ordering::Acquire)
     }
 
     /// Send a command to the worker thread and wait for its response.
@@ -1135,6 +1324,24 @@ impl Datastore {
     pub fn create_bucket(&self, bucket: &Bucket) -> Result<(), DatastoreError> {
         let cmd = Command::CreateBucket(bucket.clone());
         _unwrap_empty_response(self.request(cmd)?)
+    }
+
+    /// Create a bucket with attached events without cloning them.
+    /// Returns `Ok(None)` if the bucket was created, or `Ok(Some((bucket, events)))`
+    /// with the untouched inputs if the bucket already exists.
+    pub fn create_bucket_with_events(
+        &self,
+        bucket: Bucket,
+        events: Vec<Event>,
+    ) -> Result<Option<(Bucket, Vec<Event>)>, DatastoreError> {
+        let cmd = Command::CreateBucketWithEvents(bucket, events);
+        match self.request(cmd)? {
+            Response::Empty() => Ok(None),
+            Response::CreateBucketConflict(bucket, events) => Ok(Some((bucket, events))),
+            e => Err(DatastoreError::InternalError(format!(
+                "Invalid response: {e:?}"
+            ))),
+        }
     }
 
     pub fn delete_bucket(&self, bucket_id: &str) -> Result<(), DatastoreError> {
@@ -1204,7 +1411,20 @@ impl Datastore {
         bucket_id: &str,
         events: &[Event],
     ) -> Result<Vec<Event>, DatastoreError> {
-        let cmd = Command::InsertEvents(bucket_id.to_string(), events.to_vec());
+        self.insert_events_with_commit(bucket_id, events, false)
+    }
+
+    /// Like [`Self::insert_events`], optionally awaiting this write's own commit.
+    /// With `commit`, a failed commit is returned here. An insert/force_commit
+    /// pair cannot report it: an insert of more than 100 events commits in its
+    /// own batch, so the force_commit that follows commits an empty transaction.
+    pub fn insert_events_with_commit(
+        &self,
+        bucket_id: &str,
+        events: &[Event],
+        commit: bool,
+    ) -> Result<Vec<Event>, DatastoreError> {
+        let cmd = Command::InsertEvents(bucket_id.to_string(), events.to_vec(), commit);
         match self.request(cmd)? {
             Response::EventList(events) => Ok(events),
             _ => panic!("Invalid response"),
@@ -1232,7 +1452,18 @@ impl Datastore {
         heartbeat: Event,
         pulsetime: f64,
     ) -> Result<Event, DatastoreError> {
-        let cmd = Command::Heartbeat(bucket_id.to_string(), heartbeat, pulsetime);
+        self.heartbeat_with_commit(bucket_id, heartbeat, pulsetime, false)
+    }
+
+    /// Like [`Self::heartbeat`], optionally awaiting this write's own commit.
+    pub fn heartbeat_with_commit(
+        &self,
+        bucket_id: &str,
+        heartbeat: Event,
+        pulsetime: f64,
+        commit: bool,
+    ) -> Result<Event, DatastoreError> {
+        let cmd = Command::Heartbeat(bucket_id.to_string(), heartbeat, pulsetime, commit);
         match self.request(cmd)? {
             Response::Event(e) => Ok(e),
             _ => panic!("Invalid response"),
@@ -1305,7 +1536,17 @@ impl Datastore {
         bucket_id: &str,
         event_ids: Vec<i64>,
     ) -> Result<(), DatastoreError> {
-        let cmd = Command::DeleteEventsById(bucket_id.to_string(), event_ids);
+        self.delete_events_by_id_with_commit(bucket_id, event_ids, false)
+    }
+
+    /// Like [`Self::delete_events_by_id`], optionally awaiting this write's own commit.
+    pub fn delete_events_by_id_with_commit(
+        &self,
+        bucket_id: &str,
+        event_ids: Vec<i64>,
+        commit: bool,
+    ) -> Result<(), DatastoreError> {
+        let cmd = Command::DeleteEventsById(bucket_id.to_string(), event_ids, commit);
         _unwrap_empty_response(self.request(cmd)?)
     }
 
@@ -1421,6 +1662,49 @@ impl Datastore {
 }
 
 #[cfg(test)]
+mod resync_after_failed_commit_tests {
+    use std::collections::HashMap;
+
+    use aw_models::{Bucket, Event};
+    use rusqlite::Connection;
+
+    use super::resync_after_failed_commit;
+    use crate::{DatastoreError, DatastoreInstance};
+
+    fn bucket(id: &str) -> Bucket {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "type": "test", "client": "test", "hostname": "test"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn drops_changes_the_database_does_not_hold() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        let tx = conn.transaction().unwrap();
+        ds.create_bucket(&tx, bucket("kept")).unwrap();
+        tx.commit().unwrap();
+
+        // A batch that does not reach the database, as after a failed commit.
+        let tx = conn.transaction().unwrap();
+        ds.create_bucket(&tx, bucket("rolled-back")).unwrap();
+        ds.delete_bucket(&tx, "kept").unwrap();
+        let mut last_heartbeat = HashMap::new();
+        last_heartbeat.insert("kept".to_string(), Some(Event::default()));
+        tx.rollback().unwrap();
+
+        resync_after_failed_commit(&mut ds, &mut last_heartbeat, &conn);
+        assert!(ds.get_bucket("kept").is_ok());
+        assert!(matches!(
+            ds.get_bucket("rolled-back"),
+            Err(DatastoreError::NoSuchBucket(_))
+        ));
+        assert!(last_heartbeat.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod sqlite_readonly_uri_tests {
     use super::sqlite_readonly_uri;
 
@@ -1465,7 +1749,9 @@ mod sqlite_readonly_uri_tests {
 
 #[cfg(test)]
 mod integrity_tests {
-    use super::{quick_check, Datastore};
+    use super::{quick_check, rebuild_indexes, Datastore};
+    use crate::index_repair::replace_indexes;
+    use aw_models::Event;
     use rusqlite::Connection;
     use std::io::{Seek, SeekFrom, Write};
 
@@ -1508,6 +1794,115 @@ mod integrity_tests {
 
         let problems = quick_check(path.to_str().unwrap()).unwrap();
         assert!(!problems.is_empty(), "corruption went unreported");
+    }
+
+    /// A closed database with 5000 events, one page of it overwritten: the
+    /// root of the table or index `name`.
+    fn damaged_db(dir: &tempfile::TempDir, name: &str) -> String {
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        let bucket = serde_json::json!({
+            "id": "b", "type": "t", "client": "c", "hostname": "h"
+        });
+        ds.create_bucket(&serde_json::from_value(bucket).unwrap())
+            .unwrap();
+        let events = (0..5000).map(|i| event(i * 60)).collect::<Vec<_>>();
+        ds.insert_events("b", &events).unwrap();
+        ds.close();
+
+        let conn = Connection::open(&path).unwrap();
+        let page: u64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start((page - 1) * 4096)).unwrap();
+        file.write_all(&[0; 4096]).unwrap();
+        path
+    }
+
+    fn event(second: i64) -> Event {
+        Event {
+            id: None,
+            timestamp: chrono::DateTime::from_timestamp(1_700_000_000 + second, 0).unwrap(),
+            duration: chrono::Duration::seconds(30),
+            data: serde_json::Map::new(),
+        }
+    }
+
+    fn copies(dir: &tempfile::TempDir) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_str().unwrap().contains(".corrupt-"))
+            .collect()
+    }
+
+    #[test]
+    fn damaged_index_is_rebuilt_without_losing_events() {
+        for index in [
+            "bucket_id_index",
+            "events_bucketrow_starttime_endtime_index",
+            "events_bucketrow_endtime_starttime_index",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = damaged_db(&dir, index);
+            assert!(!quick_check(&path).unwrap().is_empty());
+
+            let ds = Datastore::new(path.clone(), false);
+            // The check runs in the background, and the worker repairs after
+            // the first request that follows it.
+            for _ in 0..600 {
+                let _ = ds.get_buckets();
+                if !copies(&dir).is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+            let events = ds.get_events("b", None, None, None).unwrap();
+            assert_eq!(events.len(), 5001, "{index}");
+            assert_eq!(ds.repairs(), 1, "{index}");
+            ds.close();
+
+            assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new(), "{index}");
+            let copies = copies(&dir);
+            assert_eq!(copies.len(), 1, "{index}");
+            let copy = copies[0].to_str().unwrap();
+            assert!(!quick_check(copy).unwrap().is_empty(), "{index}");
+        }
+    }
+
+    #[test]
+    fn leftover_pages_do_not_cause_another_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = damaged_db(&dir, "bucket_id_index");
+        let mut conn = Connection::open(&path).unwrap();
+        // Without the VACUUM, as when that fails.
+        assert!(replace_indexes(&mut conn, &path).unwrap().is_some());
+        assert!(!quick_check(&path).unwrap().is_empty());
+
+        assert!(rebuild_indexes(&mut conn, &path).unwrap().is_none());
+        assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
+        assert_eq!(copies(&dir).len(), 1);
+    }
+
+    #[test]
+    fn damaged_table_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = damaged_db(&dir, "events");
+        let before = std::fs::read(&path).unwrap();
+
+        let mut conn = Connection::open(&path).unwrap();
+        assert!(rebuild_indexes(&mut conn, &path).is_err());
+        drop(conn);
+
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert!(copies(&dir).is_empty());
     }
 
     #[test]

@@ -188,29 +188,27 @@ pub fn build_desktop_canonical_events(params: &DesktopQueryParams) -> String {
         escape_doublequote(&params.bid_window)
     ));
 
-    // Fetch not-afk events
-    if params.base.filter_afk {
-        let mut not_afk_query = format!(
-            "not_afk = flood(query_bucket(find_bucket(\"{}\")));
+    // Fetch not-afk events, also without the filter: full_desktop_query returns them
+    let mut not_afk_query = format!(
+        "not_afk = flood(query_bucket(find_bucket(\"{}\")));
 not_afk = filter_keyvals(not_afk, \"status\", [\"not-afk\"])",
-            escape_doublequote(&params.bid_afk)
-        );
+        escape_doublequote(&params.bid_afk)
+    );
 
-        // Add treat_as_active functionality if pattern is provided
-        if let Some(ref pattern) = params.always_active_pattern {
-            not_afk_query.push_str(&format!(
-                ";
+    // Add treat_as_active functionality if pattern is provided
+    if let Some(ref pattern) = params.always_active_pattern {
+        not_afk_query.push_str(&format!(
+            ";
 not_treat_as_afk = filter_keyvals_regex(events, \"app\", \"{}\");
 not_afk = period_union(not_afk, not_treat_as_afk);
 not_treat_as_afk = filter_keyvals_regex(events, \"title\", \"{}\");
 not_afk = period_union(not_afk, not_treat_as_afk)",
-                escape_doublequote(pattern),
-                escape_doublequote(pattern)
-            ));
-        }
-
-        query.push(not_afk_query);
+            escape_doublequote(pattern),
+            escape_doublequote(pattern)
+        ));
     }
+
+    query.push(not_afk_query);
 
     // Add browser events if any browser buckets specified
     if !params.base.bid_browsers.is_empty() {
@@ -228,15 +226,19 @@ not_afk = period_union(not_afk, audible_events)"
     // Filter out window events when user was AFK
     if params.base.filter_afk {
         query.push("events = filter_period_intersect(events, not_afk)".to_string());
+        // After the audible period_union above, so that audible tabs stay counted
+        if !params.base.bid_browsers.is_empty() {
+            query.push(
+                "browser_events = filter_period_intersect(browser_events, not_afk)".to_string(),
+            );
+        }
     }
 
-    // Add categorization if classes specified
-    if !params.base.classes.is_empty() {
-        query.push(format!(
-            "events = categorize(events, {});",
-            serialize_classes(&params.base.classes)
-        ));
-    }
+    // An empty class list still categorizes, so that events read as Uncategorized
+    query.push(format!(
+        "events = categorize(events, {})",
+        serialize_classes(&params.base.classes)
+    ));
 
     // Filter categories if specified
     if !params.base.filter_classes.is_empty() {
@@ -246,7 +248,7 @@ not_afk = period_union(not_afk, audible_events)"
         ));
     }
 
-    query.join(";\n")
+    query.join(";\n") + ";"
 }
 
 pub fn build_android_canonical_events(params: &AndroidQueryParams) -> String {
@@ -261,13 +263,11 @@ pub fn build_android_canonical_events(params: &AndroidQueryParams) -> String {
     // Merge events by app
     query.push("events = merge_events_by_keys(events, [\"app\"])".to_string());
 
-    // Add categorization if classes specified
-    if !params.base.classes.is_empty() {
-        query.push(format!(
-            "events = categorize(events, {});",
-            serialize_classes(&params.base.classes)
-        ));
-    }
+    // An empty class list still categorizes, so that events read as Uncategorized
+    query.push(format!(
+        "events = categorize(events, {})",
+        serialize_classes(&params.base.classes)
+    ));
 
     // Filter categories if specified
     if !params.base.filter_classes.is_empty() {
@@ -277,7 +277,7 @@ pub fn build_android_canonical_events(params: &AndroidQueryParams) -> String {
         ));
     }
 
-    query.join(";\n")
+    query.join(";\n") + ";"
 }
 
 pub fn build_browser_events(params: &DesktopQueryParams) -> String {
@@ -597,5 +597,125 @@ mod tests {
         // Should contain categorization
         assert!(query.contains("events = categorize"));
         assert!(query.contains("test"));
+    }
+
+    /// Runs the desktop and Android queries over one hour of which the first 10 minutes are
+    /// not-afk, and returns the desktop result.
+    fn run_queries(base: QueryParamsBase, audible: bool) -> serde_json::Value {
+        use aw_datastore::Datastore;
+        use aw_models::{Bucket, Event, TimeInterval};
+        use serde_json::json;
+
+        let ds = Datastore::new_in_memory(false);
+        let insert = |bucket: &str, events: &[(u32, u32, serde_json::Value)]| {
+            let b: Bucket = serde_json::from_value(
+                json!({"id": bucket, "type": "t", "client": "t", "hostname": "h"}),
+            )
+            .unwrap();
+            ds.create_bucket(&b).unwrap();
+            let events: Vec<Event> = events
+                .iter()
+                .map(|(minute, minutes, data)| {
+                    serde_json::from_value(json!({
+                        "timestamp": format!("2026-01-01T12:{minute:02}:00Z"),
+                        "duration": minutes * 60,
+                        "data": data,
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            ds.insert_events(bucket, &events).unwrap();
+        };
+        let window = json!({"app": "Google Chrome", "title": "x"});
+        insert("window", &[(0, 60, window.clone())]);
+        insert("android", &[(0, 60, window)]);
+        insert(
+            "afk",
+            &[
+                (0, 10, json!({"status": "not-afk"})),
+                (10, 50, json!({"status": "afk"})),
+            ],
+        );
+        let tab = json!({"url": "https://example.com/a", "title": "x", "audible": audible});
+        insert("chrome", &[(0, 60, tab)]);
+        let ti =
+            TimeInterval::new_from_string("2026-01-01T00:00:00Z/2026-01-02T00:00:00Z").unwrap();
+        let run = |query: &str| {
+            let result = aw_query::query(query, &ti, &ds)
+                .unwrap_or_else(|e| panic!("{e:?} in query:\n{query}"));
+            serde_json::to_value(result).unwrap()
+        };
+
+        let android = build_android_canonical_events(&AndroidQueryParams {
+            base: base.clone(),
+            bid_android: "android".to_string(),
+        });
+        // Appended the same way as in aw-server's androidQuery
+        run(&format!("{android}\nRETURN = events;"));
+
+        run(&full_desktop_query(&DesktopQueryParams {
+            base,
+            bid_window: "window".to_string(),
+            bid_afk: "afk".to_string(),
+            always_active_pattern: None,
+        }))
+    }
+
+    #[test]
+    fn test_queries_run() {
+        use serde_json::json;
+
+        let browsers = vec!["chrome".to_string()];
+        let work = vec![vec!["Work".to_string()]];
+        let defaults = crate::classes::default_classes;
+        for (classes, filter_classes, filter_afk, bid_browsers) in [
+            (defaults(), vec![], true, vec![]),
+            (vec![], vec![], true, vec![]),
+            (vec![], vec![], true, browsers.clone()),
+            (defaults(), work, true, vec![]),
+            (defaults(), vec![], false, vec![]),
+            (vec![], vec![], false, browsers),
+        ] {
+            let filtered = !filter_classes.is_empty();
+            let has_browser = !bid_browsers.is_empty();
+            let base = QueryParamsBase {
+                bid_browsers,
+                classes,
+                filter_classes,
+                filter_afk,
+                include_audible: true,
+            };
+            let case = format!("{base:?}");
+            let result = run_queries(base, false);
+
+            let seconds = if filter_afk { 600.0 } else { 3600.0 };
+            let window = if filtered { 0.0 } else { seconds };
+            let browser = if has_browser { seconds } else { 0.0 };
+            assert_eq!(result["window"]["duration"], json!(window), "{case}");
+            assert_eq!(result["browser"]["duration"], json!(browser), "{case}");
+            let active = &result["window"]["active_events"][0]["duration"];
+            assert_eq!(active, &json!(600.0), "{case}");
+            if !filtered {
+                assert_eq!(
+                    result["window"]["cat_events"][0]["data"]["$category"],
+                    json!(["Uncategorized"]),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_audible_browser_time_is_active() {
+        let base = QueryParamsBase {
+            bid_browsers: vec!["chrome".to_string()],
+            classes: vec![],
+            filter_classes: vec![],
+            filter_afk: true,
+            include_audible: true,
+        };
+        let result = run_queries(base, true);
+        assert_eq!(result["window"]["duration"], serde_json::json!(3600.0));
+        assert_eq!(result["browser"]["duration"], serde_json::json!(3600.0));
     }
 }

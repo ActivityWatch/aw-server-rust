@@ -161,16 +161,13 @@ pub fn sync_run(
     // open (or abort on) peer databases at all — pushing only uses the local
     // staging datastore, and unreadable/incompatible peers would otherwise
     // block or silently taint a push pass.
+    let pulling = mode == SyncMode::Pull || mode == SyncMode::Both;
     let mut ds_remotes = Vec::new();
-    if mode == SyncMode::Pull || mode == SyncMode::Both {
+    let mut open_err: Option<String> = None;
+    if pulling {
         match open_peer_datastores(&selection.selected, &mut report, true) {
             Ok(opened) => ds_remotes = opened,
-            Err(e) => {
-                report.finish();
-                crate::report::persist_last_report_warn(&report);
-                close_opened_datastores(&ds_remotes, &ds_localremote);
-                return Err(e.into());
-            }
+            Err(e) => open_err = Some(e),
         }
     }
 
@@ -182,34 +179,20 @@ pub fn sync_run(
         );
     }
 
-    // Pull
-    if mode == SyncMode::Pull || mode == SyncMode::Both {
-        info!("Pulling...");
-        let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = ds_remotes
-            .iter()
-            .map(|(db, ds)| (db, ds as &dyn AccessMethod))
-            .collect();
-        if let Err(e) = pull_from_remotes(&remotes, client, sync_spec, &mut report, true) {
-            report.finish();
-            crate::report::persist_last_report_warn(&report);
-            close_opened_datastores(&ds_remotes, &ds_localremote);
-            return Err(e.into());
-        }
-    }
-
-    // Push local server buckets to sync folder
-    if let Some(ds_local) = &ds_localremote {
-        info!("Pushing...");
-        match sync_datastores(client, ds_local, true, Some(device_id), sync_spec) {
-            Ok(buckets) => report.pushed = buckets,
-            Err(e) => {
-                report.record_push_failure(&e);
-                report.finish();
-                crate::report::persist_last_report_warn(&report);
-                close_opened_datastores(&ds_remotes, &ds_localremote);
-                return Err(e.into());
-            }
-        }
+    let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = ds_remotes
+        .iter()
+        .map(|(db, ds)| (db, ds as &dyn AccessMethod))
+        .collect();
+    let peers = pulling.then_some(match open_err {
+        Some(e) => Err(e),
+        None => Ok(remotes.as_slice()),
+    });
+    let staging = ds_localremote.as_ref().map(|ds| ds as &dyn AccessMethod);
+    if let Err(e) = pull_then_push(peers, client, staging, device_id, sync_spec, &mut report) {
+        report.finish();
+        crate::report::persist_last_report_warn(&report);
+        close_opened_datastores(&ds_remotes, &ds_localremote);
+        return Err(e.into());
     }
 
     // Close open database connections
@@ -226,6 +209,64 @@ pub fn sync_run(
 
     report.finish();
     Ok(report)
+}
+
+/// Peers opened for a pull, or why none could be opened.
+type OpenedPeers<'a> = Result<&'a [(&'a RemoteDb, &'a dyn AccessMethod)], String>;
+
+/// One pass's pull phase, then its push phase.
+///
+/// `peers` is `None` when the pass does not pull, and `Err` when every
+/// discovered peer failed to open. `staging` is `None` when it does not push.
+///
+/// A failed pull is about other devices' data and must not stop this device
+/// publishing its own: when one bad peer breaks every device's pull, an early
+/// return meant none of them pushed, so the outage spread to the whole sync
+/// group (ActivityWatch/aw-server-rust#875, item 8). The push therefore always
+/// runs. A pull failure is recorded and returned after it; when the push fails
+/// too, both errors are returned.
+fn pull_then_push(
+    peers: Option<OpenedPeers<'_>>,
+    local: &dyn AccessMethod,
+    staging: Option<&dyn AccessMethod>,
+    device_id: &str,
+    sync_spec: &SyncSpec,
+    report: &mut SyncReport,
+) -> Result<(), String> {
+    let mut pull_err = None;
+    if let Some(peers) = peers {
+        info!("Pulling...");
+        let pulled =
+            peers.and_then(|remotes| pull_from_remotes(remotes, local, sync_spec, report, true));
+        if let Err(e) = pulled {
+            if staging.is_some() {
+                warn!("Pull failed, still pushing local data: {e}");
+            } else {
+                warn!("Pull failed: {e}");
+            }
+            report.record_pull_phase_failure(&e);
+            pull_err = Some(e);
+        }
+    }
+
+    if let Some(staging) = staging {
+        info!("Pushing...");
+        match sync_datastores(local, staging, true, Some(device_id), sync_spec) {
+            Ok(buckets) => report.pushed = buckets,
+            Err(e) => {
+                report.record_push_failure(&e);
+                return Err(match pull_err {
+                    Some(p) => format!("pull failed: {p}; push failed: {e}"),
+                    None => e,
+                });
+            }
+        }
+    }
+
+    match pull_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Stop datastore worker threads. Drop alone does not wait for the sqlite
@@ -1063,6 +1104,60 @@ fn reconcile_updated_events(
     Ok(())
 }
 
+/// The `end` for fetching the page of events that is older than `page` (oldest first), or `None`
+/// if there's nothing older left: then `page` has fewer events than requested.
+///
+/// Naively taking `oldest.timestamp - 1ns` silently drops events if the page happens to end
+/// mid-run of same-timestamp events: anything else at that exact timestamp would fall outside
+/// the next page's range. So the next page (whose `end` is inclusive) fetches the whole tied run
+/// at the oldest timestamp again, and `drop_border` takes out what `page` has already.
+///
+/// Pathological case: every event in the full page shares the exact same timestamp, so we can't
+/// tell where the tied run ends without an unbounded query. This can't occur with AW's event
+/// model in practice (activity records span seconds+) — accept the page as-is rather than
+/// looping forever.
+fn next_page_end(page: &[Event]) -> Option<DateTime<Utc>> {
+    if page.len() < BATCH_SIZE {
+        return None;
+    }
+    let (oldest, newest) = (page.first()?, page.last()?);
+    if newest.timestamp == oldest.timestamp {
+        Some(oldest.timestamp - Duration::nanoseconds(1))
+    } else {
+        Some(oldest.timestamp)
+    }
+}
+
+/// Drops the events from `page` that the page after it starts with (`border`).
+///
+/// They start at the `end` that `page` was fetched with. `get_events` cuts events off there, so
+/// these copies have no duration left, while the page after it has them whole.
+///
+/// Known limit: if several events start at that very time and the page after it has only some of
+/// them, the others are in `page` alone, and stay without their duration.
+fn drop_border(page: &mut Vec<Event>, border: &[Event]) {
+    let mut border: Vec<&Event> = border.iter().collect();
+    page.retain(|e| {
+        let same = |b: &&Event| b.timestamp == e.timestamp && b.data == e.data;
+        match border.iter().position(same) {
+            Some(i) => {
+                border.swap_remove(i);
+                false
+            }
+            None => true,
+        }
+    });
+}
+
+/// A page that `sync_one` found on its way back and fetches again when it is its turn.
+struct PlannedPage {
+    end: DateTime<Utc>,
+    /// The oldest timestamp in it
+    oldest: DateTime<Utc>,
+    /// The events at `end` that the page after it has, too
+    border: Vec<Event>,
+}
+
 /// Syncs a single bucket from one datastore to another
 fn sync_one(
     ds_from: &dyn AccessMethod,
@@ -1161,152 +1256,132 @@ fn sync_one(
         std::collections::HashMap::new()
     };
 
-    // Fetch events in bounded chunks to avoid OOM on devices with limited RAM (e.g. Android).
-    // get_events returns events in descending order (newest first), so we paginate backwards
-    // using the `end` parameter. Each chunk is written to `ds_to` as soon as it is fetched,
-    // so peak memory is O(BATCH_SIZE), not O(total events in the bucket).
+    // Fetch events in bounded pages to avoid OOM on devices with limited RAM (e.g. Android).
+    // get_events returns the newest events first, so the pages can only be found by walking
+    // backwards from the newest event, using the `end` parameter.
     //
-    // Each chunk is reversed before writing so events are inserted oldest-first (matching the
-    // insertion order in the source DB). This preserves consistent ID assignment across source
-    // and destination, which the sync tests rely on.
+    // They must be *written* oldest first, though. The next pass resumes at the newest event in
+    // `ds_to`, so whatever is there has to be complete up to that event. If the newest page were
+    // written first and this pass stopped halfway (device switched off, server gone), or a peer
+    // imported a copy of the file taken halfway, all the older events would never be fetched
+    // again (ActivityWatch/aw-server-rust#875).
     //
-    // Heartbeat semantics at the resume boundary: we use heartbeat() for the globally-oldest
-    // new event ONLY in the single-page case (pages_written == 0 when is_last_fetch fires).
-    // In that case dest's "last event" is still the pre-sync resume-boundary row, so
-    // heartbeat() can correctly merge an adjacent new event into it.
-    //
-    // In the multi-page case (pages_written > 0), newer pages have already been inserted and
-    // dest's "last event" is no longer the resume boundary — heartbeat() would compare against
-    // the wrong row and skip the merge anyway. Inserting the oldest event directly is correct.
-    let mut fetch_end: Option<DateTime<Utc>> = None;
-    let mut events_sent = 0usize;
-    let mut pages_written = 0u32;
-
-    loop {
-        let raw = ds_from.get_events(
+    // So walk back once and note where each page ends, then write from the oldest page to the
+    // newest. The two pages at the ends are kept and only those in between are fetched again, so
+    // peak memory stays O(BATCH_SIZE), not O(total events in the bucket).
+    let fetch_page = |end: Option<DateTime<Utc>>| -> Result<Vec<Event>, String> {
+        let mut page = ds_from.get_events(
             bucket_from.id.as_str(),
             resume_sync_at,
-            fetch_end,
+            end,
             Some(BATCH_SIZE as u64),
         )?;
-
-        if raw.is_empty() {
-            break;
-        }
-
-        // Fewer events than requested means there's nothing older left to fetch.
-        let is_last_fetch = raw.len() < BATCH_SIZE;
-
-        let mut chunk: Vec<Event> = raw
-            .into_iter()
-            .map(|mut e| {
-                // Unset ID on events, as they are not globally unique
-                e.id = None;
-                e
-            })
+        // Oldest first. This also preserves consistent ID assignment across source and
+        // destination, which the sync tests rely on.
+        page.reverse();
+        // Unset ID on events, as they are not globally unique
+        page.iter_mut().for_each(|e| e.id = None);
+        Ok(page)
+    };
+    let mut newest_page: Option<Vec<Event>> = None;
+    let mut pages_between: Vec<PlannedPage> = Vec::new(); // newest page first
+    let mut page = fetch_page(None)?;
+    let mut fetched_with: Option<(DateTime<Utc>, Vec<Event>)> = None; // `end` and `border` of `page`
+    while let Some(next_end) = next_page_end(&page) {
+        let older = fetch_page(Some(next_end))?;
+        let newer = std::mem::replace(&mut page, older);
+        let next_border = newer
+            .iter()
+            .take_while(|e| e.timestamp == next_end)
+            .cloned()
             .collect();
-
-        if !is_last_fetch {
-            // chunk is in DESC order (newest first); chunk.last() = oldest in this (full) page.
-            // Naively setting the next `end` to `oldest.timestamp - 1ns` silently drops events
-            // if the page happens to end mid-run of same-timestamp events: anything else at
-            // that exact timestamp would fall outside the next page's range. Guard against that
-            // by dropping ALL trailing events at `boundary_ts` from this page and leaving them
-            // for the next fetch (whose `end = boundary_ts` is inclusive, so it re-fetches
-            // the whole tied run at once).
-            //
-            // Note: we must drop the boundary event itself, not just its duplicates. Keeping
-            // one copy in this chunk while also setting `fetch_end = Some(boundary_ts)` (inclusive)
-            // would cause that event to be fetched again next page, producing a duplicate row.
-            // `raw` was non-empty and `chunk` is a 1:1 map of it, so both ends exist.
-            let (Some(oldest), Some(newest)) = (chunk.last(), chunk.first()) else {
-                return Err(format!(
-                    "Empty event page while syncing bucket '{}'",
-                    bucket_from.id
-                ));
-            };
-            let boundary_ts = oldest.timestamp;
-            if newest.timestamp != boundary_ts {
-                // Safe to pop all boundary_ts events: the `if` guard ensures at least one
-                // earlier event (with a different timestamp) remains in the chunk.
-                while chunk.last().is_some_and(|e| e.timestamp == boundary_ts) {
-                    chunk.pop();
-                }
-                fetch_end = Some(boundary_ts);
-            } else {
-                // Pathological case: every event in this full page shares the exact same
-                // timestamp, so we can't tell where the tied run ends without an unbounded
-                // query. This can't occur with AW's event model in practice (activity records
-                // span seconds+) — accept the page as-is rather than looping forever.
-                fetch_end = Some(boundary_ts - Duration::nanoseconds(1));
-            }
-
-            // Reverse to ASC order (oldest first) before inserting.
-            chunk.reverse();
-            events_sent += chunk.len();
-            pages_written += 1;
-            for batch in chunk.chunks(BATCH_SIZE) {
-                print!("({}/…)\r", events_sent);
-                ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
-            }
-        } else {
-            // Last (oldest) page: process oldest-first to preserve ID ordering.
-            chunk.reverse(); // chunk is now ASC (oldest first)
-
-            // Dedup: skip boundary events already in the destination, up to the count
-            // confirmed present there. Consuming from the count (rather than a blanket
-            // `contains` check) means a source page with MORE occurrences of a fingerprint
-            // than exist in the destination still lets the extra ones through as genuinely
-            // new — a plain set would silently drop all of them. Handles the duration=0
-            // re-import, same-timestamp tie, and clipped-overlap cases (#711). Fingerprint
-            // must match the (end_time, data) scheme used to build `boundary_dedup` above —
-            // see the comment there for why.
-            if !boundary_dedup.is_empty() {
-                let mut remaining = boundary_dedup.clone();
-                let before_dedup = chunk.len();
-                chunk.retain(|e| {
-                    let fp = (
-                        (e.timestamp + e.duration)
-                            .timestamp_nanos_opt()
-                            .unwrap_or(0),
-                        serde_json::to_string(&e.data).unwrap_or_default(),
-                    );
-                    match remaining.get_mut(&fp) {
-                        Some(count) if *count > 0 => {
-                            *count -= 1;
-                            false
-                        }
-                        _ => true,
-                    }
-                });
-                let skipped = before_dedup - chunk.len();
-                if skipped > 0 {
-                    info!("  - Skipped {} boundary duplicate(s)", skipped);
-                }
-            }
-
-            // Use heartbeat() for the oldest event only in the single-page case:
-            // dest's "last event" is still the pre-sync resume-boundary row, so heartbeat()
-            // can correctly merge an adjacent new event into it (delta=0.0 → exact adjacency).
-            // In multi-page syncs, newer pages are already in dest, so heartbeat() would
-            // compare against the wrong row — insert directly instead.
-            if !chunk.is_empty() && pages_written == 0 {
-                let oldest = chunk.remove(0);
-                ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
-                events_sent += 1;
-            }
-
-            // Insert the remaining events from the last page in ASC order.
-            if !chunk.is_empty() {
-                events_sent += chunk.len();
-                for batch in chunk.chunks(BATCH_SIZE) {
-                    print!("({}/…)\r", events_sent);
-                    ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
-                }
-            }
-
-            break;
+        match fetched_with.replace((next_end, next_border)) {
+            None => newest_page = Some(newer),
+            Some((end, border)) => pages_between.push(PlannedPage {
+                end,
+                oldest: newer[0].timestamp,
+                border,
+            }),
         }
+    }
+    let mut oldest_page = page;
+    if let Some((_, border)) = fetched_with {
+        drop_border(&mut oldest_page, &border);
+    }
+
+    // Dedup: skip boundary events already in the destination, up to the count
+    // confirmed present there. Consuming from the count (rather than a blanket
+    // `contains` check) means a source page with MORE occurrences of a fingerprint
+    // than exist in the destination still lets the extra ones through as genuinely
+    // new — a plain set would silently drop all of them. Handles the duration=0
+    // re-import, same-timestamp tie, and clipped-overlap cases (#711). Fingerprint
+    // must match the (end_time, data) scheme used to build `boundary_dedup` above —
+    // see the comment there for why.
+    let mut remaining = boundary_dedup;
+    let mut skip_known = |page: &mut Vec<Event>| {
+        if remaining.is_empty() {
+            return;
+        }
+        let before_dedup = page.len();
+        page.retain(|e| {
+            let fp = (
+                (e.timestamp + e.duration)
+                    .timestamp_nanos_opt()
+                    .unwrap_or(0),
+                serde_json::to_string(&e.data).unwrap_or_default(),
+            );
+            match remaining.get_mut(&fp) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    false
+                }
+                _ => true,
+            }
+        });
+        let skipped = before_dedup - page.len();
+        if skipped > 0 {
+            info!("  - Skipped {} boundary duplicate(s)", skipped);
+        }
+    };
+    skip_known(&mut oldest_page);
+
+    // Use heartbeat() for the oldest event in the single-page case: the destination's last
+    // event is the resume-boundary row, so heartbeat() can merge an adjacent new event into it
+    // (delta=0.0 → exact adjacency). Longer syncs insert it as an event of its own.
+    if newest_page.is_none() && !oldest_page.is_empty() {
+        let oldest = oldest_page.remove(0);
+        ds_to.heartbeat(bucket_to.id.as_str(), oldest, 0.0)?;
+    }
+
+    let mut events_sent = 0usize;
+    let mut write_page = |page: Vec<Event>| -> Result<(), String> {
+        if page.is_empty() {
+            return Ok(());
+        }
+        events_sent += page.len();
+        print!("({}/…)\r", events_sent);
+        ds_to.insert_events(bucket_to.id.as_str(), page)
+    };
+    write_page(oldest_page)?;
+    for planned in pages_between.iter().rev() {
+        let mut page = fetch_page(Some(planned.end))?;
+        // Events may have been added to the source since this page was planned (e.g. by an
+        // importer), or deleted. If the page now begins later than it did, there is a gap before
+        // it; if it begins earlier, it repeats what is written already. So stop here: that much
+        // is complete, and the next pass continues from there.
+        if page.first().map(|e| e.timestamp) != Some(planned.oldest) {
+            return Err(format!(
+                "Bucket '{}' changed during sync, the next pass will continue",
+                bucket_from.id
+            ));
+        }
+        drop_border(&mut page, &planned.border);
+        skip_known(&mut page);
+        write_page(page)?;
+    }
+    if let Some(mut page) = newest_page {
+        skip_known(&mut page);
+        write_page(page)?;
     }
 
     let eventcount_to_new = ds_to.get_event_count(bucket_to.id.as_str())?;
@@ -1709,6 +1784,262 @@ mod boundary_dedup_multipage_tests {
 }
 
 #[cfg(test)]
+mod interrupted_sync_tests {
+    //! A pass that stops halfway has to leave a complete beginning of the source's history
+    //! behind: the next pass resumes at the newest event it finds in the destination, and so
+    //! does a peer that imports a copy of the staging file taken halfway
+    //! (ActivityWatch/aw-server-rust#875). BATCH_SIZE is 5 under `#[cfg(test)]`.
+    use super::*;
+    use std::cell::Cell;
+
+    const EVENTS: i64 = 23; // five pages
+    const SYNCED: &str = "bucket-0-synced-from-device-0";
+
+    /// Passes everything on to `ds`, but fails from the write number `fails_at` on, and calls
+    /// `before_fetch` with the number of every fetch.
+    struct Proxy<'a> {
+        ds: &'a Datastore,
+        writes: Cell<usize>,
+        fails_at: usize,
+        fetches: Cell<usize>,
+        before_fetch: Box<dyn Fn(usize) + 'a>,
+    }
+
+    impl<'a> Proxy<'a> {
+        fn new(ds: &'a Datastore) -> Self {
+            Proxy {
+                ds,
+                writes: Cell::new(0),
+                fails_at: usize::MAX,
+                fetches: Cell::new(0),
+                before_fetch: Box::new(|_| ()),
+            }
+        }
+        fn write(&self) -> Result<(), String> {
+            if self.writes.get() >= self.fails_at {
+                return Err("the destination is gone".to_string());
+            }
+            self.writes.set(self.writes.get() + 1);
+            Ok(())
+        }
+    }
+
+    impl std::fmt::Debug for Proxy<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Proxy({:?})", self.ds)
+        }
+    }
+
+    impl AccessMethod for Proxy<'_> {
+        fn get_buckets(&self) -> Result<HashMap<String, Bucket>, String> {
+            AccessMethod::get_buckets(self.ds)
+        }
+        fn get_bucket(&self, bucket_id: &str) -> Result<Bucket, DatastoreError> {
+            AccessMethod::get_bucket(self.ds, bucket_id)
+        }
+        fn create_bucket(&self, bucket: &Bucket) -> Result<(), DatastoreError> {
+            AccessMethod::create_bucket(self.ds, bucket)
+        }
+        fn get_events(
+            &self,
+            bucket_id: &str,
+            start: Option<DateTime<Utc>>,
+            end: Option<DateTime<Utc>>,
+            limit: Option<u64>,
+        ) -> Result<Vec<Event>, String> {
+            (self.before_fetch)(self.fetches.replace(self.fetches.get() + 1));
+            AccessMethod::get_events(self.ds, bucket_id, start, end, limit)
+        }
+        fn insert_events(&self, bucket_id: &str, events: Vec<Event>) -> Result<(), String> {
+            self.write()?;
+            AccessMethod::insert_events(self.ds, bucket_id, events)
+        }
+        fn get_event_count(&self, bucket_id: &str) -> Result<i64, String> {
+            AccessMethod::get_event_count(self.ds, bucket_id)
+        }
+        fn heartbeat(&self, bucket_id: &str, event: Event, duration: f64) -> Result<(), String> {
+            self.write()?;
+            AccessMethod::heartbeat(self.ds, bucket_id, event, duration)
+        }
+        fn delete_events_by_id(&self, bucket_id: &str, ids: Vec<i64>) -> Result<(), String> {
+            AccessMethod::delete_events_by_id(self.ds, bucket_id, ids)
+        }
+    }
+
+    fn event(at: DateTime<Utc>, seconds: i64, label: &str) -> Event {
+        serde_json::from_value(serde_json::json!({
+            "timestamp": at.to_rfc3339(), "duration": seconds, "data": {"label": label}
+        }))
+        .unwrap()
+    }
+
+    /// A source with `EVENTS` events of eight seconds, one every ten from the returned time on.
+    fn source() -> (Datastore, DateTime<Utc>) {
+        let ds = Datastore::new_in_memory(false);
+        let bucket: Bucket = serde_json::from_value(serde_json::json!({
+            "id": "bucket-0", "type": "test", "hostname": "device-0", "client": "test"
+        }))
+        .unwrap();
+        ds.create_bucket(&bucket).unwrap();
+        let first = Utc::now() - Duration::hours(1);
+        let events: Vec<Event> = (0..EVENTS)
+            .map(|i| event(first + Duration::seconds(i * 10), 8, &format!("e{i}")))
+            .collect();
+        ds.insert_events("bucket-0", &events).unwrap();
+        ds.force_commit().unwrap();
+        (ds, first)
+    }
+
+    /// Time, duration and label of the events in a bucket, oldest first.
+    fn events(ds: &Datastore, bucket_id: &str) -> Vec<(DateTime<Utc>, Duration, String)> {
+        let mut events: Vec<_> = ds
+            .get_events(bucket_id, None, None, None)
+            .unwrap_or_default()
+            .iter()
+            .map(|e| (e.timestamp, e.duration, e.data["label"].to_string()))
+            .collect();
+        events.sort();
+        events
+    }
+
+    fn times(ds: &Datastore, bucket_id: &str) -> Vec<DateTime<Utc>> {
+        events(ds, bucket_id).into_iter().map(|e| e.0).collect()
+    }
+
+    #[test]
+    fn interrupted_sync_leaves_no_gap() {
+        let mut partial_passes = 0;
+        for fails_at in 0.. {
+            let (src, first) = source();
+            let all = events(&src, "bucket-0");
+            let dest = Datastore::new_in_memory(false);
+            let mut proxy = Proxy::new(&dest);
+            proxy.fails_at = fails_at;
+            let first_pass = sync_datastores(&src, &proxy, false, None, &SyncSpec::default());
+
+            let written = events(&dest, SYNCED);
+            assert_eq!(
+                written,
+                all[..written.len()],
+                "stopped at write {fails_at}: what is there must be complete up to its newest event"
+            );
+            if !written.is_empty() && written.len() < all.len() {
+                partial_passes += 1;
+            }
+
+            // The source goes on recording, so the next pass splits its pages elsewhere.
+            let more: Vec<Event> = (EVENTS..EVENTS + 7)
+                .map(|i| event(first + Duration::seconds(i * 10), 8, &format!("e{i}")))
+                .collect();
+            src.insert_events("bucket-0", &more).unwrap();
+            src.force_commit().unwrap();
+            sync_datastores(&src, &dest, false, None, &SyncSpec::default()).unwrap();
+            assert_eq!(
+                events(&dest, SYNCED),
+                events(&src, "bucket-0"),
+                "stopped at write {fails_at}: the next pass must bring the rest, once and whole"
+            );
+            if first_pass.is_ok() {
+                break;
+            }
+        }
+        assert!(
+            partial_passes >= 3,
+            "the passes were not interrupted halfway"
+        );
+    }
+
+    #[test]
+    fn a_page_of_events_with_one_timestamp_between_others_is_synced() {
+        // The page in the middle is fetched twice, and must not be taken for one that changed in
+        // the meantime.
+        let ds = Datastore::new_in_memory(false);
+        ds.create_bucket(&source().0.get_bucket("bucket-0").unwrap())
+            .unwrap();
+        let first = Utc::now() - Duration::hours(1);
+        let mut events = vec![event(first, 8, "before")];
+        for i in 0..BATCH_SIZE as i64 {
+            events.push(event(first + Duration::minutes(1), 0, &format!("tied {i}")));
+            events.push(event(first + Duration::minutes(2 + i), 8, "after"));
+        }
+        ds.insert_events("bucket-0", &events).unwrap();
+        ds.force_commit().unwrap();
+
+        let dest = Datastore::new_in_memory(false);
+        for _ in 0..2 {
+            sync_datastores(&ds, &dest, false, None, &SyncSpec::default()).unwrap();
+            assert_eq!(times(&dest, SYNCED), times(&ds, "bucket-0"));
+        }
+    }
+
+    #[test]
+    fn a_source_that_changes_during_a_sync_leaves_no_gap_and_no_double() {
+        // While the pages are written, an importer adds six older events to the source, more than
+        // a page, or somebody deletes one. A page that was planned before then no longer reaches
+        // down to the one before it, or it reaches into it.
+        const DELETED: i64 = 12;
+        for (delete, at) in [false, true]
+            .into_iter()
+            .flat_map(|delete| (0..12).map(move |at| (delete, at)))
+        {
+            let (src, first) = source();
+            let time = |i: i64| first + Duration::seconds(i * 10);
+            let change = || {
+                if delete {
+                    let id = src
+                        .get_events("bucket-0", None, None, None)
+                        .unwrap()
+                        .iter()
+                        .find(|e| e.timestamp == time(DELETED))
+                        .and_then(|e| e.id)
+                        .unwrap();
+                    src.delete_events_by_id("bucket-0", vec![id]).unwrap();
+                } else {
+                    let imported: Vec<Event> = (0..6)
+                        .map(|i| time(12) + Duration::milliseconds(8_500 + i * 100))
+                        .map(|at| event(at, 0, "imported"))
+                        .collect();
+                    src.insert_events("bucket-0", &imported).unwrap();
+                }
+                src.force_commit().unwrap();
+            };
+            let dest = Datastore::new_in_memory(false);
+            let mut proxy = Proxy::new(&src);
+            proxy.before_fetch = Box::new(|n| {
+                if n == at {
+                    change();
+                }
+            });
+            let how_often = || -> Vec<usize> {
+                let got = times(&dest, SYNCED);
+                (0..EVENTS)
+                    .map(|i| got.iter().filter(|t| **t == time(i)).count())
+                    .collect()
+            };
+            // The pass may end early, but it must not write anything twice: in a longer history
+            // than this one, no later pass looks so far back.
+            let _ = sync_datastores(&proxy, &dest, false, None, &SyncSpec::default());
+            let counts = how_often();
+            assert!(
+                counts.iter().all(|n| *n <= 1),
+                "delete: {delete}, before fetch {at}: {counts:?}"
+            );
+
+            // A pass that takes over a deletion reports an error, too.
+            for _ in 0..2 {
+                let _ = sync_datastores(&src, &dest, false, None, &SyncSpec::default());
+            }
+            for (i, count) in (0..).zip(how_often()) {
+                assert!(
+                    count == 1 || (delete && i == DELETED && count == 0),
+                    "delete: {delete}, before fetch {at}: event {i} is there {count} times"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod hostname_sanitize_tests {
     use super::sanitize_hostname;
 
@@ -1839,6 +2170,136 @@ mod peer_isolation_tests {
         broken_a.close();
         broken_b.close();
         dest.close();
+    }
+
+    /// #875 item 8: when every peer fails on pull, this device must still
+    /// push its own data. Before, the pull error returned before the push
+    /// block, so one shared bad peer stopped every device publishing.
+    #[test]
+    fn all_peers_failing_on_pull_still_pushes_own_data() {
+        let local = Datastore::new_in_memory(false);
+        local
+            .create_bucket(&bucket("aw-watcher-window_own-host", "own-host"))
+            .unwrap();
+        let event: aw_models::Event = serde_json::from_value(serde_json::json!({
+            "timestamp": "2026-01-01T12:00:00Z", "duration": 60,
+            "data": {"app": "editor", "title": "unsynced activity"}
+        }))
+        .unwrap();
+        local
+            .insert_events("aw-watcher-window_own-host", std::slice::from_ref(&event))
+            .unwrap();
+        let staging = Datastore::new_in_memory(false);
+        let broken = unreadable_peer("push-after-pull");
+        let db = peer_db("dev-a", "host-a", PathBuf::from("/nonexistent-a.db"));
+        let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = vec![(&db, &broken)];
+        let mut report = SyncReport::new(SyncMode::Both);
+
+        let err = pull_then_push(
+            Some(Ok(remotes.as_slice())),
+            &local,
+            Some(&staging),
+            "own-device",
+            &SyncSpec::default(),
+            &mut report,
+        )
+        .expect_err("a failed pull is still reported as Err");
+
+        assert!(err.contains("all 1 peers failed"), "got: {err}");
+        assert!(
+            staging
+                .get_buckets()
+                .unwrap()
+                .contains_key("aw-watcher-window_own-host"),
+            "own bucket must be pushed despite the pull failure"
+        );
+        assert_eq!(report.pushed.len(), 1);
+        assert_eq!(report.pushed[0].events_new, 1);
+        let copied = staging
+            .get_events("aw-watcher-window_own-host", None, None, None)
+            .unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].timestamp, event.timestamp);
+        assert_eq!(copied[0].duration, event.duration);
+        assert_eq!(copied[0].data, event.data);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("pull failed:")),
+            "pull failure must stay visible: {:?}",
+            report.warnings
+        );
+        broken.close();
+        local.close();
+        staging.close();
+    }
+
+    /// Same as above when every peer already failed to *open*.
+    #[test]
+    fn peer_open_failure_still_pushes_own_data() {
+        let local = Datastore::new_in_memory(false);
+        local
+            .create_bucket(&bucket("aw-watcher-afk_own-host", "own-host"))
+            .unwrap();
+        let event: aw_models::Event = serde_json::from_value(serde_json::json!({
+            "timestamp": "2026-01-02T12:00:00Z", "duration": 30,
+            "data": {"status": "not-afk"}
+        }))
+        .unwrap();
+        local
+            .insert_events("aw-watcher-afk_own-host", std::slice::from_ref(&event))
+            .unwrap();
+        let staging = Datastore::new_in_memory(false);
+        let mut report = SyncReport::new(SyncMode::Both);
+
+        let err = pull_then_push(
+            Some(Err("all 2 discovered peers failed to open".to_string())),
+            &local,
+            Some(&staging),
+            "own-device",
+            &SyncSpec::default(),
+            &mut report,
+        )
+        .expect_err("open failure is still Err");
+
+        assert!(err.contains("failed to open"), "got: {err}");
+        assert!(staging
+            .get_buckets()
+            .unwrap()
+            .contains_key("aw-watcher-afk_own-host"));
+        assert_eq!(report.pushed[0].events_new, 1);
+        let copied = staging
+            .get_events("aw-watcher-afk_own-host", None, None, None)
+            .unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].timestamp, event.timestamp);
+        assert_eq!(copied[0].duration, event.duration);
+        assert_eq!(copied[0].data, event.data);
+        local.close();
+        staging.close();
+    }
+
+    /// Pull-only passes keep the old contract: no push, pull error returned.
+    #[test]
+    fn pull_only_failure_is_err_without_push() {
+        let local = Datastore::new_in_memory(false);
+        let broken = unreadable_peer("pull-only");
+        let db = peer_db("dev-a", "host-a", PathBuf::from("/nonexistent-a.db"));
+        let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = vec![(&db, &broken)];
+        let mut report = SyncReport::new(SyncMode::Pull);
+        pull_then_push(
+            Some(Ok(remotes.as_slice())),
+            &local,
+            None,
+            "own-device",
+            &SyncSpec::default(),
+            &mut report,
+        )
+        .expect_err("total pull failure is Err");
+        assert!(report.pushed.is_empty());
+        broken.close();
+        local.close();
     }
 
     #[test]

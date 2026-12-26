@@ -11,7 +11,7 @@ use aw_client_rust::blocking::AwClient;
 use aw_models::Bucket;
 use chrono::{DateTime, Utc};
 
-use crate::sync::sanitize_hostname;
+use crate::sync::{is_synced_bucket, sanitize_hostname};
 use crate::util::{
     inspect_sync_db, scan_sync_dir, DbInspect, SyncDirEntry, SyncEntryKind, SyncLayout,
 };
@@ -40,6 +40,23 @@ fn build_imported_origins(local_buckets: &HashMap<String, Bucket>) -> HashSet<St
                 .map(sanitize_hostname)
         }))
         .collect()
+}
+
+/// How far the own staging db may trail this device's own newest data before
+/// status warns that the device may not be publishing. The daemon pushes every
+/// 5 minutes and watchers extend their buckets between passes, so some lag is
+/// normal; an hour is twelve missed passes.
+const PUBLISH_LAG_TOLERANCE: chrono::Duration = chrono::Duration::hours(1);
+
+/// Newest data end over the buckets push exports: this device's own buckets.
+/// Buckets imported from peers (`…-synced-from-…`) are never pushed, so a peer
+/// that was active more recently must not make the own staging db look stale.
+fn own_local_newest(local_buckets: &HashMap<String, Bucket>) -> Option<DateTime<Utc>> {
+    local_buckets
+        .values()
+        .filter(|b| !is_synced_bucket(b))
+        .filter_map(|b| b.metadata.end.or(b.last_updated))
+        .max()
 }
 
 pub fn run_status(
@@ -75,10 +92,7 @@ pub fn collect_status(
         Default::default()
     };
     let imported_origins = build_imported_origins(&local_buckets);
-    let local_newest = local_buckets
-        .values()
-        .filter_map(|b| b.metadata.end.or(b.last_updated))
-        .max();
+    let local_newest = own_local_newest(&local_buckets);
 
     let mut inspected: Vec<(SyncDirEntry, Option<Result<DbInspect, String>>)> = Vec::new();
     for entry in scan_sync_dir(&sync_dir, device_id.as_deref())? {
@@ -343,10 +357,11 @@ fn collect_warnings(
         }
         if entry.kind == SyncEntryKind::OwnStaging {
             if let (Some(staging_newest), Some(local)) = (info.newest_event, local_newest) {
-                if staging_newest < *local {
+                if *local - staging_newest > PUBLISH_LAG_TOLERANCE {
                     warnings.push(format!(
-                        "own staging newest event ({}) is older than local server newest ({}) — this device may not be publishing",
+                        "own staging newest event ({}) is more than {}h older than this device's own newest local data ({}) — this device may not be publishing",
                         staging_newest.to_rfc3339(),
+                        PUBLISH_LAG_TOLERANCE.num_hours(),
                         local.to_rfc3339()
                     ));
                 }
@@ -573,5 +588,92 @@ mod tests {
         let imported_origins = build_imported_origins(&local_buckets);
 
         assert!(imported_origins.is_empty());
+    }
+
+    fn own_staging_with_newest(
+        newest: DateTime<Utc>,
+    ) -> (SyncDirEntry, Option<Result<DbInspect, String>>) {
+        use std::path::PathBuf;
+        let did = "d7bc68e7-aaaa-bbbb-cccc-dddddddddddd";
+        let own = SyncDirEntry {
+            path: PathBuf::from(format!("/sync/my-host/{did}/sync.db")),
+            db_path: Some(PathBuf::from(format!("/sync/my-host/{did}/sync.db"))),
+            db_size: Some(1_000),
+            layout: Some(SyncLayout::ThreeLevel),
+            kind: SyncEntryKind::OwnStaging,
+            hostname_folder: Some("my-host".to_string()),
+            device_id: Some(did.to_string()),
+            not_visible_to_daemon: None,
+        };
+        let info = DbInspect {
+            hostname: Some("my-host".to_string()),
+            bucket_count: 1,
+            event_count: 1,
+            newest_event: Some(newest),
+            buckets: vec![],
+        };
+        (own, Some(Ok(info)))
+    }
+
+    fn publishing_warnings(
+        staging_newest: DateTime<Utc>,
+        local_newest: DateTime<Utc>,
+    ) -> Vec<String> {
+        collect_warnings(
+            &[own_staging_with_newest(staging_newest)],
+            Some(&local_newest),
+            &HashSet::new(),
+            false,
+            "",
+        )
+        .into_iter()
+        .filter(|w| w.contains("may not be publishing"))
+        .collect()
+    }
+
+    fn ts(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn collect_warnings_no_publishing_warning_right_after_push() {
+        // Issue #928 case 1: a watcher heartbeat 5 s after a successful push.
+        let pushed_until = ts("2026-12-04T10:00:00Z");
+        let warnings =
+            publishing_warnings(pushed_until, pushed_until + chrono::Duration::seconds(5));
+        assert!(warnings.is_empty(), "healthy device warned: {warnings:?}");
+    }
+
+    #[test]
+    fn collect_warnings_still_warns_when_publishing_stalled() {
+        // The case the warning exists for: own data far ahead of the last push.
+        let pushed_until = ts("2026-12-04T10:00:00Z");
+        let warnings = publishing_warnings(pushed_until, pushed_until + chrono::Duration::hours(3));
+        assert_eq!(
+            warnings.len(),
+            1,
+            "stalled device not flagged: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn own_local_newest_ignores_imported_peer_buckets() {
+        // Issue #928 case 2: a peer imported after it was active more recently
+        // than this device. Push never exports its bucket, so it must not count.
+        let mut own = bucket_with_origin("aw-watcher-window_my-host", "my-host", None);
+        own.metadata.end = Some(ts("2026-12-04T10:00:00Z"));
+        let mut peer = bucket_with_origin(
+            "aw-watcher-window_phone-synced-from-phone",
+            "my-host",
+            Some("phone"),
+        );
+        peer.metadata.end = Some(ts("2026-12-04T15:00:00Z"));
+        let local_buckets: HashMap<String, Bucket> =
+            [own, peer].into_iter().map(|b| (b.id.clone(), b)).collect();
+
+        let newest = own_local_newest(&local_buckets).expect("own bucket has an end");
+
+        assert_eq!(newest, ts("2026-12-04T10:00:00Z"));
+        assert!(publishing_warnings(ts("2026-12-04T10:00:00Z"), newest).is_empty());
     }
 }

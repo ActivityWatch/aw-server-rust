@@ -221,3 +221,42 @@ fn error_reports_sub_millisecond_durations() {
     let message = body["message"].as_str().unwrap();
     assert!(message.ends_with("got -0.0004s"), "{message}");
 }
+
+/// Event ids are saved by position before the bucket is created, so leaving an
+/// event out must not shift the ids of those after it: the updated event has to
+/// replace the stored one instead of being added next to it.
+#[test]
+fn left_out_event_does_not_shift_ids_when_merging() {
+    let client = client();
+    let import = |events: Value| {
+        let response = client
+            .post("/api/0/import")
+            .header(ContentType::JSON)
+            .header(host())
+            .body(
+                json!({"buckets": {"merge": {
+                    "id": "merge", "type": "test", "client": "test", "hostname": "test",
+                    "events": events
+                }}})
+                .to_string(),
+            )
+            .dispatch();
+        assert_eq!(response.status(), Status::Ok);
+        let response = client
+            .get("/api/0/buckets/merge/events")
+            .header(host())
+            .dispatch();
+        response.into_json::<Value>().unwrap()
+    };
+
+    let stored = import(json!([
+        {"timestamp": "2026-01-01T00:00:00Z", "duration": 5, "data": {}}
+    ]));
+    let updated = import(json!([
+        {"id": 998, "timestamp": "2025-12-31T00:00:00Z", "duration": -1, "data": {}},
+        {"id": stored[0]["id"], "timestamp": "2026-01-01T00:00:00Z", "duration": 60, "data": {}}
+    ]));
+
+    assert_eq!(updated.as_array().unwrap().len(), 1, "{updated}");
+    assert_eq!(updated[0]["duration"].as_f64(), Some(60.0));
+}

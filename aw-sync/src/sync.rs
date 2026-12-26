@@ -161,16 +161,13 @@ pub fn sync_run(
     // open (or abort on) peer databases at all — pushing only uses the local
     // staging datastore, and unreadable/incompatible peers would otherwise
     // block or silently taint a push pass.
+    let pulling = mode == SyncMode::Pull || mode == SyncMode::Both;
     let mut ds_remotes = Vec::new();
-    if mode == SyncMode::Pull || mode == SyncMode::Both {
+    let mut open_err: Option<String> = None;
+    if pulling {
         match open_peer_datastores(&selection.selected, &mut report, true) {
             Ok(opened) => ds_remotes = opened,
-            Err(e) => {
-                report.finish();
-                crate::report::persist_last_report_warn(&report);
-                close_opened_datastores(&ds_remotes, &ds_localremote);
-                return Err(e.into());
-            }
+            Err(e) => open_err = Some(e),
         }
     }
 
@@ -182,34 +179,32 @@ pub fn sync_run(
         );
     }
 
-    // Pull
-    if mode == SyncMode::Pull || mode == SyncMode::Both {
-        info!("Pulling...");
-        let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = ds_remotes
-            .iter()
-            .map(|(db, ds)| (db, ds as &dyn AccessMethod))
-            .collect();
-        if let Err(e) = pull_from_remotes(&remotes, client, sync_spec, &mut report, true) {
-            report.finish();
-            crate::report::persist_last_report_warn(&report);
-            close_opened_datastores(&ds_remotes, &ds_localremote);
-            return Err(e.into());
-        }
+    let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = ds_remotes
+        .iter()
+        .map(|(db, ds)| (db, ds as &dyn AccessMethod))
+        .collect();
+    let peers = pulling.then_some(match open_err {
+        Some(e) => Err(e),
+        None => Ok(remotes.as_slice()),
+    });
+    let staging = ds_localremote.as_ref().map(|ds| ds as &dyn AccessMethod);
+    if let Err(e) = pull_then_push(peers, client, staging, device_id, sync_spec, &mut report) {
+        report.finish();
+        crate::report::persist_last_report_warn(&report);
+        close_opened_datastores(&ds_remotes, &ds_localremote);
+        return Err(e.into());
     }
 
-    // Push local server buckets to sync folder
     if let Some(ds_local) = &ds_localremote {
-        info!("Pushing...");
-        match sync_datastores(client, ds_local, true, Some(device_id), sync_spec) {
-            Ok(buckets) => report.pushed = buckets,
-            Err(e) => {
-                report.record_push_failure(&e);
-                report.finish();
-                crate::report::persist_last_report_warn(&report);
-                close_opened_datastores(&ds_remotes, &ds_localremote);
-                return Err(e.into());
-            }
-        }
+        let written = sync_spec.path.join(device_id);
+        let own = OwnIdentity::new(&info.hostname, device_id);
+        report.capture_warnings(shared_folder_warning(client, ds_local, &own, &written));
+        report.capture_warnings(other_folder_warnings(
+            client,
+            &sync_spec.path,
+            &written,
+            &own,
+        ));
     }
 
     // Close open database connections
@@ -226,6 +221,377 @@ pub fn sync_run(
 
     report.finish();
     Ok(report)
+}
+
+/// Peers opened for a pull, or why none could be opened.
+type OpenedPeers<'a> = Result<&'a [(&'a RemoteDb, &'a dyn AccessMethod)], String>;
+
+/// One pass's pull phase, then its push phase.
+///
+/// `peers` is `None` when the pass does not pull, and `Err` when every
+/// discovered peer failed to open. `staging` is `None` when it does not push.
+///
+/// A failed pull is about other devices' data and must not stop this device
+/// publishing its own: when one bad peer breaks every device's pull, an early
+/// return meant none of them pushed, so the outage spread to the whole sync
+/// group (ActivityWatch/aw-server-rust#875, item 8). The push therefore always
+/// runs. A pull failure is recorded and returned after it; when the push fails
+/// too, both errors are returned.
+fn pull_then_push(
+    peers: Option<OpenedPeers<'_>>,
+    local: &dyn AccessMethod,
+    staging: Option<&dyn AccessMethod>,
+    device_id: &str,
+    sync_spec: &SyncSpec,
+    report: &mut SyncReport,
+) -> Result<(), String> {
+    let mut pull_err = None;
+    if let Some(peers) = peers {
+        info!("Pulling...");
+        let pulled =
+            peers.and_then(|remotes| pull_from_remotes(remotes, local, sync_spec, report, true));
+        if let Err(e) = pulled {
+            if staging.is_some() {
+                warn!("Pull failed, still pushing local data: {e}");
+            } else {
+                warn!("Pull failed: {e}");
+            }
+            report.record_pull_phase_failure(&e);
+            pull_err = Some(e);
+        }
+    }
+
+    if let Some(staging) = staging {
+        info!("Pushing...");
+        match sync_datastores(local, staging, true, Some(device_id), sync_spec) {
+            Ok(buckets) => {
+                report.record_bucket_failures("push", &buckets);
+                report.pushed = buckets;
+            }
+            Err(e) => {
+                report.record_push_failure(&e);
+                return Err(match pull_err {
+                    Some(p) => format!("pull failed: {p}; push failed: {e}"),
+                    None => e,
+                });
+            }
+        }
+    }
+
+    match pull_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Who this computer is, for telling its data from that of a clone.
+pub(crate) struct OwnIdentity<'a> {
+    hostname: &'a str,
+    device_id: &'a str,
+    now: DateTime<Utc>,
+}
+
+impl<'a> OwnIdentity<'a> {
+    pub(crate) fn new(hostname: &'a str, device_id: &'a str) -> Self {
+        OwnIdentity {
+            hostname,
+            device_id,
+            now: Utc::now(),
+        }
+    }
+}
+
+/// Warn when a database under this computer's device ID holds data it did not
+/// write.
+///
+/// Two computers with one device ID (a cloned disk, a copied data directory)
+/// each take the other's database for their own, so neither imports the other.
+fn shared_folder_warning(
+    local: &dyn AccessMethod,
+    db: &dyn AccessMethod,
+    own: &OwnIdentity,
+    folder: &Path,
+) -> Option<String> {
+    match buckets_written_by_others(local, db, own) {
+        Ok(others) if others.is_empty() => None,
+        Ok(others) => Some(format!(
+            "{} holds data that this computer does not have ({}). If another \
+             computer syncs here, the two share a device ID (a cloned disk or a \
+             copied data directory) and never import each other. On one of them, \
+             delete the device_id file in aw-server-rust's data directory and \
+             restart ActivityWatch. Then delete every folder named {} in the sync \
+             folder; the next sync on each computer rebuilds its own.",
+            folder.display(),
+            others.join(", "),
+            own.device_id,
+        )),
+        Err(e) => {
+            warn!("Could not check whether another computer writes to the sync folder: {e}");
+            None
+        }
+    }
+}
+
+/// [`shared_folder_warning`] for the other folders with this device ID.
+///
+/// `aw-sync sync` writes `{sync_root}/{hostname}/{device_id}/`, the daemon
+/// `{sync_root}/{device_id}/`, so clones need not share a folder. Neither does
+/// one computer that was renamed or uses both commands; its other folders hold
+/// nothing that its server lacks.
+pub(crate) fn other_folder_warnings(
+    local: &dyn AccessMethod,
+    sync_root: &Path,
+    written: &Path,
+    own: &OwnIdentity,
+) -> Vec<String> {
+    let mut folders: Vec<PathBuf> = match list_remote_dbs(sync_root) {
+        Ok(dbs) => dbs
+            .into_iter()
+            .filter(|db| db.device_id == own.device_id)
+            .filter_map(|db| db.path.parent().map(Path::to_path_buf))
+            .collect(),
+        Err(e) => {
+            warn!("Could not look for other folders with this device ID: {e}");
+            return Vec::new();
+        }
+    };
+    folders.push(sync_root.join(own.device_id));
+    folders.sort_unstable();
+    folders.dedup();
+
+    let mut warnings = Vec::new();
+    for folder in folders.iter().filter(|folder| *folder != written) {
+        let Some(path) = ["sync.db", "test.db"]
+            .iter()
+            .map(|name| folder.join(name))
+            .find(|path| path.is_file())
+        else {
+            continue;
+        };
+        match open_peer_datastore(&path) {
+            Ok(OpenedPeer::Ready(db)) => {
+                warnings.extend(shared_folder_warning(local, &db, own, folder));
+                db.close();
+            }
+            Ok(OpenedPeer::Incompatible(_)) => {}
+            Err(e) => warn!("Could not check {}: {e}", path.display()),
+        }
+    }
+    warnings
+}
+
+fn buckets_written_by_others(
+    local: &dyn AccessMethod,
+    db: &dyn AccessMethod,
+    own: &OwnIdentity,
+) -> Result<Vec<String>, String> {
+    // Ends, not starts: a `--start-date` push clips the start forward.
+    let newest_end = |ds: &dyn AccessMethod, id: &str| {
+        ds.get_events(id, None, None, Some(1))
+            .map(|events| events.first().map(|e| e.timestamp + e.duration))
+    };
+    let staged = db.get_buckets()?;
+    let local_buckets = local.get_buckets()?;
+    let mut others = Vec::new();
+    for bucket in staged.values().filter(|b| !is_synced_bucket(b)) {
+        // The database is read first: the server only moves ahead meanwhile.
+        let Some(staged_end) = newest_end(db, &bucket.id)? else {
+            continue;
+        };
+        let foreign = if local_buckets.contains_key(&bucket.id) {
+            // A single writer only copies what it has, so it never ends later
+            // than the server. The margin absorbs durations rounded in JSON.
+            !newest_end(local, &bucket.id)?
+                .is_some_and(|end| staged_end <= end + Duration::seconds(1))
+        } else {
+            recorded_beside_this_computer(bucket, staged_end, &local_buckets, own)
+        };
+        if foreign {
+            others.push(bucket.id.clone());
+        }
+    }
+    others.sort_unstable();
+    Ok(others)
+}
+
+/// Whether a bucket that the server lacks was recorded by another computer.
+///
+/// It may also be this computer's own: a deleted bucket stays in the database
+/// for good, under an older host name if the computer was renamed. But a
+/// computer records its windows and AFK status under one name at a time, so
+/// another name that was still in use after this one appeared is another
+/// computer. Only the last day counts, so that no warning stays forever.
+fn recorded_beside_this_computer(
+    bucket: &Bucket,
+    end: DateTime<Utc>,
+    local_buckets: &HashMap<String, Bucket>,
+    own: &OwnIdentity,
+) -> bool {
+    // Pushed buckets carry a sanitized host name, or the device ID when the
+    // source had none.
+    let own_names = [own.hostname, own.device_id, "unknown"].map(sanitize_hostname);
+    matches!(bucket._type.as_str(), "currentwindow" | "afkstatus")
+        && !own_names.contains(&sanitize_hostname(&bucket.hostname))
+        && end > own.now - Duration::days(1)
+        && local_buckets.values().any(|b| {
+            b._type == bucket._type
+                && b.hostname == own.hostname
+                && !is_synced_bucket(b)
+                && b.created.is_some_and(|created| created < end)
+        })
+}
+
+#[cfg(test)]
+mod shared_folder_tests {
+    use super::*;
+    use aw_models::BucketMetadata;
+
+    fn at(hour: u32) -> DateTime<Utc> {
+        format!("2026-01-01T{hour:02}:00:00Z").parse().unwrap()
+    }
+
+    /// A server with one window bucket, holding an event at each given hour.
+    fn computer(host: &str, hours: &[u32]) -> Datastore {
+        let ds = Datastore::new_in_memory(false);
+        ds.create_bucket(&Bucket {
+            bid: None,
+            id: format!("aw-watcher-window_{host}"),
+            _type: "currentwindow".to_string(),
+            client: "aw-watcher-window".to_string(),
+            hostname: host.to_string(),
+            created: hours.first().map(|hour| at(*hour)),
+            data: serde_json::Map::new(),
+            metadata: BucketMetadata::default(),
+            events: None,
+            last_updated: None,
+        })
+        .unwrap();
+        for hour in hours {
+            record(&ds, host, *hour);
+        }
+        ds
+    }
+
+    fn record(ds: &Datastore, host: &str, hour: u32) {
+        let event: Event = serde_json::from_value(serde_json::json!({
+            "timestamp": at(hour),
+            "duration": 60.0,
+            "data": {"hour": hour},
+        }))
+        .unwrap();
+        AccessMethod::insert_events(ds, &format!("aw-watcher-window_{host}"), vec![event]).unwrap();
+    }
+
+    fn push(from: &Datastore, staging: &Datastore) {
+        sync_datastores(from, staging, true, Some("device"), &SyncSpec::default()).unwrap();
+    }
+
+    fn own(hostname: &str) -> OwnIdentity<'_> {
+        OwnIdentity {
+            hostname,
+            device_id: "device",
+            now: at(12),
+        }
+    }
+
+    fn warning(local: &Datastore, staging: &Datastore, host: &str) -> Option<String> {
+        shared_folder_warning(local, staging, &own(host), Path::new("sync/device"))
+    }
+
+    #[test]
+    fn warns_when_a_copy_with_the_same_name_writes_into_the_folder() {
+        let original = computer("fedora", &[9]);
+        let copy = computer("fedora", &[9, 11]);
+        let staging = Datastore::new_in_memory(false);
+        push(&original, &staging);
+        assert_eq!(warning(&original, &staging, "fedora"), None);
+
+        push(&copy, &staging);
+        let warned = warning(&original, &staging, "fedora").unwrap();
+        assert!(warned.contains("aw-watcher-window_fedora"), "{warned}");
+    }
+
+    #[test]
+    fn one_computer_alone_is_not_warned() {
+        let alone = computer("laptop", &[9]);
+        // A push from half-way into the event clips its start in staging.
+        let staging = Datastore::new_in_memory(false);
+        let spec = SyncSpec {
+            start: Some("2026-01-01T09:00:30Z".parse().unwrap()),
+            ..SyncSpec::default()
+        };
+        sync_datastores(&alone, &staging, true, Some("device"), &spec).unwrap();
+        assert_eq!(warning(&alone, &staging, "laptop"), None);
+        // The server moves ahead of staging between pushes.
+        record(&alone, "laptop", 10);
+        assert_eq!(warning(&alone, &staging, "laptop"), None);
+    }
+
+    #[test]
+    fn warns_when_a_renamed_copy_writes_into_the_folder() {
+        let (laptop, desktop) = (computer("laptop", &[9]), computer("desktop", &[10]));
+        let staging = Datastore::new_in_memory(false);
+        push(&laptop, &staging);
+        push(&desktop, &staging);
+        let warned = warning(&laptop, &staging, "laptop").unwrap();
+        assert!(warned.contains("(aw-watcher-window_desktop)"), "{warned}");
+
+        // Not for good: the other computer may be gone.
+        let mut later = own("laptop");
+        later.now = at(12) + Duration::days(1);
+        assert_eq!(
+            shared_folder_warning(&laptop, &staging, &later, Path::new("sync/device")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_bucket_deleted_on_the_server_does_not_warn() {
+        // Renamed at 10, then the bucket with the old name was deleted.
+        let staging = Datastore::new_in_memory(false);
+        push(&computer("old-name", &[9]), &staging);
+        let renamed = computer("new-name", &[10]);
+        assert_eq!(warning(&renamed, &staging, "new-name"), None);
+    }
+
+    /// Push `from` into `{folder}/device/sync.db`.
+    fn push_to(from: &Datastore, folder: &Path) {
+        let path = folder.join("device");
+        fs::create_dir_all(&path).unwrap();
+        let staging = create_datastore(&path.join("sync.db")).unwrap();
+        push(from, &staging);
+        staging.close();
+    }
+
+    #[test]
+    fn warns_about_a_copy_in_another_host_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (laptop, desktop) = (computer("laptop", &[9]), computer("desktop", &[10]));
+        push_to(&laptop, &root.join("laptop"));
+        push_to(&desktop, &root.join("desktop"));
+
+        let written = root.join("laptop").join("device");
+        let warned = other_folder_warnings(&laptop, root, &written, &own("laptop"));
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("aw-watcher-window_desktop"));
+        assert!(warned[0].contains(&*root.join("desktop").join("device").to_string_lossy()));
+    }
+
+    #[test]
+    fn other_folders_of_a_renamed_computer_do_not_warn() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let renamed = computer("old-name", &[9]);
+        push_to(&renamed, &root.join("old-name"));
+        // The daemon writes without a host folder.
+        push_to(&renamed, root);
+        record(&renamed, "old-name", 10);
+
+        let written = root.join("new-name").join("device");
+        let warned = other_folder_warnings(&renamed, root, &written, &own("new-name"));
+        assert!(warned.is_empty(), "{warned:?}");
+    }
 }
 
 /// Stop datastore worker threads. Drop alone does not wait for the sqlite
@@ -507,10 +873,11 @@ fn pull_from_remotes(
     let mut last_err: Option<String> = None;
     for (db, ds_from) in remotes {
         attempted += 1;
-        match sync_datastores(*ds_from, dest, false, None, sync_spec) {
+        match sync_from_peer(*ds_from, dest, &db.device_id, sync_spec) {
             Ok(buckets) => {
                 succeeded += 1;
                 if record_peers {
+                    report.record_bucket_failures(&db.hostname, &buckets);
                     report.peers.push(PeerReport::imported(
                         db.device_id.clone(),
                         db.hostname.clone(),
@@ -593,7 +960,19 @@ fn get_or_create_sync_bucket(
     bucket_from: &Bucket,
     ds_to: &dyn AccessMethod,
     is_push: bool,
+    origin_did: Option<&str>,
 ) -> Result<Bucket, String> {
+    // A found bucket belongs to another device if it is stamped with a different origin
+    // device ID. Then this device gets a bucket of its own (see the end of this function).
+    let mut taken = false;
+    let mut reusable = |bucket: Bucket| -> Option<Bucket> {
+        if is_other_device(&bucket, origin_did) {
+            taken = true;
+            None
+        } else {
+            Some(bucket)
+        }
+    };
     // On pull/import: derive the origin from $aw.sync.origin metadata (preferred) or the
     // hostname (legacy fallback for buckets that predate the metadata field).  On push-staging
     // the bucket keeps its original ID and we do NOT stamp $aw.sync.origin — staging copies
@@ -628,7 +1007,11 @@ fn get_or_create_sync_bucket(
     // `…-synced-from-POCO F8 Ultra`) or a case-only fork (`…-synced-from-PIXEL8`).
     // Keep using that ID to avoid a full re-import (ActivityWatch/activitywatch#1373).
     match ds_to.get_bucket(new_id.as_str()) {
-        Ok(bucket) => return Ok(bucket),
+        Ok(bucket) => {
+            if let Some(bucket) = reusable(bucket) {
+                return Ok(bucket);
+            }
+        }
         Err(DatastoreError::NoSuchBucket(_)) => {}
         Err(e) => return Err(format!("Failed to get bucket '{new_id}': {e:?}")),
     }
@@ -674,7 +1057,11 @@ fn get_or_create_sync_bucket(
     }
     if sanitized_id != new_id {
         match ds_to.get_bucket(sanitized_id.as_str()) {
-            Ok(bucket) => return Ok(bucket),
+            Ok(bucket) => {
+                if let Some(bucket) = reusable(bucket) {
+                    return Ok(bucket);
+                }
+            }
             Err(DatastoreError::NoSuchBucket(_)) => {}
             Err(e) => return Err(format!("Failed to get bucket '{sanitized_id}': {e:?}")),
         }
@@ -717,6 +1104,11 @@ fn get_or_create_sync_bucket(
                     .map(|s| sanitize_hostname(s) == target_sanitized)
                     .unwrap_or(false)
             })
+            .filter(|b| {
+                let other = is_other_device(b, origin_did);
+                taken |= other;
+                !other
+            })
             .collect();
         match candidates.len() {
             0 => {} // fall through to create a new bucket
@@ -742,7 +1134,34 @@ fn get_or_create_sync_bucket(
         }
     }
 
-    let (final_id, final_hostname) = (sanitized_id, sanitized_hostname);
+    // Another device already has the destination bucket: its name sanitizes to the same string
+    // (`Galaxy Маши` and `Galaxy Пети` are both `galaxy`, ActivityWatch/aw-server-rust#875 item
+    // 17). Give this device a bucket of its own, named after its device ID, instead of merging
+    // the two histories. Later passes find it by that name.
+    let final_id = match (taken, origin_did) {
+        (true, Some(did)) => {
+            let own_id = format!("{sanitized_id}-{}", did_suffix(did));
+            match ds_to.get_bucket(own_id.as_str()) {
+                Ok(bucket) if !is_other_device(&bucket, origin_did) => return Ok(bucket),
+                Ok(_) => {
+                    return Err(format!(
+                        "Cannot resolve destination for '{}': '{own_id}' belongs to another \
+                         device",
+                        bucket_from.id
+                    ))
+                }
+                Err(DatastoreError::NoSuchBucket(_)) => {}
+                Err(e) => return Err(format!("Failed to get bucket '{own_id}': {e:?}")),
+            }
+            info!(
+                "   + '{sanitized_id}' belongs to another device, syncing '{}' into '{own_id}'",
+                bucket_from.id
+            );
+            own_id
+        }
+        _ => sanitized_id,
+    };
+    let final_hostname = sanitized_hostname;
 
     let mut bucket_new = bucket_from.clone();
     bucket_new.id = final_id.clone();
@@ -753,11 +1172,19 @@ fn get_or_create_sync_bucket(
         bucket_new
             .data
             .insert("$aw.sync.origin".to_string(), serde_json::json!(origin));
+        match origin_did {
+            Some(did) => bucket_new
+                .data
+                .insert(ORIGIN_DEVICE_ID_KEY.to_string(), serde_json::json!(did)),
+            // Never carry another device's stamp over from the source bucket.
+            None => bucket_new.data.remove(ORIGIN_DEVICE_ID_KEY),
+        };
     } else {
         // Push path: strip any stale $aw.sync.origin that bucket_from may carry
         // (e.g. if it was previously imported by a pull).  Staging copies must
         // never look like synced-from-remote buckets.
         bucket_new.data.remove("$aw.sync.origin");
+        bucket_new.data.remove(ORIGIN_DEVICE_ID_KEY);
     }
     ds_to
         .create_bucket(&bucket_new)
@@ -765,6 +1192,35 @@ fn get_or_create_sync_bucket(
     ds_to
         .get_bucket(final_id.as_str())
         .map_err(|e| format!("Failed to read back bucket '{final_id}': {e:?}"))
+}
+
+/// Bucket metadata naming the device a pulled bucket was synced from. It tells apart devices whose
+/// hostnames sanitize to the same string, which `$aw.sync.origin` cannot.
+const ORIGIN_DEVICE_ID_KEY: &str = "$aw.sync.origin_device_id";
+
+/// Whether `bucket` was pulled from a device other than `origin_did`. A bucket without the stamp
+/// (created before it existed, or by `sync_datastores` without a device ID) belongs to nobody in
+/// particular and is reused as before.
+fn is_other_device(bucket: &Bucket, origin_did: Option<&str>) -> bool {
+    match (origin_did, bucket.data.get(ORIGIN_DEVICE_ID_KEY)) {
+        (Some(did), Some(stamped)) => stamped.as_str() != Some(did),
+        _ => false,
+    }
+}
+
+/// The part of a device ID used to name its own bucket on a collision: the first 8 characters
+/// that are legal in a bucket ID.
+fn did_suffix(did: &str) -> String {
+    let suffix: String = did
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    if suffix.is_empty() {
+        "device".to_string()
+    } else {
+        suffix.to_lowercase()
+    }
 }
 
 /// Number of events fetched per page in the chunked-fetch loop in `sync_one`.
@@ -823,6 +1279,31 @@ pub fn sync_datastores(
     ds_to: &dyn AccessMethod,
     is_push: bool,
     src_did: Option<&str>,
+    sync_spec: &SyncSpec,
+) -> Result<Vec<BucketReport>, String> {
+    sync_buckets(ds_from, ds_to, is_push, src_did, None, sync_spec)
+}
+
+/// Pulls the buckets of the peer with device ID `peer_did` into `ds_to`.
+///
+/// Like `sync_datastores` on pull, but the destination buckets are stamped with `peer_did`, so
+/// two devices whose names sanitize to the same string get a bucket each instead of one shared
+/// bucket (ActivityWatch/aw-server-rust#875 item 17).
+pub fn sync_from_peer(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    peer_did: &str,
+    sync_spec: &SyncSpec,
+) -> Result<Vec<BucketReport>, String> {
+    sync_buckets(ds_from, ds_to, false, None, Some(peer_did), sync_spec)
+}
+
+fn sync_buckets(
+    ds_from: &dyn AccessMethod,
+    ds_to: &dyn AccessMethod,
+    is_push: bool,
+    src_did: Option<&str>,
+    origin_did: Option<&str>,
     sync_spec: &SyncSpec,
 ) -> Result<Vec<BucketReport>, String> {
     // FIXME: "-synced" should only be appended when synced to the local database, not to the
@@ -907,14 +1388,18 @@ pub fn sync_datastores(
     for bucket_from in buckets_from {
         attempted += 1;
         let bucket_id = bucket_from.id.clone();
-        let bucket_to = match get_or_create_sync_bucket(&bucket_from, ds_to, is_push) {
+        let bucket_to = match get_or_create_sync_bucket(&bucket_from, ds_to, is_push, origin_did) {
             Ok(b) => b,
             Err(e) => {
                 warn!(" ! Skipping bucket '{}': {}", bucket_id, e);
+                buckets.push(BucketReport::failed(bucket_id, e.clone()));
                 last_err = Some(e);
                 continue;
             }
         };
+        // Successes report the destination bucket ID; a failure here reports
+        // the same ID so consumers can match it against earlier passes.
+        let dest_id = bucket_to.id.clone();
         match sync_one(ds_from, ds_to, bucket_from, bucket_to, sync_spec) {
             Ok(synced) => {
                 succeeded += 1;
@@ -925,6 +1410,7 @@ pub fn sync_datastores(
                     " ! Skipping sync for bucket '{bucket_id}': {e}. \
                      Destination may already contain a partial write; next pass resumes from dest newest"
                 );
+                buckets.push(BucketReport::failed(dest_id, e.clone()));
                 last_err = Some(e);
             }
         }
@@ -1374,6 +1860,7 @@ fn sync_one(
         bucket_id: bucket_to.id,
         events_new: new_events_count,
         resumed_at: resume_sync_at,
+        error: None,
     })
 }
 
@@ -2109,6 +2596,45 @@ mod peer_isolation_tests {
         dest.close();
     }
 
+    /// One bucket failing while its sibling imports must not look like a clean
+    /// import: the peer stays `imported` (the sibling did), but the failed bucket
+    /// is on the report so `status` and the daemon log line show it
+    /// (ActivityWatch/aw-server-rust#875 item 13).
+    #[test]
+    fn per_bucket_failure_is_reported_as_a_warning() {
+        let src = Datastore::new_in_memory(false);
+        src.create_bucket(&bucket("aw-watcher-window", "host-ok"))
+            .unwrap();
+        // A punctuation-only hostname sanitizes to the unknown sentinel, which a
+        // pull refuses per bucket.
+        src.create_bucket(&bucket("aw-watcher-afk", "???")).unwrap();
+        let dest = Datastore::new_in_memory(false);
+
+        let db = peer_db("dev-a", "host-ok", PathBuf::from("/nonexistent-a.db"));
+        let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = vec![(&db, &src)];
+        let mut report = dummy_report();
+        pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report, true)
+            .expect("one bucket failing must stay Ok");
+
+        assert!(
+            dest.get_buckets()
+                .unwrap()
+                .contains_key("aw-watcher-window-synced-from-host-ok"),
+            "the healthy bucket still imports"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("host-ok") && w.contains("aw-watcher-afk failed")),
+            "the failed bucket must be on the report, got: {:?}",
+            report.warnings
+        );
+        assert!(report.summary_message().contains("aw-watcher-afk failed"));
+        src.close();
+        dest.close();
+    }
+
     #[test]
     fn all_peers_failing_is_still_err() {
         let dest = Datastore::new_in_memory(false);
@@ -2129,6 +2655,136 @@ mod peer_isolation_tests {
         broken_a.close();
         broken_b.close();
         dest.close();
+    }
+
+    /// #875 item 8: when every peer fails on pull, this device must still
+    /// push its own data. Before, the pull error returned before the push
+    /// block, so one shared bad peer stopped every device publishing.
+    #[test]
+    fn all_peers_failing_on_pull_still_pushes_own_data() {
+        let local = Datastore::new_in_memory(false);
+        local
+            .create_bucket(&bucket("aw-watcher-window_own-host", "own-host"))
+            .unwrap();
+        let event: aw_models::Event = serde_json::from_value(serde_json::json!({
+            "timestamp": "2026-01-01T12:00:00Z", "duration": 60,
+            "data": {"app": "editor", "title": "unsynced activity"}
+        }))
+        .unwrap();
+        local
+            .insert_events("aw-watcher-window_own-host", std::slice::from_ref(&event))
+            .unwrap();
+        let staging = Datastore::new_in_memory(false);
+        let broken = unreadable_peer("push-after-pull");
+        let db = peer_db("dev-a", "host-a", PathBuf::from("/nonexistent-a.db"));
+        let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = vec![(&db, &broken)];
+        let mut report = SyncReport::new(SyncMode::Both);
+
+        let err = pull_then_push(
+            Some(Ok(remotes.as_slice())),
+            &local,
+            Some(&staging),
+            "own-device",
+            &SyncSpec::default(),
+            &mut report,
+        )
+        .expect_err("a failed pull is still reported as Err");
+
+        assert!(err.contains("all 1 peers failed"), "got: {err}");
+        assert!(
+            staging
+                .get_buckets()
+                .unwrap()
+                .contains_key("aw-watcher-window_own-host"),
+            "own bucket must be pushed despite the pull failure"
+        );
+        assert_eq!(report.pushed.len(), 1);
+        assert_eq!(report.pushed[0].events_new, 1);
+        let copied = staging
+            .get_events("aw-watcher-window_own-host", None, None, None)
+            .unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].timestamp, event.timestamp);
+        assert_eq!(copied[0].duration, event.duration);
+        assert_eq!(copied[0].data, event.data);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("pull failed:")),
+            "pull failure must stay visible: {:?}",
+            report.warnings
+        );
+        broken.close();
+        local.close();
+        staging.close();
+    }
+
+    /// Same as above when every peer already failed to *open*.
+    #[test]
+    fn peer_open_failure_still_pushes_own_data() {
+        let local = Datastore::new_in_memory(false);
+        local
+            .create_bucket(&bucket("aw-watcher-afk_own-host", "own-host"))
+            .unwrap();
+        let event: aw_models::Event = serde_json::from_value(serde_json::json!({
+            "timestamp": "2026-01-02T12:00:00Z", "duration": 30,
+            "data": {"status": "not-afk"}
+        }))
+        .unwrap();
+        local
+            .insert_events("aw-watcher-afk_own-host", std::slice::from_ref(&event))
+            .unwrap();
+        let staging = Datastore::new_in_memory(false);
+        let mut report = SyncReport::new(SyncMode::Both);
+
+        let err = pull_then_push(
+            Some(Err("all 2 discovered peers failed to open".to_string())),
+            &local,
+            Some(&staging),
+            "own-device",
+            &SyncSpec::default(),
+            &mut report,
+        )
+        .expect_err("open failure is still Err");
+
+        assert!(err.contains("failed to open"), "got: {err}");
+        assert!(staging
+            .get_buckets()
+            .unwrap()
+            .contains_key("aw-watcher-afk_own-host"));
+        assert_eq!(report.pushed[0].events_new, 1);
+        let copied = staging
+            .get_events("aw-watcher-afk_own-host", None, None, None)
+            .unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].timestamp, event.timestamp);
+        assert_eq!(copied[0].duration, event.duration);
+        assert_eq!(copied[0].data, event.data);
+        local.close();
+        staging.close();
+    }
+
+    /// Pull-only passes keep the old contract: no push, pull error returned.
+    #[test]
+    fn pull_only_failure_is_err_without_push() {
+        let local = Datastore::new_in_memory(false);
+        let broken = unreadable_peer("pull-only");
+        let db = peer_db("dev-a", "host-a", PathBuf::from("/nonexistent-a.db"));
+        let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = vec![(&db, &broken)];
+        let mut report = SyncReport::new(SyncMode::Pull);
+        pull_then_push(
+            Some(Ok(remotes.as_slice())),
+            &local,
+            None,
+            "own-device",
+            &SyncSpec::default(),
+            &mut report,
+        )
+        .expect_err("total pull failure is Err");
+        assert!(report.pushed.is_empty());
+        broken.close();
+        local.close();
     }
 
     #[test]

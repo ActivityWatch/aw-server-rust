@@ -73,6 +73,21 @@ pub struct BucketReport {
     pub bucket_id: String,
     pub events_new: i64,
     pub resumed_at: Option<DateTime<Utc>>,
+    /// Set when this bucket's sync failed while the rest of the pass went on,
+    /// so a partial failure is not reported as a clean import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl BucketReport {
+    pub fn failed(bucket_id: String, error: String) -> Self {
+        Self {
+            bucket_id,
+            events_new: 0,
+            resumed_at: None,
+            error: Some(error),
+        }
+    }
 }
 
 impl SyncReport {
@@ -133,6 +148,27 @@ impl SyncReport {
             .push(format!("pull from {host} failed: {err}"));
     }
 
+    /// Record a failed pull phase on a report whose push still ran.
+    ///
+    /// A total pull failure no longer skips the push
+    /// (ActivityWatch/aw-server-rust#875, item 8), so the failure has to stay
+    /// visible next to the pushed buckets instead of being the only outcome.
+    pub fn record_pull_phase_failure(&mut self, err: impl fmt::Display) {
+        self.warnings.push(format!("pull failed: {err}"));
+    }
+
+    /// Turn per-bucket failures of an otherwise successful pass into report
+    /// warnings: `sync_datastores` keeps going past one bad bucket, so without
+    /// this the peer shows as `imported` with `0 failed`.
+    pub fn record_bucket_failures(&mut self, host: &str, buckets: &[BucketReport]) {
+        for b in buckets {
+            if let Some(err) = &b.error {
+                self.warnings
+                    .push(format!("{host}: bucket {} failed: {err}", b.bucket_id));
+            }
+        }
+    }
+
     pub fn events_new(&self) -> i64 {
         self.peers
             .iter()
@@ -187,10 +223,15 @@ impl SyncReport {
                 "Pulled {pulled} new events from {imported}/{peer_n} peers \
                  ({skipped} skipped, {failed} failed)"
             ),
-            SyncMode::Push => format!(
-                "Pushed {pushed} new events across {} bucket(s)",
-                self.pushed.len()
-            ),
+            SyncMode::Push => {
+                let failed = self.pushed.iter().filter(|b| b.error.is_some()).count();
+                let ok = self.pushed.len() - failed;
+                if failed == 0 {
+                    format!("Pushed {pushed} new events across {ok} bucket(s)")
+                } else {
+                    format!("Pushed {pushed} new events across {ok} bucket(s) ({failed} failed)")
+                }
+            }
             SyncMode::Both => format!(
                 "Synced {pulled} events in from {imported}/{peer_n} peers \
                  ({skipped} skipped, {failed} failed); pushed {pushed} events"
@@ -305,6 +346,10 @@ impl fmt::Display for SyncReport {
         if !self.pushed.is_empty() {
             writeln!(f, "pushed:")?;
             for bucket in &self.pushed {
+                if let Some(err) = &bucket.error {
+                    writeln!(f, "  {}  failed  {err}", bucket.bucket_id)?;
+                    continue;
+                }
                 writeln!(
                     f,
                     "  {}  +{} events{}",
@@ -429,6 +474,7 @@ mod tests {
                 bucket_id: "aw-watcher-window".into(),
                 events_new: 10,
                 resumed_at: None,
+                error: None,
             }],
         ));
         report.peers.push(PeerReport {
@@ -444,6 +490,7 @@ mod tests {
             bucket_id: "aw-watcher-afk".into(),
             events_new: 3,
             resumed_at: None,
+            error: None,
         });
         report.finish();
 
@@ -626,6 +673,7 @@ mod tests {
                 bucket_id: "aw-watcher-window".into(),
                 events_new: 7,
                 resumed_at: None,
+                error: None,
             }],
         ));
         report.record_pull_failure("host-b", "no db found");
@@ -684,5 +732,30 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert!(loaded.peers.is_empty());
         assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn push_summary_counts_only_pushed_buckets() {
+        let mut report = SyncReport::new(SyncMode::Push);
+        report.pushed.push(BucketReport {
+            bucket_id: "aw-watcher-window".into(),
+            events_new: 3,
+            resumed_at: None,
+            error: None,
+        });
+        report.pushed.push(BucketReport::failed(
+            "aw-watcher-afk".into(),
+            "disk full".into(),
+        ));
+        assert_eq!(
+            report.summary_message(),
+            "Pushed 3 new events across 1 bucket(s) (1 failed)"
+        );
+        let shown = report.to_string();
+        assert!(
+            shown.contains("aw-watcher-afk  failed  disk full"),
+            "{shown}"
+        );
+        assert!(!shown.contains("aw-watcher-afk  +0 events"), "{shown}");
     }
 }

@@ -19,6 +19,7 @@ macro_rules! json_map {
 
 mod datastore;
 mod export;
+mod index_repair;
 mod legacy_import;
 mod legacy_settings;
 mod privacy_filter;
@@ -26,9 +27,19 @@ pub mod recovery;
 mod request_channel;
 mod worker;
 
+pub use self::datastore::validate_event_times;
 pub use self::datastore::DatastoreInstance;
 pub use self::datastore::MIN_READ_COMPAT_DB_VERSION;
 pub use self::datastore::NEWEST_DB_VERSION;
+
+pub use self::legacy_import::LegacyImportProgress;
+pub use self::legacy_import::LegacyImportProgressCallback;
+pub use self::legacy_import::LEGACY_IMPORT_MAX_ATTEMPTS;
+pub use self::legacy_import::LEGACY_IMPORT_SOURCE_KEY;
+pub use self::legacy_import::LEGACY_IMPORT_STATE_DONE;
+pub use self::legacy_import::LEGACY_IMPORT_STATE_FAILED;
+pub use self::legacy_import::LEGACY_IMPORT_STATE_IN_PROGRESS;
+pub use self::legacy_import::LEGACY_IMPORT_STATE_KEY;
 
 pub use self::worker::Datastore;
 pub use self::worker::LegacyImportOptions;

@@ -531,15 +531,22 @@ impl TryFrom<&DataType> for Rule {
                 }
                 None => None,
             };
-            let regex_rule = match RegexRule::new(regex_str, *ignore_case, select_keys) {
-                Ok(regex_rule) => regex_rule,
+            // A mistake in the query, unlike a pattern the user got wrong.
+            if select_keys.as_ref().is_some_and(|keys| keys.is_empty()) {
+                return Err(QueryError::InvalidFunctionParameters(
+                    "the select_keys field of the regex rule must not be empty".to_string(),
+                ));
+            }
+            // Clients send every category rule with every query, so one pattern
+            // that doesn't compile must not fail them all. It matches nothing
+            // instead, as in aw-core's Python `Rule`.
+            Ok(match RegexRule::new(regex_str, *ignore_case, select_keys) {
+                Ok(regex_rule) => Self::Regex(regex_rule),
                 Err(err) => {
-                    return Err(QueryError::RegexCompileError(format!(
-                        "Failed to compile regex string '{regex_str}': '{err:?}"
-                    )))
+                    warn!("Skipping a rule, its regex '{regex_str}' is invalid: {err}");
+                    Self::None
                 }
-            };
-            Ok(Self::Regex(regex_rule))
+            })
         } else {
             Err(QueryError::InvalidFunctionParameters(format!(
                 "Unknown rule type '{rtype}'"
@@ -632,12 +639,15 @@ fn parse_fields_rule(
         };
         patterns.insert(field.clone(), pattern);
     }
-    match RegexRule::from_fields(patterns, ignore_case) {
-        Ok(rule) => Ok(Rule::Regex(rule)),
-        Err((field, err)) => Err(QueryError::RegexCompileError(format!(
-            "Failed to compile the pattern for field '{field}' in the 'fields' map of the regex rule: {err:?}"
-        ))),
-    }
+    // Skipped like a plain `regex` rule that doesn't compile. Dropping only the
+    // broken field would make the rule match more than the user asked for.
+    Ok(match RegexRule::from_fields(patterns, ignore_case) {
+        Ok(rule) => Rule::Regex(rule),
+        Err((field, err)) => {
+            warn!("Skipping a rule, its regex for field '{field}' is invalid: {err}");
+            Rule::None
+        }
+    })
 }
 
 #[cfg(test)]

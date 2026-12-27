@@ -417,17 +417,12 @@ const MAX_UNCOMMITTED_EVENTS: usize = 100;
 const PRIVACY_FILTERS_KEY: &str = "settings.privacy_filters";
 const STOPWATCH_BUCKET_TYPE: &str = "general.stopwatch";
 
-/// Resync the in-memory caches with the database after a failed commit.
+/// Resync the bucket cache with the database after a failed commit.
 ///
 /// Requests in the batch updated the bucket cache (creates, deletes, renames,
-/// bucket bounds) and the last-heartbeat cache as they ran. The database rolled
-/// the batch back, so re-read it instead of undoing the changes by hand.
-fn resync_after_failed_commit(
-    ds: &mut DatastoreInstance,
-    last_heartbeat: &mut HashMap<String, Option<Event>>,
-    conn: &Connection,
-) {
-    last_heartbeat.clear();
+/// bucket bounds) as they ran. The database rolled the batch back, so re-read it
+/// instead of undoing the changes by hand.
+fn resync_after_failed_commit(ds: &mut DatastoreInstance, conn: &Connection) {
     if let Err(err) = ds.reload_buckets(conn) {
         error!("Failed to reload buckets after a failed commit: {err:?}");
     }
@@ -837,6 +832,7 @@ impl DatastoreWorker {
             // uncommitted engine in place: fail-open after a rolled-back delete).
             let privacy_engine_at_tx_start = self.privacy_engine.clone();
             let dropped_heartbeat_at_tx_start = self.dropped_heartbeat.clone();
+            let last_heartbeat_at_tx_start = self.last_heartbeat.clone();
             tx.set_drop_behavior(DropBehavior::Commit);
 
             self.uncommitted_events = 0;
@@ -880,6 +876,8 @@ impl DatastoreWorker {
                 if writes && !replayed {
                     replayed = true;
                     if let Err(err) = self.write_unsaved(&mut ds, &tx) {
+                        // Not handled below, but it still ends the worker.
+                        self.quit |= matches!(request, Command::Close());
                         deferred_ack = Some((response_sender, commit_error(&err)));
                         aborted = Some(err);
                         break;
@@ -902,8 +900,11 @@ impl DatastoreWorker {
                     deferred_ack = Some((response_sender, response));
                     break;
                 }
+                // Without a copy to write again, `Ok` has to wait for the commit.
+                let uncopied = writes && retry_copy.is_none() && response.is_ok();
                 if self.commit
                     || self.quit
+                    || uncopied
                     || (writes
                         && (self.commit_failing
                             || self.uncommitted_events > MAX_UNCOMMITTED_EVENTS))
@@ -1014,7 +1015,10 @@ impl DatastoreWorker {
                     self.privacy_engine = privacy_engine_at_tx_start;
                     // Writing the kept heartbeats again marks the same gaps again.
                     self.dropped_heartbeat = dropped_heartbeat_at_tx_start;
-                    resync_after_failed_commit(&mut ds, &mut self.last_heartbeat, &conn);
+                    // Not re-read: after the clock went back, the event being
+                    // extended is not the latest one in the bucket.
+                    self.last_heartbeat = last_heartbeat_at_tx_start;
+                    resync_after_failed_commit(&mut ds, &conn);
                     if let Some((sender, response)) = deferred_ack.take() {
                         sender.respond(match response {
                             // Refused before the commit, and for another reason.
@@ -1959,9 +1963,7 @@ impl Datastore {
 
 #[cfg(test)]
 mod resync_after_failed_commit_tests {
-    use std::collections::HashMap;
-
-    use aw_models::{Bucket, Event};
+    use aw_models::Bucket;
     use rusqlite::Connection;
 
     use super::resync_after_failed_commit;
@@ -1986,17 +1988,14 @@ mod resync_after_failed_commit_tests {
         let tx = conn.transaction().unwrap();
         ds.create_bucket(&tx, bucket("rolled-back")).unwrap();
         ds.delete_bucket(&tx, "kept").unwrap();
-        let mut last_heartbeat = HashMap::new();
-        last_heartbeat.insert("kept".to_string(), Some(Event::default()));
         tx.rollback().unwrap();
 
-        resync_after_failed_commit(&mut ds, &mut last_heartbeat, &conn);
+        resync_after_failed_commit(&mut ds, &conn);
         assert!(ds.get_bucket("kept").is_ok());
         assert!(matches!(
             ds.get_bucket("rolled-back"),
             Err(DatastoreError::NoSuchBucket(_))
         ));
-        assert!(last_heartbeat.is_empty());
     }
 }
 

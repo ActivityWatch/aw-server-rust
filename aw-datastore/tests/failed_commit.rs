@@ -178,3 +178,75 @@ fn a_commit_that_writes_nothing_does_not_end_the_failure() {
     assert!(ds.heartbeat("watcher", event(10, "broken"), 1.0).is_err());
     ds.close();
 }
+
+const ROLL_BACK_BROKEN: &str =
+    "CREATE TRIGGER roll_back BEFORE INSERT ON events WHEN NEW.data LIKE '%broken%'
+     BEGIN SELECT RAISE(ROLLBACK, 'injected'); END;";
+
+/// A request too large to keep a copy of has to wait for its commit, also when
+/// privacy rules leave few of its events.
+#[test]
+fn a_large_insert_that_is_mostly_filtered_survives_a_failed_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = faulty_datastore(&dir, ROLL_BACK_BROKEN);
+    let rules = r#"[{"enabled":true,"field":"title","pattern":"private","action":"drop"}]"#;
+    ds.set_key_value("settings.privacy_filters", rules).unwrap();
+    let mut events: Vec<Event> = (0..150).map(|i| event(i, "private")).collect();
+    events.push(event(200, "a"));
+    ds.insert_events("watcher", &events).unwrap();
+    assert!(ds.insert_events("timer", &[event(300, "broken")]).is_err());
+    ds.insert_events("timer", &[event(310, "b")]).unwrap();
+    assert_eq!(titles(&ds, "watcher"), ["a"]);
+    ds.close();
+}
+
+/// After the clock went back, the event being extended is not the latest one.
+#[test]
+fn writing_again_extends_the_same_event_after_the_clock_went_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = faulty_datastore(&dir, ROLL_BACK_BROKEN);
+    ds.heartbeat("watcher", event(1000, "a"), 20.0).unwrap();
+    ds.heartbeat("watcher", event(10, "a"), 20.0).unwrap();
+    ds.force_commit().unwrap();
+    ds.heartbeat("watcher", event(20, "a"), 20.0).unwrap();
+    assert!(ds.insert_events("timer", &[event(30, "broken")]).is_err());
+    ds.insert_events("timer", &[event(40, "b")]).unwrap();
+
+    let mut spans: Vec<(i64, i64)> = ds
+        .get_events("watcher", None, None, None)
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e.timestamp.timestamp() - 1_700_000_000,
+                e.duration.num_seconds(),
+            )
+        })
+        .collect();
+    spans.sort();
+    assert_eq!(spans, [(10, 10), (1000, 0)]);
+    ds.close();
+}
+
+#[test]
+fn close_ends_the_worker_while_writes_still_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    // Every insert fails from a moment on, also when written again.
+    let full_at = chrono::Utc::now().timestamp() + 4;
+    let ds = faulty_datastore(
+        &dir,
+        &format!(
+            "CREATE TRIGGER roll_back BEFORE INSERT ON events
+             WHEN CAST(strftime('%s', 'now') AS INTEGER) >= {full_at}
+             BEGIN SELECT RAISE(ROLLBACK, 'injected'); END;"
+        ),
+    );
+    ds.heartbeat("watcher", event(0, "a"), 1.0).unwrap();
+    while chrono::Utc::now().timestamp() < full_at {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ds.insert_events("timer", &[event(10, "b")]).is_err());
+    assert!(ds.writes_failing());
+    ds.close();
+    assert!(ds.get_buckets().is_err(), "the worker still runs");
+}

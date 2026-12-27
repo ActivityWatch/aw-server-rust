@@ -1,7 +1,7 @@
 //! Random histories: new events, edits, writes that fail halfway and syncs, with fixed seeds.
 //! After every round both sides must hold the same events, and one more pass must write nothing.
 //!
-//! A failure names its mode and seed; its steps are printed. `AW_SYNC_RANDOM_RUNS=1500` runs more
+//! A failure names its mode and seed, and the steps of the first one are printed. `AW_SYNC_RANDOM_RUNS=1500` runs more
 //! seeds per mode.
 use crate::{sync_datastores, AccessMethod, SyncSpec};
 use aw_datastore::{Datastore, DatastoreError};
@@ -225,8 +225,9 @@ struct Mode {
     dirty: bool,
 }
 
-/// Ok, or what went wrong
-fn run(seed: u64, m: Mode, verbose: bool) -> Result<(), String> {
+/// Ok, or what went wrong. `steps` gets what was done, for the report: the order of writes can
+/// differ between two runs of a seed, so a second run may not show the same failure.
+fn run(seed: u64, m: Mode, steps: &mut Vec<String>) -> Result<(), String> {
     let mut r = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
     let src = Side::new(m.python_source);
     let dst = Side::new(m.python_dest);
@@ -265,9 +266,7 @@ fn run(seed: u64, m: Mode, verbose: bool) -> Result<(), String> {
                 if what != 1 {
                     e.duration = Duration::microseconds(dur(&mut r));
                 }
-                if verbose {
-                    println!("  edit   {}", show(&e));
-                }
+                steps.push(format!("  edit   {}", show(&e)));
                 AccessMethod::insert_events(&src.store, SRC, vec![e]).unwrap();
             }
             for e in AccessMethod::get_events(&src.store, SRC, None, None, None).unwrap() {
@@ -286,9 +285,7 @@ fn run(seed: u64, m: Mode, verbose: bool) -> Result<(), String> {
             let e = ev(start, dur(&mut r), titles[r.n(3) as usize]);
             last_start = start;
             max_end = max_end.max(start + key(&e, false).1);
-            if verbose {
-                println!("  new    {}", show(&e));
-            }
+            steps.push(format!("  new    {}", show(&e)));
             new.push(e);
         }
         let new: Vec<_> = new.into_iter().map(|e| src.input(e)).collect();
@@ -313,9 +310,7 @@ fn run(seed: u64, m: Mode, verbose: bool) -> Result<(), String> {
                         e.duration = e.duration / 2;
                     } // the row itself cut off
                 }
-                if verbose {
-                    println!("  damage {}", show(&e));
-                }
+                steps.push(format!("  damage {}", show(&e)));
                 AccessMethod::insert_events(&dst.store, DST, vec![dst.input(e)]).unwrap();
             }
         }
@@ -327,15 +322,11 @@ fn run(seed: u64, m: Mode, verbose: bool) -> Result<(), String> {
             tries += 1;
             dst.log.borrow_mut().clear();
             let res = sync_datastores(&src, &dst, false, None, &SyncSpec::default());
-            if verbose {
-                println!(
-                    "sync round {round} try {tries}: {:?}",
-                    res.as_ref().map(|_| ()).map_err(|e| e.to_string())
-                );
-                for l in dst.log.borrow().iter() {
-                    println!("    {l}");
-                }
-            }
+            steps.push(format!(
+                "sync round {round} try {tries}: {:?}",
+                res.as_ref().map(|_| ()).map_err(|e| e.to_string())
+            ));
+            steps.extend(dst.log.borrow().iter().map(|l| format!("    {l}")));
             if res.is_ok() {
                 break;
             }
@@ -348,9 +339,7 @@ fn run(seed: u64, m: Mode, verbose: bool) -> Result<(), String> {
                 if r.p(30) {
                     e.data.insert("t".into(), titles[r.n(3) as usize].into());
                 }
-                if verbose {
-                    println!("  edit   {}", show(&e));
-                }
+                steps.push(format!("  edit   {}", show(&e)));
                 max_end = max_end.max(key(&e, false).0 + key(&e, false).1);
                 AccessMethod::insert_events(&src.store, SRC, vec![e]).unwrap();
                 for _ in 0..r.n(8) {
@@ -360,9 +349,7 @@ fn run(seed: u64, m: Mode, verbose: bool) -> Result<(), String> {
                     let e = src.input(ev(start, dur(&mut r), titles[r.n(3) as usize]));
                     last_start = start;
                     max_end = max_end.max(start + key(&e, false).1);
-                    if verbose {
-                        println!("  new    {}", show(&e));
-                    }
+                    steps.push(format!("  new    {}", show(&e)));
                     AccessMethod::insert_events(&src.store, SRC, vec![e]).unwrap();
                 }
                 if r.p(40) {
@@ -391,21 +378,16 @@ fn run(seed: u64, m: Mode, verbose: bool) -> Result<(), String> {
                 .iter()
                 .map(|(k, n)| (n - bs.get(k).unwrap_or(&0)).max(0))
                 .sum();
-            if verbose {
-                println!("SOURCE");
-                for (k, n) in &bs {
-                    println!(
-                        "   {k:?} x{n}{}",
-                        if bd.get(k) == Some(n) { "" } else { "   <--" }
-                    );
-                }
-                println!("DEST");
-                for (k, n) in &bd {
-                    println!(
-                        "   {k:?} x{n}{}",
-                        if bs.get(k) == Some(n) { "" } else { "   <--" }
-                    );
-                }
+            for (name, rows, other) in [("SOURCE", &bs, &bd), ("DEST", &bd, &bs)] {
+                steps.push(name.into());
+                steps.extend(rows.iter().map(|(k, n)| {
+                    let mark = if other.get(k) == Some(n) {
+                        ""
+                    } else {
+                        "   <--"
+                    };
+                    format!("   {k:?} x{n}{mark}")
+                }));
             }
             let kind = if s.len() > d.len() {
                 "ROWS LOST"
@@ -459,16 +441,17 @@ fn random_histories_arrive_complete() {
                 dirty,
             };
             // The first bad seed of a mode is enough.
-            if let Some((seed, e)) =
-                (1..=runs).find_map(|seed| run(seed, mode, false).err().map(|e| (seed, e)))
-            {
-                failed.push((mode, seed, e));
+            for seed in 1..=runs {
+                let mut steps = vec![];
+                if let Err(e) = run(seed, mode, &mut steps) {
+                    if failed.is_empty() {
+                        println!("steps of seed {seed}, {mode:?}:\n{}", steps.join("\n"));
+                    }
+                    failed.push((mode, seed, e));
+                    break;
+                }
             }
         }
-    }
-    if let Some((mode, seed, _)) = failed.first() {
-        println!("steps of seed {seed}, {mode:?}:");
-        let _ = run(*seed, *mode, true);
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }

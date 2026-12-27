@@ -579,13 +579,31 @@ async fn main() -> Result<(), rocket::Error> {
     let datastore =
         aw_datastore::Datastore::new_with_legacy_import_opts(db_path, legacy_import_opts);
 
+    // Without a database every request fails and nothing is recorded, while
+    // /info still answers. Stop instead, so that whoever started us notices.
+    let opened = datastore.wait_until_open();
+    // Checked first: the worker sets this before the steps that can panic on a
+    // write-protected file, so the hint applies when it died too.
+    if datastore.is_write_protected() {
+        error!(
+            "Could not open the database at {reader_db_path} for writing, so nothing can be \
+             recorded. The file or its folder is write-protected (check its permissions or \
+             whether it is on a read-only mount). Stopping."
+        );
+        std::process::exit(1);
+    }
+    if !opened {
+        error!(
+            "Could not open the database at {reader_db_path}, so nothing can be recorded. \
+             Stopping. The reason is in the error above."
+        );
+        std::process::exit(1);
+    }
+
     // A second, read-only handle for queries (#805). Opened only once the
     // writer has initialized (migrations, legacy import): any request on it
     // returns after that. Encrypted databases keep using the writer.
     let reader = if reader_supported {
-        if let Err(e) = datastore.get_buckets() {
-            warn!("Datastore initialization failed: {e:?}");
-        }
         match aw_datastore::Datastore::open_reader(reader_db_path) {
             Ok(reader) => Some(reader),
             Err(e) => {

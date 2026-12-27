@@ -319,6 +319,24 @@ mod tests {
     }
 
     #[test]
+    fn select_remote_dbs_prefers_sync_db_over_a_larger_conflict_copy() {
+        for name in [
+            "sync.sync-conflict-20261220-101010-ABCDEFG.db",
+            "sync (desktop's conflicted copy 2026-12-20).db",
+        ] {
+            let db = |name: &str, size| super::RemoteDb {
+                hostname: "host-a".into(),
+                device_id: "aaa".into(),
+                path: std::path::Path::new("/sync/aaa").join(name),
+                size,
+            };
+            let selection = super::select_remote_dbs_detailed(vec![db(name, 64), db("sync.db", 8)]);
+            assert_eq!(selection.selected, vec![db("sync.db", 8)], "{name}");
+            assert_eq!(selection.skipped.len(), 1);
+        }
+    }
+
+    #[test]
     fn select_remote_dbs_keeps_larger_db_across_folders() {
         // The sync.db preference is folder-local: a small sync.db in one device
         // folder must not shadow a larger test.db in the same device's other
@@ -584,16 +602,17 @@ pub(crate) fn select_remote_dbs_by_device_id(dbs: Vec<RemoteDb>) -> Vec<RemoteDb
 
 /// Index of the database to import among `(path, size)` candidates.
 ///
-/// A folder can briefly hold both the legacy `test.db` and the current
-/// `sync.db` during the compat rename. Within one folder `sync.db` is
-/// authoritative, so the legacy `test.db` is dropped there *before* any
-/// cross-folder size comparison; across folders the original "largest wins"
+/// `sync.db` is the only name a device writes, so within one folder it is
+/// authoritative. Anything beside it is the legacy `test.db` (briefly, during
+/// the compat rename) or a file syncer's conflict copy, such as
+/// `sync.sync-conflict-20261220-101010-ABCDEFG.db`, which never gets new events.
+/// Those are dropped *before* any cross-folder size comparison; across folders the original "largest wins"
 /// rule is preserved. Filtering first yields a stable total order instead of a
 /// comparator with cycles, and stops a same-folder `sync.db` from shadowing a
 /// larger peer in another folder. See ActivityWatch/aw-server-rust#800.
 pub(crate) fn select_best_candidate(candidates: &[(PathBuf, u64)]) -> Option<usize> {
     let shadowed = |path: &Path| -> bool {
-        if path.file_name().and_then(|f| f.to_str()) != Some("test.db") {
+        if path.file_name().and_then(|f| f.to_str()) == Some("sync.db") {
             return false;
         }
         let Some(dir) = path.parent() else {
@@ -637,7 +656,7 @@ pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection 
                 .map(|d| format!("{} ({} bytes)", d.path.display(), d.size))
                 .collect();
             warn!(
-                "device_id {device_id} appears under {} folders; using largest {} ({} bytes), skipping: {:?}",
+                "device_id {device_id} has {} databases; using {} ({} bytes), skipping: {:?}",
                 losers.len() + 1,
                 winner.path.display(),
                 winner.size,
@@ -645,7 +664,7 @@ pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection 
             );
             for db in losers {
                 let reason = format!(
-                    "duplicate device_id {device_id}; kept larger {}",
+                    "duplicate device_id {device_id}; kept {}",
                     winner.path.display()
                 );
                 skipped.push(SkippedRemote { db, reason });
@@ -966,7 +985,8 @@ fn remote_db_to_entry(
         Some("own device_id, excluded from pull".to_string())
     } else if !selected_paths.contains(&db.path) {
         Some(format!(
-            "duplicate device_id {}; pull keeps the largest db only (ActivityWatch/aw-server-rust#683)",
+            "duplicate device_id {}; pull takes one db per device: sync.db before other files \
+             in its folder, then the largest (ActivityWatch/aw-server-rust#683)",
             db.device_id
         ))
     } else {
@@ -1365,8 +1385,10 @@ pub fn pull_discovery_warnings(
 
 /// Read-only peek at a peer sqlite file (bucket hostname, counts, newest event).
 ///
-/// Opens with `SQLITE_OPEN_READ_ONLY` so a doctor command does not create
-/// `-wal`/`-shm` sidecars in a Syncthing folder.
+/// Opens like a pull does (`immutable=1`): with `SQLITE_OPEN_READ_ONLY` alone,
+/// SQLite creates `-wal`/`-shm` next to a WAL database and can't remove them
+/// again, so a doctor command would leave files in other devices' folders. Only
+/// when a `-wal` is already there is it opened normally, to see what is in it.
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone)]
 pub struct DbInspect {
@@ -1388,8 +1410,16 @@ pub struct BucketInspect {
 pub fn inspect_sync_db(path: &Path) -> Result<DbInspect, String> {
     use rusqlite::{Connection, OpenFlags};
 
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("failed to open {} read-only: {e}", path.display()))?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let conn = match path.to_str() {
+        Some(p) if !Path::new(&wal).exists() => Connection::open_with_flags(
+            aw_datastore::sqlite_readonly_uri(p),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        ),
+        _ => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY),
+    }
+    .map_err(|e| format!("failed to open {} read-only: {e}", path.display()))?;
 
     let mut stmt = conn
         .prepare(
@@ -1776,6 +1806,31 @@ mod scan_tests {
         );
         assert_eq!(scan.len(), 1);
         assert_eq!(scan[0].kind, SyncEntryKind::Peer);
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn inspect_sync_db_leaves_no_files_beside_a_wal_database() {
+        let root = temp_sync_dir();
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("sync.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE buckets (id INTEGER PRIMARY KEY, name TEXT, hostname TEXT);
+             CREATE TABLE events (id INTEGER PRIMARY KEY, bucketrow INTEGER, endtime INTEGER);",
+        )
+        .unwrap();
+        conn.close().unwrap();
+
+        inspect_sync_db(&db_path).unwrap();
+
+        let names: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["sync.db"]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(feature = "cli")]

@@ -19,7 +19,7 @@ use chrono::{DateTime, Duration, Utc};
 /// Events are processed in (timestamp, duration) order. The output never contains overlapping
 /// events: where events with different data overlap, the later event takes precedence (see
 /// ActivityWatch/activitywatch#1369), and what is left of the earlier one after it is kept.
-/// Negative-duration
+/// Time that any event covers is never treated as a gap. Negative-duration
 /// events are discarded before pairing so invalid imports cannot gain activity time. Zero-duration
 /// markers inside an earlier event are skipped before pairing so they cannot take its time or
 /// block a short gap. Standalone and endpoint markers can still bridge nearby events.
@@ -42,27 +42,18 @@ use chrono::{DateTime, Duration, Utc};
 /// output: [a    ] [b    ]
 /// ```
 pub fn flood(events: Vec<Event>, pulsetime: Duration) -> Vec<Event> {
-    let (flooded, overlapped) = flood_pass(events, pulsetime);
-    if !overlapped {
-        return flooded;
-    }
-    // The rest of an outer event was never compared with its new neighbours, so there may be gaps
-    // left to fill. Nothing overlaps any more, so one more pass is enough.
-    flood_pass(flooded, pulsetime).0
-}
-
-/// One pass of filling gaps between neighbours, and normalization.
-///
-/// Also returns whether events still overlapped after the gaps were filled.
-fn flood_pass(events: Vec<Event>, pulsetime: Duration) -> (Vec<Event>, bool) {
     let mut events = events;
     // Sort by (timestamp, duration) so shorter same-timestamp events come first.
     events.sort_by_key(|e| (e.timestamp, e.duration));
     let zero = Duration::zero();
     // Skip zero markers inside time that an earlier event covers. An outer event comes back once a
-    // nested one has ended, so its whole span counts. Do not change the raw events here:
-    // the pairwise pass still owns positive-event midpoint/threshold semantics.
+    // nested one has ended, so its whole span counts.
+    //
+    // Events that overlap directly or through others form a cluster. Split outer events around
+    // nested ones here, before any gap is filled: time that an outer event covers is not a gap,
+    // even if it lies between two nested events.
     let mut visible_events: Vec<Event> = Vec::with_capacity(events.len());
+    let mut cluster: Vec<Event> = Vec::new();
     let mut covered_until = None;
     for event in events {
         if event.duration < zero {
@@ -71,9 +62,13 @@ fn flood_pass(events: Vec<Event>, pulsetime: Duration) -> (Vec<Event>, bool) {
         if event.duration == zero && covered_until.is_some_and(|end| event.timestamp < end) {
             continue;
         }
+        if covered_until.is_some_and(|end| event.timestamp >= end) {
+            resolve_nested(&mut cluster, &mut visible_events);
+        }
         covered_until = max(covered_until, Some(event.calculate_endtime()));
-        visible_events.push(event);
+        cluster.push(event);
     }
+    resolve_nested(&mut cluster, &mut visible_events);
     let mut events = visible_events;
 
     // If negative gaps are smaller than this, prune them to become zero
@@ -145,12 +140,39 @@ fn flood_pass(events: Vec<Event>, pulsetime: Duration) -> (Vec<Event>, bool) {
     normalize(events)
 }
 
+/// Moves a cluster of overlapping events to `out`, with its outer events split around nested ones.
+fn resolve_nested(cluster: &mut Vec<Event>, out: &mut Vec<Event>) {
+    if has_nested_event(cluster) {
+        out.append(&mut normalize(std::mem::take(cluster)));
+    } else {
+        out.append(cluster);
+    }
+}
+
+/// Whether an event with differing data ends before an earlier one does.
+///
+/// A difference below a millisecond doesn't count, as in aw-core.
+fn has_nested_event(events: &[Event]) -> bool {
+    let tolerance = Duration::milliseconds(1);
+    let mut outer: Option<(&Event, DateTime<Utc>)> = None;
+    for event in events {
+        let end = event.calculate_endtime();
+        match outer {
+            Some((outer_event, outer_end)) if end < outer_end => {
+                if outer_end - end >= tolerance && outer_event.data != event.data {
+                    return true;
+                }
+            }
+            _ => outer = Some((event, end)),
+        }
+    }
+    false
+}
+
 /// Resolves overlaps: at each point in time the last event in the list that covers it wins, so the
 /// rest of an outer event comes back once a nested one has ended. Touching pieces with the same
 /// data are joined. All events must have a positive duration.
-///
-/// Also returns whether there was any overlap.
-fn normalize(events: Vec<Event>) -> (Vec<Event>, bool) {
+fn normalize(events: Vec<Event>) -> Vec<Event> {
     // (start, end, index)
     let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>, usize)> = events
         .iter()
@@ -158,13 +180,6 @@ fn normalize(events: Vec<Event>) -> (Vec<Event>, bool) {
         .map(|(i, e)| (e.timestamp, e.calculate_endtime(), i))
         .collect();
     spans.sort_by_key(|&(start, _, i)| (start, i));
-
-    let mut overlapped = false;
-    let mut max_end: Option<DateTime<Utc>> = None;
-    for &(start, end, _) in &spans {
-        overlapped |= max_end.is_some_and(|m| start < m);
-        max_end = max(max_end, Some(end));
-    }
 
     let mut boundaries: Vec<DateTime<Utc>> = spans.iter().flat_map(|s| [s.0, s.1]).collect();
     boundaries.sort_unstable();
@@ -202,7 +217,7 @@ fn normalize(events: Vec<Event>) -> (Vec<Event>, bool) {
         remaining[piece.2] += 1;
     }
     let mut events: Vec<Option<Event>> = events.into_iter().map(Some).collect();
-    let normalized = pieces
+    pieces
         .into_iter()
         .filter_map(|(start, end, i)| {
             remaining[i] -= 1;
@@ -216,8 +231,7 @@ fn normalize(events: Vec<Event>) -> (Vec<Event>, bool) {
             event.duration = end - start;
             Some(event)
         })
-        .collect();
-    (normalized, overlapped)
+        .collect()
 }
 
 #[cfg(test)]
@@ -641,15 +655,88 @@ mod tests {
     }
 
     #[test]
-    fn test_flood_positive_nested_midpoint_unchanged() {
+    fn test_flood_gap_after_nested_event_is_covered_by_the_outer_one() {
+        // ActivityWatch/aw-core#241: "a" covers 7-10, so "nested" must not take it
         let res = flood(
             vec![ev(0., 10., "a"), ev(5., 2., "nested"), ev(12., 1., "b")],
             Duration::seconds(5),
         );
         assert_eq!(
             res,
-            vec![ev(0., 5., "a"), ev(5., 4.5, "nested"), ev(9.5, 3.5, "b")]
+            vec![
+                ev(0., 5., "a"),
+                ev(5., 2., "nested"),
+                ev(7., 4., "a"),
+                ev(11., 2., "b")
+            ]
         );
+    }
+
+    #[test]
+    fn test_flood_time_covered_by_an_outer_event_is_not_a_gap() {
+        // ActivityWatch/aw-core#241: "a" covers 200-204, so "b" and "c" must not share it
+        let pt = Duration::seconds(5);
+        let res = flood(
+            vec![ev(0., 600., "a"), ev(100., 100., "b"), ev(204., 96., "c")],
+            pt,
+        );
+        assert_eq!(
+            res,
+            vec![
+                ev(0., 100., "a"),
+                ev(100., 100., "b"),
+                ev(200., 4., "a"),
+                ev(204., 96., "c"),
+                ev(300., 300., "a"),
+            ]
+        );
+        assert_eq!(flood(res.clone(), pt), res);
+    }
+
+    #[test]
+    fn test_flood_equal_nested_events_do_not_erase_the_outer_event_between_them() {
+        // ActivityWatch/aw-core#241: "b" for 1 s every 5 s is 10 s of "b", not 46 s
+        let mut events = vec![ev(0., 60., "a")];
+        events.extend((1..=10).map(|i| ev(i as f64 * 5., 1., "b")));
+        let res = flood(events, Duration::seconds(5));
+        let b = ev(0., 0., "b").data;
+        let (in_b, in_a): (Vec<_>, Vec<_>) = res.iter().partition(|e| e.data == b);
+        let total = |events: Vec<&Event>| events.iter().map(|e| e.duration).sum::<Duration>();
+        assert_eq!(total(in_a), Duration::seconds(50));
+        assert_eq!(total(in_b), Duration::seconds(10));
+    }
+
+    #[test]
+    fn test_flood_covered_time_goes_to_the_last_event_that_covers_it() {
+        // Compare with a second-by-second model. Filling gaps may only add time that no event
+        // covers.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for _ in 0..1000 {
+            let n = 1 + next(9) as usize;
+            let mut events: Vec<Event> = (0..n)
+                .map(|_| {
+                    let app = ["a", "b", "c"][next(3) as usize];
+                    ev(next(60) as f64, next(20) as f64, app)
+                })
+                .collect();
+            events.sort_by_key(|e| (e.timestamp, e.duration));
+            let res = flood(events.clone(), Duration::seconds(5));
+            assert_no_overlap(&res);
+            for second in 0..80 {
+                let t = ev(second as f64 + 0.5, 0., "").timestamp;
+                let covers = |e: &&Event| e.timestamp <= t && t < e.calculate_endtime();
+                if let Some(expected) = events.iter().rfind(covers) {
+                    let got = res.iter().find(covers).map(|e| &e.data);
+                    assert_eq!(got, Some(&expected.data), "{second} in {events:?}");
+                }
+            }
+        }
     }
 
     #[test]

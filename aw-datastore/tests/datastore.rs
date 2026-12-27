@@ -1701,6 +1701,127 @@ mod datastore_tests {
         );
     }
 
+    const GAP_START: &str = "2026-01-01T00:00:00Z";
+
+    fn drop_secrets(ds: &Datastore) {
+        let rule = r#"[{"enabled":true,"field":"title","pattern":"(?i)secret","action":"drop"}]"#;
+        ds.set_key_value("settings.privacy_filters", rule).unwrap();
+    }
+
+    fn heartbeat_at(ds: &Datastore, bucket_id: &str, second: i64, title: &str) {
+        let mut event = privacy_event(title);
+        event.timestamp = GAP_START.parse::<DateTime<Utc>>().unwrap() + Duration::seconds(second);
+        event.duration = Duration::zero();
+        ds.heartbeat(bucket_id, event, 10.0).unwrap();
+    }
+
+    /// Start and duration of the stored events, in seconds.
+    fn stored_seconds(ds: &Datastore, bucket_id: &str) -> Vec<(i64, i64)> {
+        let start = GAP_START.parse::<DateTime<Utc>>().unwrap();
+        let mut stored: Vec<(i64, i64)> = ds
+            .get_events(bucket_id, None, None, None)
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    (e.timestamp - start).num_seconds(),
+                    e.duration.num_seconds(),
+                )
+            })
+            .collect();
+        stored.sort_unstable();
+        stored
+    }
+
+    /// A dropped heartbeat used to leave the event before it open, so the next
+    /// equal heartbeat stretched that event over the private time.
+    #[test]
+    fn test_dropped_heartbeats_leave_a_gap() {
+        let ds = Datastore::new_in_memory(false);
+        let bucket = create_test_bucket(&ds);
+        drop_secrets(&ds);
+        for (second, title) in [
+            (0, "a.py"),
+            (3, "a.py"),
+            (6, "my secret file"),
+            (9, "a.py"),
+            (12, "a.py"),
+        ] {
+            heartbeat_at(&ds, &bucket.id, second, title);
+        }
+        assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 3), (9, 3)]);
+    }
+
+    #[test]
+    fn test_gap_survives_a_rejected_heartbeat() {
+        let ds = Datastore::new_in_memory(false);
+        let bucket = create_test_bucket(&ds);
+        drop_secrets(&ds);
+        heartbeat_at(&ds, &bucket.id, 0, "a.py");
+        heartbeat_at(&ds, &bucket.id, 3, "my secret file");
+        let mut invalid = privacy_event("a.py");
+        invalid.timestamp = "3000-01-01T00:00:00Z".parse().unwrap();
+        assert!(ds.heartbeat(&bucket.id, invalid, 10.0).is_err());
+        heartbeat_at(&ds, &bucket.id, 6, "a.py");
+        assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 0), (6, 0)]);
+    }
+
+    #[test]
+    fn test_gap_survives_renaming_the_bucket() {
+        let ds = Datastore::new_in_memory(false);
+        let old_id = "aw-watcher-android-test_phone";
+        create_named_test_bucket(&ds, old_id);
+        drop_secrets(&ds);
+        heartbeat_at(&ds, old_id, 0, "a.py");
+        heartbeat_at(&ds, old_id, 2, "my secret file");
+        ds.rename_bucket(old_id, "renamed").unwrap();
+        heartbeat_at(&ds, "renamed", 4, "a.py");
+        assert_eq!(stored_seconds(&ds, "renamed"), vec![(0, 0), (4, 0)]);
+
+        heartbeat_at(&ds, "renamed", 6, "my secret file");
+        ds.rename_bucket("renamed", old_id).unwrap();
+        assert_eq!(ds.migrate_test_bucket_names().unwrap(), 1);
+        let new_id = "aw-watcher-android_phone";
+        heartbeat_at(&ds, new_id, 8, "a.py");
+        assert_eq!(stored_seconds(&ds, new_id), vec![(0, 0), (4, 0), (8, 0)]);
+    }
+
+    /// The dropped heartbeat and the one after it are in the batch that fails:
+    /// the new event is gone, and the next heartbeat must not merge into the
+    /// event from before the private time.
+    #[test]
+    fn test_gap_survives_a_failed_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        let bucket = create_test_bucket(&ds);
+        drop_secrets(&ds);
+        ds.close();
+
+        // A foreign key that is checked at the commit, and doesn't hold.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (id REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_commit AFTER INSERT ON key_value WHEN NEW.key = 'fail_commit'
+             BEGIN INSERT INTO child VALUES (1); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let ds = Datastore::new(path, false);
+        heartbeat_at(&ds, &bucket.id, 0, "a.py");
+        ds.force_commit().unwrap();
+        heartbeat_at(&ds, &bucket.id, 3, "my secret file");
+        heartbeat_at(&ds, &bucket.id, 6, "a.py");
+        assert!(ds.set_key_value("fail_commit", "1").is_err());
+        assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 0)]);
+
+        heartbeat_at(&ds, &bucket.id, 9, "a.py");
+        assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 0), (9, 0)]);
+        ds.close();
+    }
+
     /// create_bucket used to insert attached events without the privacy engine,
     /// so a new-bucket import could persist titles a drop rule would discard.
     #[test]
@@ -1788,6 +1909,47 @@ mod datastore_tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    /// A database can already hold a rule the engine rejects, saved before the
+    /// API refused them. The other rules must still apply after a restart.
+    #[test]
+    fn test_privacy_filter_reload_skips_only_invalid_rules() {
+        let test_dir = tempfile::tempdir().unwrap();
+        let db_path = test_dir
+            .path()
+            .join("datastore-unittest-privacy-filters-invalid.db");
+        let db_path_str = db_path.to_str().unwrap().to_string();
+
+        // Look-ahead is not supported by the regex crate, and the second rule
+        // lacks `enabled`.
+        let rules = r#"[
+            {"enabled":true,"field":"title","pattern":"bank(?=ing)","action":"drop"},
+            {"field":"title","pattern":"readme","action":"drop"},
+            {"enabled":true,"field":"title","pattern":"secret","action":"drop"}
+        ]"#;
+        {
+            let ds = Datastore::new(db_path_str.clone(), false);
+            create_test_bucket(&ds);
+            ds.set_key_value("settings.privacy_filters", rules).unwrap();
+            ds.force_commit().unwrap();
+            ds.close();
+        }
+        {
+            let ds = Datastore::new(db_path_str, false);
+            ds.insert_events(
+                "testid",
+                &[
+                    privacy_event("top secret notes"),
+                    privacy_event("readme.md"),
+                ],
+            )
+            .unwrap();
+            let events = ds.get_events("testid", None, None, None).unwrap();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0].data.get("title").unwrap(), "readme.md");
+            ds.close();
+        }
     }
 
     /// ActivityWatch/aw-server-rust#693: a pull must not create `-wal`/`-shm`
@@ -1963,7 +2125,7 @@ mod datastore_tests {
             assert_eq!(total_count, 4, "v{version} total count");
 
             // Export paths share the index selection.
-            ds.export_to_file(Some("testid"), tempfile::tempfile().unwrap())
+            ds.export_to_file(Some("testid"), None, None, tempfile::tempfile().unwrap())
                 .unwrap_or_else(|e| panic!("v{version} export: {e:?}"));
             ds.export_csv_to_file(
                 "testid",

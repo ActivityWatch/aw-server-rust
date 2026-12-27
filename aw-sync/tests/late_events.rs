@@ -128,11 +128,15 @@ fn events_before_the_start_date_stay_out() {
 
     devices.record(&[
         event(-30, 10, "late, before the start"),
+        event(-10, 30, "late, cut"),
         event(30, 10, "late"),
     ]);
     devices.sync();
+    devices.sync();
     let mut expected = first;
-    expected.insert(1, (at(30), Duration::minutes(10), "\"late\"".to_string()));
+    let cut = (at(0), Duration::minutes(20), "\"late, cut\"".to_string());
+    expected.insert(1, cut);
+    expected.insert(2, (at(30), Duration::minutes(10), "\"late\"".to_string()));
     assert_eq!(devices.on_laptop(), expected);
 }
 

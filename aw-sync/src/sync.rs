@@ -1519,7 +1519,7 @@ enum ReconcileMode {
     EditWindow {
         /// Start of the destination's newest event
         newest: Option<DateTime<Utc>>,
-        /// `SyncSpec::start`: what starts before it is left out on purpose
+        /// `SyncSpec::start`: what is before it is left out on purpose
         sync_start: Option<DateTime<Utc>>,
     },
     RetryPage,
@@ -1911,7 +1911,8 @@ fn reconcile_updated_events(
         } else if insert_missing
             && newest_timestamp.is_some()
             && src.timestamp + src.duration < resume
-            && sync_start.is_none_or(|start| src.timestamp >= start)
+            && sync_start
+                .is_none_or(|start| src.timestamp >= start || src.timestamp + src.duration > start)
         {
             // The event got into the source after newer ones were synced: added by hand,
             // imported, or delivered late by a watcher. The incremental copy starts at `resume`
@@ -1920,7 +1921,13 @@ fn reconcile_updated_events(
                 src.id
                     .ok_or("Cannot reconcile a source event without an ID")?,
             );
-            late_events.push(Event { id: None, ..src });
+            let mut late = Event { id: None, ..src };
+            // Cut it at the start date, as a first import does
+            if let Some(start) = sync_start.filter(|start| late.timestamp < *start) {
+                late.duration -= start - late.timestamp;
+                late.timestamp = start;
+            }
+            late_events.push(late);
         }
     }
     if !late_events.is_empty() {

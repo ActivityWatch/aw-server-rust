@@ -430,10 +430,11 @@ fn run(seed: u64, m: Mode, verbose: bool) -> Result<(), String> {
 
 #[test]
 fn random_histories_arrive_complete() {
-    let runs: u64 = std::env::var("AW_SYNC_RANDOM_RUNS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(RUNS);
+    let runs = std::env::var("AW_SYNC_RANDOM_RUNS").map_or(RUNS, |v| {
+        v.parse()
+            .expect("AW_SYNC_RANDOM_RUNS must be a whole number")
+    });
+    assert!(runs > 0, "AW_SYNC_RANDOM_RUNS=0 would test nothing");
     let flags = [false, true];
     let mut failed = vec![];
     // (grow, python_source, dirty)

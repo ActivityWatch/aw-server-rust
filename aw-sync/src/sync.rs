@@ -2880,7 +2880,7 @@ mod interrupted_sync_tests {
         };
 
         assert!(load(&value).is_some());
-        value["version"] = 2.into();
+        value["version"] = (value["version"].as_u64().unwrap() + 1).into();
         assert!(load(&value).is_none());
     }
 

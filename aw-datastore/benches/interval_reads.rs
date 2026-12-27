@@ -30,6 +30,8 @@ fn interval_reads(c: &mut Criterion) {
     )
     .unwrap();
     let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+    // Read inside a transaction, as the datastore worker does.
+    conn.execute_batch("BEGIN").unwrap();
     let mut group = c.benchmark_group("interval_reads");
     for (name, start, end) in [
         ("recent", 999_000, 1_000_000),

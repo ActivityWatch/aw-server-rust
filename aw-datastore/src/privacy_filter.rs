@@ -171,38 +171,30 @@ impl PrivacyFilterEngine {
     }
 
     /// Parse rules from a JSON string (as stored in settings).
+    /// Fails if any rule is invalid.
     pub fn from_json(json_str: &str) -> Result<Self, String> {
-        let rules: Vec<PrivacyFilterRule> = serde_json::from_str(json_str)
+        let (engine, errors) = Self::from_json_skipping_invalid(json_str)?;
+        if errors.is_empty() {
+            Ok(engine)
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Like `from_json`, but leaves out invalid rules and returns why each one
+    /// was rejected. Fails only if the string is not a JSON array.
+    pub fn from_json_skipping_invalid(json_str: &str) -> Result<(Self, Vec<String>), String> {
+        let values: Vec<Value> = serde_json::from_str(json_str)
             .map_err(|e| format!("Failed to parse privacy filter rules: {e}"))?;
-        for rule in &rules {
-            if rule.action == PrivacyFilterAction::Redact
-                && rule.replacement.as_deref().is_none_or(str::is_empty)
-            {
-                return Err(format!(
-                    "Redact rule with pattern {:?} is missing `replacement` — add a non-empty replacement string or use action=drop",
-                    rule.pattern
-                ));
-            }
-            if rule.action == PrivacyFilterAction::Redact && rule.field.is_none() {
-                return Err(format!(
-                    "Redact rule with pattern {:?} is missing `field` — specify which data field to redact (e.g. \"title\")",
-                    rule.pattern
-                ));
-            }
-            if rule.action == PrivacyFilterAction::Drop && rule.field.is_none() {
-                return Err(format!(
-                    "Drop rule with pattern {:?} is missing `field` — without a field path the pattern is never evaluated and every event in the matching bucket is dropped (specify a dotted field path, e.g. \"title\")",
-                    rule.pattern
-                ));
-            }
-            if let Err(e) = regex::Regex::new(&rule.pattern) {
-                return Err(format!(
-                    "Rule with pattern {:?} has an invalid regex: {e}",
-                    rule.pattern
-                ));
+        let mut rules = Vec::new();
+        let mut errors = Vec::new();
+        for (number, value) in (1..).zip(values) {
+            match parse_rule(value) {
+                Ok(rule) => rules.push(rule),
+                Err(e) => errors.push(format!("Privacy filter rule {number}: {e}")),
             }
         }
-        Ok(PrivacyFilterEngine { rules })
+        Ok((PrivacyFilterEngine { rules }, errors))
     }
 
     /// Serialize rules to JSON string.
@@ -215,6 +207,15 @@ impl PrivacyFilterEngine {
     /// Filter a single event for a given bucket.
     /// Applies all matching rules. Returns None if dropped, Some (possibly redacted) event if kept.
     pub fn filter_event(&self, bucket_id: &str, event: Event) -> Option<Event> {
+        // Drop rules see the event as it came in, wherever they stand in the list:
+        // a redact rule before them may hide what they look for.
+        if self
+            .rules
+            .iter()
+            .any(|r| r.action == PrivacyFilterAction::Drop && r.matches(bucket_id, &event))
+        {
+            return None;
+        }
         let mut event = event;
         for rule in &self.rules {
             if rule.matches(bucket_id, &event) {
@@ -383,6 +384,43 @@ fn set_field(data: &mut Map<String, Value>, path: &str, value: Value) {
     }
 }
 
+/// Parse and validate a single rule.
+fn parse_rule(value: Value) -> Result<PrivacyFilterRule, String> {
+    let rule: PrivacyFilterRule = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    if rule.action == PrivacyFilterAction::Redact
+        && rule.replacement.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(format!(
+            "Redact rule with pattern {:?} is missing `replacement` — add a non-empty replacement string or use action=drop",
+            rule.pattern
+        ));
+    }
+    if rule.action == PrivacyFilterAction::Redact && rule.field.is_none() {
+        return Err(format!(
+            "Redact rule with pattern {:?} is missing `field` — specify which data field to redact (e.g. \"title\")",
+            rule.pattern
+        ));
+    }
+    if rule.action == PrivacyFilterAction::Drop && rule.field.is_none() {
+        return Err(format!(
+            "Drop rule with pattern {:?} is missing `field` — without a field path the pattern is never evaluated and every event in the matching bucket is dropped (specify a dotted field path, e.g. \"title\")",
+            rule.pattern
+        ));
+    }
+    if let Err(e) = regex::Regex::new(&rule.pattern) {
+        return Err(format!(
+            "Rule with pattern {:?} has an invalid regex: {e}",
+            rule.pattern
+        ));
+    }
+    Ok(rule)
+}
+
+/// Check that the engine can use every rule in a `privacy_filters` setting.
+pub fn validate_privacy_filters(json_str: &str) -> Result<(), String> {
+    PrivacyFilterEngine::from_json(json_str).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +464,27 @@ mod tests {
             result.unwrap().data.get("title").unwrap().as_str().unwrap(),
             "REDACTED"
         );
+    }
+
+    #[test]
+    fn test_drop_rules_hold_wherever_they_stand() {
+        let mut rules = PrivacyFilterEngine::with_defaults().rules;
+        for _ in 0..2 {
+            let engine = PrivacyFilterEngine::new(rules.clone());
+            let event = test_event("Online Banking - Private Browsing");
+            assert_eq!(engine.filter_event("aw-watcher-window", event), None);
+            rules.reverse();
+        }
+    }
+
+    #[test]
+    fn test_drop_rule_on_a_replacement() {
+        let mut rules = PrivacyFilterEngine::with_defaults().rules;
+        rules.reverse();
+        rules[1].pattern = "REDACTED".to_string();
+        let engine = PrivacyFilterEngine::new(rules);
+        let event = test_event("Online Banking");
+        assert_eq!(engine.filter_event("aw-watcher-window", event), None);
     }
 
     #[test]

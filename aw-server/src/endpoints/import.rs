@@ -1,9 +1,12 @@
-use rocket::form::Form;
+use rocket::form::error::ErrorKind;
+use rocket::form::{Errors, Form};
 use rocket::http::Status;
 use rocket::serde::json::Json;
 use rocket::State;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+use chrono::Duration;
 
 use aw_models::{BucketsExport, Event};
 
@@ -64,6 +67,20 @@ fn import(datastore: &Datastore, import: BucketsExport) -> Result<(), HttpErrorJ
             .take()
             .map(|e| e.take_inner())
             .unwrap_or_default();
+        // An event with a negative duration is not a valid time span and corrupts
+        // totals (#602, #239). POST /events refuses it, but refusing a whole backup
+        // over one such event would leave the user with nothing, so leave it out.
+        // This has to happen before the ids are saved, which are matched by position.
+        let before = events.len();
+        events.retain(|event| event.duration >= Duration::zero());
+        let skipped = before - events.len();
+        if skipped > 0 {
+            // Debug-format the client-supplied ID so it cannot inject newlines.
+            warn!(
+                "Import left out {skipped} event(s) with a negative duration in bucket {:?}",
+                bucket.id
+            );
+        }
         let original_ids: Vec<Option<i64>> = events.iter().map(|e| e.id).collect();
         for event in &mut events {
             event.id = None;
@@ -238,8 +255,31 @@ pub struct ImportForm {
 #[post("/", data = "<form>", format = "multipart/form-data")]
 pub fn bucket_import_form(
     state: &State<ServerState>,
-    form: Form<ImportForm>,
+    form: Result<Form<ImportForm>, Errors<'_>>,
 ) -> Result<(), HttpErrorJson> {
+    // Without this the web UI can only show "Unprocessable Entity".
+    let form = form.map_err(|errors| {
+        let reasons: Vec<String> = errors
+            .iter()
+            .map(|e| match &e.name {
+                Some(name) => format!("{name}: {}", e.kind),
+                None => e.kind.to_string(),
+            })
+            .collect();
+        // `Json` reports a parse error as `Custom`. Anything else, such as a
+        // missing field, is about the request and not about the file.
+        let is_parse_error = errors
+            .iter()
+            .any(|e| matches!(e.kind, ErrorKind::Custom(..)));
+        let what = if is_parse_error {
+            "This file is not a valid ActivityWatch export"
+        } else {
+            "Could not read the import form"
+        };
+        let err_msg = format!("{what}: {}", reasons.join(", "));
+        warn!("{}", err_msg);
+        HttpErrorJson::new(errors.status(), err_msg)
+    })?;
     let result = import(&state.datastore, form.into_inner().import.into_inner());
     // Same partial-import failure mode as the JSON handler above.
     state.bucket_list_changed();

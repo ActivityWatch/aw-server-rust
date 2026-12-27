@@ -211,6 +211,102 @@ mod api_tests {
     }
 
     #[test]
+    fn json_exports_take_a_date_range() {
+        let server = setup_testserver();
+        let datastore = server
+            .state::<endpoints::ServerState>()
+            .unwrap()
+            .datastore
+            .clone();
+        let bucket: Bucket = serde_json::from_value(json!({
+            "id": "days", "type": "test", "client": "test", "hostname": "test"
+        }))
+        .unwrap();
+        datastore.create_bucket(&bucket).unwrap();
+        // One hour a day on 3, 4 and 5 November, plus one running over midnight into the 4th.
+        let events: Vec<aw_models::Event> = [
+            ("2026-11-03T09:00:00Z", 3600.0, "monday"),
+            ("2026-11-03T23:30:00Z", 3600.0, "midnight"),
+            ("2026-11-04T09:00:00Z", 3600.0, "tuesday"),
+            ("2026-11-05T09:00:00Z", 3600.0, "wednesday"),
+        ]
+        .iter()
+        .map(|(timestamp, duration, title)| {
+            serde_json::from_value(
+                json!({"timestamp": timestamp, "duration": duration, "data": {"title": title}}),
+            )
+            .unwrap()
+        })
+        .collect();
+        datastore.insert_events("days", &events).unwrap();
+        let client = Client::untracked(server).unwrap();
+        let export = |path: &str| {
+            let response = client
+                .get(path)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .dispatch();
+            let status = response.status();
+            let body: Value = serde_json::from_str(&response.into_string().unwrap()).unwrap();
+            (status, body)
+        };
+        let titles = |body: &Value| -> Vec<String> {
+            let mut titles: Vec<String> = body["buckets"]["days"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["data"]["title"].as_str().unwrap().to_owned())
+                .collect();
+            titles.sort();
+            titles
+        };
+
+        let range = "start=2026-11-04T00:00:00Z&end=2026-11-05T00:00:00Z";
+        for path in [
+            format!("/api/0/buckets/days/export?{range}"),
+            format!("/api/0/export?{range}"),
+        ] {
+            let (status, body) = export(&path);
+            assert_eq!(status, Status::Ok, "{path}");
+            assert_eq!(titles(&body), ["midnight", "tuesday"], "{path}");
+            // The event running over midnight is cut at the start of the range.
+            let midnight = body["buckets"]["days"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["data"]["title"] == "midnight")
+                .unwrap()
+                .clone();
+            assert_eq!(midnight["timestamp"], "2026-11-04T00:00:00Z");
+            assert_eq!(midnight["duration"], 1800.0);
+        }
+
+        // Without a range, the whole bucket, as before.
+        let (_, body) = export("/api/0/buckets/days/export");
+        assert_eq!(
+            titles(&body),
+            ["midnight", "monday", "tuesday", "wednesday"]
+        );
+        // One side only.
+        let (_, body) = export("/api/0/buckets/days/export?start=2026-11-05T00:00:00Z");
+        assert_eq!(titles(&body), ["wednesday"]);
+
+        for bad in [
+            "start=yesterday",
+            "end=2026-11-05",
+            "start=3000-01-01T00:00:00Z",
+        ] {
+            for path in [
+                format!("/api/0/buckets/days/export?{bad}"),
+                format!("/api/0/export?{bad}"),
+            ] {
+                let (status, body) = export(&path);
+                assert_eq!(status, Status::BadRequest, "{path}");
+                assert!(body["message"].is_string(), "{path}");
+            }
+        }
+    }
+
+    #[test]
     fn export_all_empty_uses_plural_filename_and_opens_before_body() {
         let server = setup_testserver();
         let client = Client::untracked(server).unwrap();
@@ -1073,6 +1169,66 @@ mod api_tests {
         assert_eq!(res.status(), rocket::http::Status::Ok);
     }
 
+    /// A half-copied export used to keep the server busy forever.
+    #[test]
+    fn test_import_of_a_broken_file_is_refused() {
+        let client = Client::untracked(setup_testserver()).expect("valid instance");
+        let host = Header::new("Host", "127.0.0.1:5600");
+        let export = json!({"buckets": {"imported": {
+            "id": "imported", "type": "test", "client": "test", "hostname": "test",
+            "events": [
+                {"timestamp": "2026-01-01T00:00:00Z", "duration": 1, "data": {"title": "a"}},
+                {"timestamp": "2026-01-01T00:01:00Z", "duration": 1, "data": {"title": "b"}}
+            ]
+        }}})
+        .to_string();
+        let import_field = |field: &str, file: &str| {
+            let response = client
+                .post("/api/0/import")
+                .header(
+                    "multipart/form-data; boundary=X"
+                        .parse::<ContentType>()
+                        .unwrap(),
+                )
+                .header(host.clone())
+                .body(format!(
+                    "--X\r\nContent-Disposition: form-data; name=\"{field}\"; \
+                     filename=\"export.json\"\r\nContent-Type: application/json\r\n\r\n\
+                     {file}\r\n--X--\r\n"
+                ))
+                .dispatch();
+            (
+                response.status(),
+                response.into_string().unwrap_or_default(),
+            )
+        };
+
+        let import = |file: &str| import_field("buckets.json", file);
+
+        // The file is fine here, so the message must not blame it
+        let (status, body) = import_field("other", &export);
+        assert_eq!(status, Status::UnprocessableEntity);
+        assert!(body.contains("Could not read the import form"), "{body}");
+        assert!(body.contains("buckets"), "{body}");
+
+        for file in [
+            &export[..export.len() / 2],
+            // Cut inside the events array, where the parser loop used to spin
+            &export[..export.find("\"duration\"").unwrap()],
+            "a,b",
+        ] {
+            let (status, body) = import(file);
+            assert_eq!(status, Status::UnprocessableEntity, "{file}");
+            assert!(body.contains("not a valid ActivityWatch export"), "{body}");
+            let response = client
+                .get("/api/0/buckets/imported")
+                .header(host.clone())
+                .dispatch();
+            assert_eq!(response.status(), Status::NotFound);
+        }
+        assert_eq!(import(&export).0, Status::Ok);
+    }
+
     #[test]
     fn test_import_existing_bucket_rejects_out_of_range_event_times() {
         let client = Client::untracked(setup_testserver()).expect("valid instance");
@@ -1281,6 +1437,50 @@ mod api_tests {
             let events = res.into_json::<Value>().unwrap();
             assert_eq!(events.as_array().unwrap().len(), n + 1, "{events}");
         }
+    }
+
+    #[test]
+    fn test_invalid_privacy_filters_are_refused() {
+        let server = setup_testserver();
+        let client = Client::untracked(server).expect("valid instance");
+        let host = Header::new("Host", "127.0.0.1:5600");
+
+        let rules = json!([{
+            "enabled": true,
+            "field": "title",
+            "pattern": "secret",
+            "action": "drop"
+        }]);
+        assert_eq!(
+            set_setting_request(&client, "privacy_filters", &rules),
+            rocket::http::Status::Created
+        );
+
+        let res = client
+            .post("/api/0/settings/privacy_filters")
+            .header(ContentType::JSON)
+            .header(host.clone())
+            .body(
+                r#"[{"enabled":true,"field":"title","pattern":"secret","action":"drop"},
+                    {"enabled":true,"field":"title","pattern":"bank(?=ing)","action":"drop"}]"#,
+            )
+            .dispatch();
+        assert_eq!(res.status(), rocket::http::Status::BadRequest);
+        let body = res.into_string().unwrap();
+        assert!(body.contains("Privacy filter rule 2"), "{body}");
+        assert!(body.contains("invalid regex"), "{body}");
+
+        let res = client
+            .get("/api/0/settings/privacy_filters")
+            .header(host)
+            .dispatch();
+        let stored: Value = serde_json::from_str(&res.into_string().unwrap()).unwrap();
+        assert_eq!(stored, rules);
+
+        assert_eq!(
+            set_setting_request(&client, "privacy_filters", &json!([])),
+            rocket::http::Status::Created
+        );
     }
 
     #[test]

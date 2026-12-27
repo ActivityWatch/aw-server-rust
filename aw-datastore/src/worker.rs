@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,7 +21,11 @@ use aw_models::Bucket;
 use aw_models::Event;
 use aw_models::TryVec;
 
+use crate::datastore::{NEW_ANDROID_PREFIX, OLD_ANDROID_PREFIX};
 use crate::index_repair::rebuild_indexes;
+use crate::legacy_import::{
+    LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_FAILED, LEGACY_IMPORT_STATE_KEY,
+};
 use crate::privacy_filter::PrivacyFilterEngine;
 use crate::request_channel;
 use crate::DatastoreError;
@@ -81,7 +85,7 @@ use std::time::Instant as CommitInstant;
 /// gated on `cfg!(windows)`, not path shape. A backslash is a legal POSIX
 /// filename character; rewriting it on Linux/macOS would make the probe
 /// target a different file.
-fn sqlite_readonly_uri(path: &str) -> String {
+pub fn sqlite_readonly_uri(path: &str) -> String {
     let encoded = path
         .replace('%', "%25")
         .replace('?', "%3F")
@@ -256,6 +260,9 @@ fn probe_user_version(path: &str) -> Result<i32, DatastoreError> {
 #[derive(Clone)]
 pub struct Datastore {
     requester: RequestSender,
+    /// Set by the worker when SQLite opened a database that should be
+    /// writable read-only instead. Reads still work; see [`Datastore::is_write_protected`].
+    write_protected: Arc<AtomicBool>,
     repairs: Arc<AtomicU64>,
 }
 
@@ -292,7 +299,12 @@ pub enum Response {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Command {
-    Export(Option<String>, File),
+    Export(
+        Option<String>,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        File,
+    ),
     ExportCsv(
         String,
         Option<DateTime<Utc>>,
@@ -406,6 +418,33 @@ impl std::fmt::Debug for LegacyImportOptions {
     }
 }
 
+/// Keeps what a rolled-back `windows_python_recovery` import recorded about its
+/// failure. With `give_up` the request ends as `failed` and is not tried again at
+/// startup; `aw-server --import-legacy` still runs the import explicitly.
+fn record_failed_recovery(
+    conn: &mut Connection,
+    ds: &DatastoreInstance,
+    source: Option<&str>,
+    state: Option<&str>,
+    give_up: bool,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    let entries = [
+        (LEGACY_IMPORT_SOURCE_KEY, source),
+        (LEGACY_IMPORT_STATE_KEY, state),
+        ("windows_python_recovery", give_up.then_some("failed")),
+    ];
+    for (key, value) in entries {
+        if let Some(value) = value {
+            ds.insert_key_value(&tx, key, value)
+                .map_err(|err| format!("{err:?}"))?;
+        }
+    }
+    tx.commit().map_err(|err| err.to_string())
+}
+
 struct DatastoreWorker {
     responder: RequestReceiver,
     legacy_import_opts: LegacyImportOptions,
@@ -413,23 +452,38 @@ struct DatastoreWorker {
     uncommitted_events: usize,
     commit: bool,
     last_heartbeat: HashMap<String, Option<Event>>,
+    /// Buckets whose latest heartbeat was dropped by a privacy filter. The next
+    /// one starts a new event, so that the time of the dropped one isn't counted
+    /// for what was there before.
+    dropped_heartbeat: HashSet<String>,
+    /// Buckets taken out of `dropped_heartbeat` since the last commit. They go
+    /// back in if the commit fails, because the new event is gone then.
+    uncommitted_gaps: HashSet<String>,
     privacy_engine: PrivacyFilterEngine,
     /// `FileReader`: a bucket missing from the cache may have been created by
     /// the writer since we loaded it, so reload once before failing.
     reader: bool,
+    write_protected: Arc<AtomicBool>,
     /// See [`Datastore::repairs`].
     repairs: Arc<AtomicU64>,
 }
 
 impl DatastoreWorker {
-    pub fn new(responder: RequestReceiver, legacy_import_opts: LegacyImportOptions) -> Self {
+    pub fn new(
+        responder: RequestReceiver,
+        legacy_import_opts: LegacyImportOptions,
+        write_protected: Arc<AtomicBool>,
+    ) -> Self {
         DatastoreWorker {
             responder,
+            write_protected,
             legacy_import_opts,
             quit: false,
             uncommitted_events: 0,
             commit: false,
             last_heartbeat: HashMap::new(),
+            dropped_heartbeat: HashSet::new(),
+            uncommitted_gaps: HashSet::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
             reader: false,
             repairs: Arc::default(),
@@ -450,6 +504,27 @@ impl DatastoreWorker {
             Err(DatastoreError::NoSuchKey(_)) => {
                 self.privacy_engine = PrivacyFilterEngine::new(vec![]);
             }
+            Err(e) => warn!("Failed to load privacy_filters setting: {e:?}"),
+        }
+    }
+
+    /// Load the stored filters at startup. There is no previous engine to keep
+    /// here, so an invalid rule must not take the valid ones down with it.
+    fn load_privacy_engine(&mut self, ds: &DatastoreInstance, conn: &Connection) {
+        match ds.get_key_value(conn, PRIVACY_FILTERS_KEY) {
+            Ok(json_str) => match PrivacyFilterEngine::from_json_skipping_invalid(&json_str) {
+                Ok((engine, errors)) => {
+                    // Read workers load the same setting; report it once.
+                    if !self.reader {
+                        for e in errors {
+                            error!("{e}. It is NOT applied.");
+                        }
+                    }
+                    self.privacy_engine = engine;
+                }
+                Err(e) => error!("{e}. No privacy filters are applied."),
+            },
+            Err(DatastoreError::NoSuchKey(_)) => {}
             Err(e) => warn!("Failed to load privacy_filters setting: {e:?}"),
         }
     }
@@ -490,6 +565,17 @@ impl DatastoreWorker {
                 conn
             }
         };
+
+        // SQLite opens a file it may not write read-only without an error, and
+        // then every write fails. Reads still work, so keep serving them and
+        // leave it to the embedder to decide (`Datastore::is_write_protected`).
+        if !read_only
+            && conn
+                .is_readonly("main")
+                .expect("Failed to query whether the database is read-only")
+        {
+            self.write_protected.store(true, Ordering::SeqCst);
+        }
 
         // System SQLite may default to foreign keys off; match the bundled build
         // explicitly before opening any transaction.
@@ -537,11 +623,6 @@ impl DatastoreWorker {
             (ds, _) => ds.unwrap(),
         };
 
-        // Load persisted privacy filters before serving inserts. The engine
-        // starts empty; without this, rules saved in a previous process sit
-        // unused until something happens to send RefreshPrivacyFilter.
-        self.reload_privacy_engine(&ds, &conn);
-
         // A durable migration request survives a process dying between path
         // resolution and actual Python import (including embedded/Tauri startup).
         let python_recovery_pending = !read_only
@@ -552,7 +633,8 @@ impl DatastoreWorker {
                 == Some("pending");
 
         // Ensure legacy import.
-        if self.legacy_import_opts.enabled {
+        // Importing writes; a write-protected database cannot take it.
+        if self.legacy_import_opts.enabled && !self.write_protected.load(Ordering::SeqCst) {
             if python_recovery_pending {
                 // Keep windows_python_recovery atomic so a marker-write failure
                 // rolls back the import cleanly and retries on next startup.
@@ -564,13 +646,16 @@ impl DatastoreWorker {
                         panic!("Unable to start immediate transaction on SQLite database! {err}")
                     }
                 };
-                match ds.ensure_legacy_import_with_progress(
-                    &transaction,
-                    self.legacy_import_opts.db_path_override.as_deref(),
-                    true,
-                    self.legacy_import_opts.on_progress.as_ref(),
-                ) {
-                    Ok(_imported) => {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ds.ensure_legacy_import_with_progress(
+                        &transaction,
+                        self.legacy_import_opts.db_path_override.as_deref(),
+                        true,
+                        self.legacy_import_opts.on_progress.as_ref(),
+                    )
+                }));
+                match result {
+                    Ok(Ok(_imported)) => {
                         match ds.insert_key_value(&transaction, "windows_python_recovery", "done") {
                             Ok(()) => {
                                 if let Err(err) = transaction.commit() {
@@ -585,9 +670,27 @@ impl DatastoreWorker {
                             }
                         }
                     }
-                    Err(err) => {
-                        error!("Failed to do legacy import (rolling back): {:?}", err);
+                    failure => {
+                        error!("Failed to do legacy import (rolling back)");
+                        // The rollback also takes back the failure count, and
+                        // without it every launch would try again.
+                        let source = ds.get_key_value(&transaction, LEGACY_IMPORT_SOURCE_KEY);
+                        let state = ds.get_key_value(&transaction, LEGACY_IMPORT_STATE_KEY);
                         drop(transaction);
+                        let give_up = failure.is_err()
+                            || state.as_deref().ok() == Some(LEGACY_IMPORT_STATE_FAILED);
+                        if let Err(err) = record_failed_recovery(
+                            &mut conn,
+                            &ds,
+                            source.ok().as_deref(),
+                            state.ok().as_deref(),
+                            give_up,
+                        ) {
+                            error!("Failed to record the failed legacy import: {err}");
+                        }
+                        if let Err(panic) = failure {
+                            std::panic::resume_unwind(panic);
+                        }
                     }
                 }
             } else {
@@ -608,11 +711,17 @@ impl DatastoreWorker {
             ds = DatastoreInstance::new(&conn, false).unwrap();
         }
 
+        // Load persisted privacy filters before serving inserts. The engine
+        // starts empty; without this, rules saved in a previous process (or
+        // just brought over by the legacy import) sit unused until something
+        // happens to send RefreshPrivacyFilter.
+        self.load_privacy_engine(&ds, &conn);
+
         // BEGIN IMMEDIATE takes a reserved (write) lock. On a read-only
         // connection that is either SQLITE_READONLY (the worker retried
         // forever) or a no-op depending on SQLite version — Deferred is the
         // correct read-only behavior either way.
-        let tx_behavior = if read_only {
+        let tx_behavior = if read_only || self.write_protected.load(Ordering::SeqCst) {
             TransactionBehavior::Deferred
         } else {
             TransactionBehavior::Immediate
@@ -707,6 +816,7 @@ impl DatastoreWorker {
             );
             match tx.commit() {
                 Ok(_) => {
+                    self.uncommitted_gaps.clear();
                     // Before acking Close: the caller may exit right after.
                     if self.quit && !read_only {
                         checkpoint_wal(&conn);
@@ -732,6 +842,7 @@ impl DatastoreWorker {
                     // preserve the uncommitted engine (empty after a rolled-back delete).
                     self.privacy_engine = privacy_engine_at_tx_start;
                     resync_after_failed_commit(&mut ds, &mut self.last_heartbeat, &conn);
+                    self.dropped_heartbeat.extend(self.uncommitted_gaps.drain());
                     if let Some((sender, _)) = deferred_ack.take() {
                         sender.respond(Err(DatastoreError::InternalError(format!(
                             "Failed to commit datastore transaction: {err}"
@@ -784,9 +895,9 @@ impl DatastoreWorker {
                 Ok(()) => Ok(Response::Empty()),
                 Err(e) => Err(e),
             },
-            Command::Export(bucket_id, mut file) => {
+            Command::Export(bucket_id, start, end, mut file) => {
                 let mut writer = BufWriter::new(&mut file);
-                let name = ds.write_export(tx, bucket_id.as_deref(), &mut writer)?;
+                let name = ds.write_export(tx, bucket_id.as_deref(), start, end, &mut writer)?;
                 writer.flush().map_err(|err| {
                     DatastoreError::InternalError(format!("Failed to flush export: {err}"))
                 })?;
@@ -895,8 +1006,14 @@ impl DatastoreWorker {
                             .get(&bucketname)
                             .and_then(|e| e.clone())
                             .unwrap_or(event);
+                        self.dropped_heartbeat.insert(bucketname);
                         return Ok(Response::Event(last));
                     }
+                };
+                let pulsetime = if self.dropped_heartbeat.contains(&bucketname) {
+                    f64::NEG_INFINITY // never merges
+                } else {
+                    pulsetime
                 };
                 match ds.heartbeat(
                     tx,
@@ -906,6 +1023,9 @@ impl DatastoreWorker {
                     &mut self.last_heartbeat,
                 ) {
                     Ok(e) => {
+                        if self.dropped_heartbeat.remove(&bucketname) {
+                            self.uncommitted_gaps.insert(bucketname.clone());
+                        }
                         self.uncommitted_events += 1;
                         self.commit |= ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
                         Ok(Response::Event(e))
@@ -1008,6 +1128,10 @@ impl DatastoreWorker {
                 self.last_heartbeat.remove(&new_id);
                 match ds.rename_bucket(tx, &old_id, &new_id) {
                     Ok(()) => {
+                        // The old name stays marked in case the commit fails.
+                        if self.dropped_heartbeat.contains(&old_id) {
+                            self.dropped_heartbeat.insert(new_id);
+                        }
                         self.commit = true;
                         Ok(Response::Empty())
                     }
@@ -1029,6 +1153,13 @@ impl DatastoreWorker {
                 // Renames buckets and moves events between them, possibly
                 // partway before an error.
                 self.last_heartbeat.clear();
+                let new_ids: Vec<String> = self
+                    .dropped_heartbeat
+                    .iter()
+                    .filter(|id| id.starts_with(OLD_ANDROID_PREFIX))
+                    .map(|id| id.replacen(OLD_ANDROID_PREFIX, NEW_ANDROID_PREFIX, 1))
+                    .collect();
+                self.dropped_heartbeat.extend(new_ids);
                 match ds.migrate_test_bucket_names(tx) {
                     Ok(count) => {
                         if count > 0 {
@@ -1192,12 +1323,18 @@ impl Datastore {
             request_channel::channel::<Command, Result<Response, DatastoreError>>();
         let repairs = Arc::new(AtomicU64::new(0));
         let worker_repairs = repairs.clone();
+        let write_protected = Arc::new(AtomicBool::new(false));
+        let worker_flag = write_protected.clone();
         let _thread = thread::spawn(move || {
-            let mut di = DatastoreWorker::new(responder, legacy_import_opts);
+            let mut di = DatastoreWorker::new(responder, legacy_import_opts, worker_flag);
             di.repairs = worker_repairs;
             di.work_loop(method);
         });
-        Datastore { requester, repairs }
+        Datastore {
+            requester,
+            write_protected,
+            repairs,
+        }
     }
 
     /// How often this datastore has repaired its file since it was opened.
@@ -1224,6 +1361,23 @@ impl Datastore {
                 "Failed to receive response, datastore worker died while handling request: {e:?}"
             ))
         })?
+    }
+
+    /// Wait until the worker has opened the database (migrations and legacy
+    /// import included). Returns `false` if it died doing so, which leaves a
+    /// datastore that fails every request. A worker that answers with an error
+    /// is alive.
+    pub fn wait_until_open(&self) -> bool {
+        self.requester
+            .request(Command::GetBuckets())
+            .is_ok_and(|receiver| receiver.collect().is_ok())
+    }
+
+    /// True when SQLite could only open the database read-only (a write-protected
+    /// file or mount), so every write fails while reads still work. Meaningful
+    /// once [`Datastore::wait_until_open`] has returned.
+    pub fn is_write_protected(&self) -> bool {
+        self.write_protected.load(Ordering::SeqCst)
     }
 
     pub fn create_bucket(&self, bucket: &Bucket) -> Result<(), DatastoreError> {
@@ -1275,12 +1429,20 @@ impl Datastore {
     /// Write a consistent export to an empty temporary file. The file is
     /// returned only after serialization and flushing succeed. Event rows are
     /// serialized individually, including this worker's uncommitted writes.
+    /// `start`/`end` limit the events to those overlapping that range, cut to it.
     pub fn export_to_file(
         &self,
         bucket_id: Option<&str>,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
         file: File,
     ) -> Result<(File, Option<String>), DatastoreError> {
-        match self.request(Command::Export(bucket_id.map(str::to_owned), file))? {
+        match self.request(Command::Export(
+            bucket_id.map(str::to_owned),
+            start,
+            end,
+            file,
+        ))? {
             Response::Export(file, name) => Ok((file, name)),
             _ => panic!("Invalid response"),
         }

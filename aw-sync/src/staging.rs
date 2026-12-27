@@ -90,7 +90,7 @@ pub(crate) fn set_aside_damaged(own_dir: &Path, thorough: bool) -> Option<String
 /// fill up with them, here and on every other device.
 fn move_aside(own_dir: &Path, db: &Path) -> io::Result<PathBuf> {
     let older = damaged_copies(own_dir);
-    let time = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let time = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let with_suffix = |path: &Path, suffix: &str| {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -107,7 +107,14 @@ fn move_aside(own_dir: &Path, db: &Path) -> io::Result<PathBuf> {
     remove_if_present(&with_suffix(db, "-shm"), &mut Vec::new()).map_err(io::Error::other)?;
     fs::rename(db, &copy)?;
 
-    for path in older {
+    // A `test.db` next to `sync.db` is kept for the user to look at. Alone, the
+    // next push would take it over, so leave an empty database in the place.
+    if db.ends_with("sync.db") && own_dir.join("test.db").exists() {
+        fs::File::create(db)?;
+    }
+
+    // Without the copy itself, should the clock have been set back.
+    for path in older.into_iter().filter(|p| !p.starts_with(&copy)) {
         if let Err(e) = fs::remove_file(&path) {
             warn!("Could not remove {}: {e}", path.display());
         }
@@ -316,6 +323,37 @@ mod tests {
         assert_eq!(copies.len(), 1, "{copies:?}");
         assert_eq!(fs::read(&copies[0]).unwrap(), [7; 9000]);
         assert!(dir.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn a_second_repair_keeps_its_own_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, db) = own_dir_with_db(tmp.path());
+        for content in [[7; 9000], [8; 9000]] {
+            fs::write(&db, content).unwrap();
+            set_aside_damaged(&dir, false).unwrap();
+            let copies = damaged_copies(&dir);
+            assert_eq!(copies.len(), 1, "{copies:?}");
+            assert_eq!(fs::read(&copies[0]).unwrap(), content);
+        }
+    }
+
+    /// Both names present: the push must go on leaving `test.db` alone
+    /// (ActivityWatch/aw-server-rust#800).
+    #[test]
+    fn a_kept_test_db_is_not_taken_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, db) = own_dir_with_db(tmp.path());
+        let kept = dir.join("test.db");
+        fs::copy(&db, &kept).unwrap();
+        let content = fs::read(&kept).unwrap();
+        fs::write(&db, [7; 9000]).unwrap();
+
+        set_aside_damaged(&dir, false).unwrap();
+
+        assert_eq!(fs::metadata(&db).unwrap().len(), 0);
+        assert_eq!(set_aside_damaged(&dir, true), None, "empty is not damaged");
+        assert_eq!(fs::read(&kept).unwrap(), content);
     }
 
     #[test]

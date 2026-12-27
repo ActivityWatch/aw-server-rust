@@ -202,11 +202,7 @@ pub fn sync_run(
     let staging = ds_localremote.as_ref().map(|ds| ds as &dyn AccessMethod);
     if let Err(e) = pull_then_push(peers, client, staging, device_id, sync_spec, &mut report) {
         close_opened_datastores(&ds_remotes, &ds_localremote);
-        // Damage that opening the file didn't show. The next pass writes a new one.
-        if ds_localremote.is_some() {
-            let own_dir = sync_spec.path.join(device_id);
-            report.capture_warnings(crate::staging::set_aside_damaged(&own_dir, true));
-        }
+        set_aside_after_push(&sync_spec.path.join(device_id), &mut report);
         report.finish();
         crate::report::persist_last_report_warn(&report);
         return Err(e.into());
@@ -236,8 +232,17 @@ pub fn sync_run(
     // NOTE: Will fail if db connections not closed (as it will open them again)
     //list_buckets(&client, sync_spec.path.as_path());
 
+    set_aside_after_push(&sync_spec.path.join(device_id), &mut report);
     report.finish();
     Ok(report)
+}
+
+/// Look for damage that opening the own file didn't show, once a push failed or
+/// left out a bucket. The next pass writes a new file.
+fn set_aside_after_push(own_dir: &Path, report: &mut SyncReport) {
+    if report.push_incomplete() {
+        report.capture_warnings(crate::staging::set_aside_damaged(own_dir, true));
+    }
 }
 
 /// Peers opened for a pull, or why none could be opened.
@@ -2459,6 +2464,37 @@ mod pull_only_staging_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The whole own file is read only after a push that failed or left out a
+    /// bucket: not on every pass while some other device's file is broken.
+    #[test]
+    fn own_file_is_checked_thoroughly_after_an_incomplete_push() {
+        let dir = temp_dir();
+        let db = dir.join("sync.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (data TEXT);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+             INSERT INTO events SELECT printf('%0100d', i) FROM n;",
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let mut content = fs::read(&db).unwrap();
+        content[8192..16384].fill(7);
+
+        for (case, moved) in [("pull", false), ("push", true), ("one bucket", true)] {
+            fs::write(&db, &content).unwrap();
+            let mut report = SyncReport::new(SyncMode::Both);
+            match case {
+                "pull" => report.record_pull_phase_failure("peer"),
+                "push" => report.record_push_failure("own file"),
+                _ => report.pushed = vec![BucketReport::failed("a".into(), "malformed".into())],
+            }
+            set_aside_after_push(&dir, &mut report);
+            assert_eq!(!db.exists(), moved, "{case}: {:?}", report.warnings);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn fresh_staging_uses_sync_db() {
         let dir = temp_dir();
@@ -3399,6 +3435,7 @@ mod peer_isolation_tests {
         );
         assert_eq!(report.pushed.len(), 1);
         assert_eq!(report.pushed[0].events_new, 1);
+        assert!(!report.push_incomplete(), "only the pull failed");
         let copied = staging
             .get_events("aw-watcher-window_own-host", None, None, None)
             .unwrap();

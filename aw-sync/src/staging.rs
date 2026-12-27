@@ -98,18 +98,32 @@ fn move_aside(own_dir: &Path, db: &Path) -> io::Result<PathBuf> {
     };
     let copy = with_suffix(db, &format!("{DAMAGED_INFIX}{time}"));
 
-    // The WAL first: a new db must never find the one of the damaged file.
-    let wal = with_suffix(db, "-wal");
+    // The WAL first: a new db must never find the one of the damaged file. A
+    // legacy `test.db` whose migration was interrupted has had its sidecars moved
+    // to `sync.db` already, and the new db would find those just the same.
+    let mut sidecars = vec![(db.to_path_buf(), "")];
+    let sync_db = own_dir.join("sync.db");
+    if db.ends_with("test.db") && !sync_db.exists() {
+        sidecars.push((sync_db, "-sync"));
+    }
     // Each step is tried again for a moment: the datastore's worker acks its
     // close before it drops the connection, and on Windows a file that is still
     // open cannot be moved.
-    match fs::metadata(&wal) {
-        Ok(m) if m.len() > 0 => retry_briefly(|| fs::rename(&wal, with_suffix(&copy, "-wal")))?,
-        _ => retry_briefly(|| remove_if_present(&wal, &mut Vec::new()).map_err(io::Error::other))?,
+    for (base, tag) in sidecars {
+        let wal = with_suffix(&base, "-wal");
+        match fs::metadata(&wal) {
+            Ok(m) if m.len() > 0 => {
+                retry_briefly(|| fs::rename(&wal, with_suffix(&copy, &format!("{tag}-wal"))))?
+            }
+            _ => retry_briefly(|| {
+                remove_if_present(&wal, &mut Vec::new()).map_err(io::Error::other)
+            })?,
+        }
+        retry_briefly(|| {
+            remove_if_present(&with_suffix(&base, "-shm"), &mut Vec::new())
+                .map_err(io::Error::other)
+        })?;
     }
-    retry_briefly(|| {
-        remove_if_present(&with_suffix(db, "-shm"), &mut Vec::new()).map_err(io::Error::other)
-    })?;
     retry_briefly(|| fs::rename(db, &copy))?;
 
     // A `test.db` next to `sync.db` is kept for the user to look at. Alone, the
@@ -345,6 +359,25 @@ mod tests {
             Path::new("/own/sync.db.damaged-20250101T000000.000Z-wal"),
             copy
         ));
+    }
+
+    /// An interrupted migration left `test.db` with the WAL of `sync.db`: the new
+    /// `sync.db` must not find that WAL when `test.db` is the damaged one.
+    #[test]
+    fn the_wal_of_an_interrupted_migration_goes_with_the_damaged_legacy_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, db) = own_dir_with_db(tmp.path());
+        let legacy = dir.join("test.db");
+        fs::rename(&db, &legacy).unwrap();
+        fs::write(&legacy, [7; 9000]).unwrap();
+        fs::write(dir.join("sync.db-wal"), b"of the damaged file").unwrap();
+        fs::write(dir.join("sync.db-shm"), b"x").unwrap();
+
+        set_aside_damaged(&dir, false).unwrap();
+
+        assert!(!legacy.exists() && !db.exists());
+        assert!(!dir.join("sync.db-wal").exists() && !dir.join("sync.db-shm").exists());
+        assert_eq!(damaged_copies(&dir).len(), 2);
     }
 
     /// A file that is still open for a moment (Windows) does not fail the move.

@@ -99,7 +99,7 @@ fn move_aside_with(
     db: &Path,
     rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    let older = damaged_copies(own_dir);
+    let older = damaged_copies_of(own_dir, db);
     let time = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let with_suffix = |path: &Path, suffix: &str| {
         let mut name = path.as_os_str().to_owned();
@@ -178,6 +178,23 @@ fn move_aside_with(
         }
     }
     Ok(copy)
+}
+
+/// The damaged copies of `db` in its directory, oldest first.
+///
+/// A copy of the other staging name (`test.db.damaged-*` while `sync.db` is the
+/// one being repaired) belongs to a file that is still in place, so it is not
+/// ours to delete.
+fn damaged_copies_of(own_dir: &Path, db: &Path) -> Vec<PathBuf> {
+    let name = db.file_name().unwrap_or_default().to_string_lossy();
+    let prefix = format!("{name}{DAMAGED_INFIX}");
+    damaged_copies(own_dir)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+        })
+        .collect()
 }
 
 /// `Path::starts_with` compares whole components, so it would not see `<copy>-wal`.
@@ -483,6 +500,23 @@ mod tests {
         assert_eq!(copies.len(), 1, "{copies:?}");
         assert_eq!(fs::read(&copies[0]).unwrap(), [7; 9000]);
         assert!(dir.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn a_kept_copy_of_the_other_name_is_not_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, db) = own_dir_with_db(tmp.path());
+        let kept = dir.join("test.db.damaged-20260101T000000Z");
+        touch(&kept);
+        fs::write(&db, [7; 9000]).unwrap();
+
+        set_aside_damaged(&dir, false).unwrap();
+
+        assert!(
+            kept.exists(),
+            "a damaged copy of test.db is not ours to delete when sync.db is repaired"
+        );
+        assert_eq!(damaged_copies(&dir).len(), 2, "{:?}", damaged_copies(&dir));
     }
 
     #[test]

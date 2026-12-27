@@ -272,9 +272,11 @@ fn own_damage_warnings(
     }
     for copy in own_dirs.into_iter().flat_map(damaged_copies) {
         if !copy.to_string_lossy().ends_with("-wal") {
+            // Name the file: a copy of `test.db` next to a repaired `sync.db` is
+            // not the current staging file, and neither is the one just moved.
             warnings.push(format!(
-                "this device's own sync file was damaged and moved aside. The damaged file is {}; \
-                 you can delete it",
+                "a damaged copy of this device's own sync file was kept as {}; you can delete \
+                 it when you no longer need it",
                 copy.display()
             ));
         }

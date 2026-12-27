@@ -21,6 +21,10 @@ use rusqlite::OptionalExtension;
 
 use super::DatastoreError;
 
+/// Bucket names of old Android versions, see `migrate_test_bucket_names`.
+pub(crate) const OLD_ANDROID_PREFIX: &str = "aw-watcher-android-test";
+pub(crate) const NEW_ANDROID_PREFIX: &str = "aw-watcher-android";
+
 fn _get_db_version(conn: &Connection) -> i32 {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap()
@@ -2264,21 +2268,18 @@ impl DatastoreInstance {
         &mut self,
         conn: &Connection,
     ) -> Result<usize, DatastoreError> {
-        const OLD_PREFIX: &str = "aw-watcher-android-test";
-        const NEW_PREFIX: &str = "aw-watcher-android";
-
-        info!("Migrating '{OLD_PREFIX}' bucket names to '{NEW_PREFIX}'");
+        info!("Migrating '{OLD_ANDROID_PREFIX}' bucket names to '{NEW_ANDROID_PREFIX}'");
         let legacy_ids: Vec<String> = self
             .buckets_cache
             .keys()
-            .filter(|id| id.starts_with(OLD_PREFIX))
+            .filter(|id| id.starts_with(OLD_ANDROID_PREFIX))
             .cloned()
             .collect();
         let mut migrated = 0;
         let mut cache_dirty = false;
 
         for old_id in legacy_ids {
-            let new_id = old_id.replacen(OLD_PREFIX, NEW_PREFIX, 1);
+            let new_id = old_id.replacen(OLD_ANDROID_PREFIX, NEW_ANDROID_PREFIX, 1);
             if let Some(new_bucket) = self.buckets_cache.get(&new_id).cloned() {
                 let old_bucket = self
                     .buckets_cache

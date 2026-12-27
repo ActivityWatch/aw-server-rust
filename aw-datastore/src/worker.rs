@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use aw_models::Bucket;
 use aw_models::Event;
 use aw_models::TryVec;
 
+use crate::datastore::{NEW_ANDROID_PREFIX, OLD_ANDROID_PREFIX};
 use crate::index_repair::rebuild_indexes;
 use crate::legacy_import::{
     LEGACY_IMPORT_SOURCE_KEY, LEGACY_IMPORT_STATE_FAILED, LEGACY_IMPORT_STATE_KEY,
@@ -451,6 +452,13 @@ struct DatastoreWorker {
     uncommitted_events: usize,
     commit: bool,
     last_heartbeat: HashMap<String, Option<Event>>,
+    /// Buckets whose latest heartbeat was dropped by a privacy filter. The next
+    /// one starts a new event, so that the time of the dropped one isn't counted
+    /// for what was there before.
+    dropped_heartbeat: HashSet<String>,
+    /// Buckets taken out of `dropped_heartbeat` since the last commit. They go
+    /// back in if the commit fails, because the new event is gone then.
+    uncommitted_gaps: HashSet<String>,
     privacy_engine: PrivacyFilterEngine,
     /// `FileReader`: a bucket missing from the cache may have been created by
     /// the writer since we loaded it, so reload once before failing.
@@ -474,6 +482,8 @@ impl DatastoreWorker {
             uncommitted_events: 0,
             commit: false,
             last_heartbeat: HashMap::new(),
+            dropped_heartbeat: HashSet::new(),
+            uncommitted_gaps: HashSet::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
             reader: false,
             repairs: Arc::default(),
@@ -806,6 +816,7 @@ impl DatastoreWorker {
             );
             match tx.commit() {
                 Ok(_) => {
+                    self.uncommitted_gaps.clear();
                     // Before acking Close: the caller may exit right after.
                     if self.quit && !read_only {
                         checkpoint_wal(&conn);
@@ -831,6 +842,7 @@ impl DatastoreWorker {
                     // preserve the uncommitted engine (empty after a rolled-back delete).
                     self.privacy_engine = privacy_engine_at_tx_start;
                     resync_after_failed_commit(&mut ds, &mut self.last_heartbeat, &conn);
+                    self.dropped_heartbeat.extend(self.uncommitted_gaps.drain());
                     if let Some((sender, _)) = deferred_ack.take() {
                         sender.respond(Err(DatastoreError::InternalError(format!(
                             "Failed to commit datastore transaction: {err}"
@@ -994,8 +1006,14 @@ impl DatastoreWorker {
                             .get(&bucketname)
                             .and_then(|e| e.clone())
                             .unwrap_or(event);
+                        self.dropped_heartbeat.insert(bucketname);
                         return Ok(Response::Event(last));
                     }
+                };
+                let pulsetime = if self.dropped_heartbeat.contains(&bucketname) {
+                    f64::NEG_INFINITY // never merges
+                } else {
+                    pulsetime
                 };
                 match ds.heartbeat(
                     tx,
@@ -1005,6 +1023,9 @@ impl DatastoreWorker {
                     &mut self.last_heartbeat,
                 ) {
                     Ok(e) => {
+                        if self.dropped_heartbeat.remove(&bucketname) {
+                            self.uncommitted_gaps.insert(bucketname.clone());
+                        }
                         self.uncommitted_events += 1;
                         self.commit |= ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
                         Ok(Response::Event(e))
@@ -1107,6 +1128,10 @@ impl DatastoreWorker {
                 self.last_heartbeat.remove(&new_id);
                 match ds.rename_bucket(tx, &old_id, &new_id) {
                     Ok(()) => {
+                        // The old name stays marked in case the commit fails.
+                        if self.dropped_heartbeat.contains(&old_id) {
+                            self.dropped_heartbeat.insert(new_id);
+                        }
                         self.commit = true;
                         Ok(Response::Empty())
                     }
@@ -1128,6 +1153,13 @@ impl DatastoreWorker {
                 // Renames buckets and moves events between them, possibly
                 // partway before an error.
                 self.last_heartbeat.clear();
+                let new_ids: Vec<String> = self
+                    .dropped_heartbeat
+                    .iter()
+                    .filter(|id| id.starts_with(OLD_ANDROID_PREFIX))
+                    .map(|id| id.replacen(OLD_ANDROID_PREFIX, NEW_ANDROID_PREFIX, 1))
+                    .collect();
+                self.dropped_heartbeat.extend(new_ids);
                 match ds.migrate_test_bucket_names(tx) {
                     Ok(count) => {
                         if count > 0 {

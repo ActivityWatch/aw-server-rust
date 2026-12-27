@@ -456,6 +456,11 @@ struct DatastoreWorker {
     /// one starts a new event, so that the time of the dropped one isn't counted
     /// for what was there before.
     dropped_heartbeat: HashSet<String>,
+    /// The database is damaged and could not be repaired.
+    beyond_repair: bool,
+    /// Buckets whose last heartbeat failed in such a database, most likely
+    /// because the event before it can't be read.
+    failed_heartbeat: HashSet<String>,
     /// Buckets taken out of `dropped_heartbeat` since the last commit. They go
     /// back in if the commit fails, because the new event is gone then.
     uncommitted_gaps: HashSet<String>,
@@ -483,6 +488,8 @@ impl DatastoreWorker {
             commit: false,
             last_heartbeat: HashMap::new(),
             dropped_heartbeat: HashSet::new(),
+            beyond_repair: false,
+            failed_heartbeat: HashSet::new(),
             uncommitted_gaps: HashSet::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
             reader: false,
@@ -730,11 +737,15 @@ impl DatastoreWorker {
         // Start handling and respond to requests
         loop {
             if let DatastoreMethod::File(path) = &method {
-                if damaged.swap(false, Ordering::AcqRel) && repair(&mut conn, path, &self.repairs) {
-                    // Queries answered from a damaged index may have left
-                    // wrong time spans in the bucket cache.
-                    if let Err(e) = ds.reload_buckets(&conn) {
-                        error!("Failed to reload buckets after the repair: {e:?}");
+                if damaged.swap(false, Ordering::AcqRel) {
+                    if repair(&mut conn, path, &self.repairs) {
+                        // Queries answered from a damaged index may have left
+                        // wrong time spans in the bucket cache.
+                        if let Err(e) = ds.reload_buckets(&conn) {
+                            error!("Failed to reload buckets after the repair: {e:?}");
+                        }
+                    } else {
+                        self.beyond_repair = true;
                     }
                 }
             }
@@ -797,6 +808,12 @@ impl DatastoreWorker {
                 // commits for up to the batch window. One transaction per
                 // request keeps every read current.
                 if self.reader {
+                    break;
+                }
+                // Once a read hits a damaged page, SQLite refuses to write or
+                // commit in that transaction. Don't let one failed read take
+                // back events that were already acknowledged.
+                if self.beyond_repair {
                     break;
                 }
 
@@ -1015,13 +1032,21 @@ impl DatastoreWorker {
                 } else {
                     pulsetime
                 };
-                match ds.heartbeat(
-                    tx,
-                    &bucketname,
-                    filtered,
-                    pulsetime,
-                    &mut self.last_heartbeat,
-                ) {
+                let result = if self.failed_heartbeat.remove(&bucketname) {
+                    // Start a new event without reading the last one, or this
+                    // watcher would never record anything again.
+                    ds.insert_events(tx, &bucketname, vec![filtered])
+                        .map(|mut events| events.pop().unwrap())
+                } else {
+                    ds.heartbeat(
+                        tx,
+                        &bucketname,
+                        filtered,
+                        pulsetime,
+                        &mut self.last_heartbeat,
+                    )
+                };
+                match result {
                     Ok(e) => {
                         if self.dropped_heartbeat.remove(&bucketname) {
                             self.uncommitted_gaps.insert(bucketname.clone());
@@ -1030,7 +1055,12 @@ impl DatastoreWorker {
                         self.commit |= ds.get_bucket(&bucketname)?._type == STOPWATCH_BUCKET_TYPE;
                         Ok(Response::Event(e))
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        if self.beyond_repair && matches!(e, DatastoreError::InternalError(_)) {
+                            self.failed_heartbeat.insert(bucketname);
+                        }
+                        Err(e)
+                    }
                 }
             }
             Command::GetEvent(bucketname, event_id) => {
@@ -1998,5 +2028,68 @@ mod integrity_tests {
 
         ds.close();
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    }
+
+    /// A request that fails on a damaged page must not undo the others, nor stop
+    /// its own watcher for good.
+    #[test]
+    fn recording_goes_on_beside_a_damaged_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        // "between" shares the page that gets damaged.
+        for id in ["damaged", "between", "whole"] {
+            let bucket = serde_json::json!({
+                "id": id, "type": "t", "client": "c", "hostname": "h"
+            });
+            ds.create_bucket(&serde_json::from_value(bucket).unwrap())
+                .unwrap();
+            let mut events = (0..5000).map(|i| event(i * 60)).collect::<Vec<_>>();
+            let marker = format!("newest of {id}");
+            events[4999].data.insert("title".into(), marker.into());
+            ds.insert_events(id, &events).unwrap();
+        }
+        ds.close();
+        let marker = b"newest of damaged";
+        let mut file = std::fs::read(&path).unwrap();
+        let at = file.windows(marker.len()).position(|w| w == marker);
+        let page = at.unwrap() / 4096 * 4096;
+        file[page..page + 4096].fill(0);
+        std::fs::write(&path, file).unwrap();
+
+        let ds = Datastore::new(path, false);
+        let kept_after_a_failed_read = |minute: i64| {
+            let new = event(minute * 60);
+            let start = Some(new.timestamp);
+            if ds.insert_events("whole", &[new]).is_err() {
+                return false;
+            }
+            let _ = ds.get_events("damaged", None, None, None);
+            // Fails if the read has spoiled the transaction, and ends it.
+            let _ = ds.force_commit();
+            ds.get_events("whole", start, None, None).unwrap().len() == 1
+        };
+        // The worker learns of the damage from the check in the background, and
+        // ends the transaction it is in, so that event is kept in any case.
+        assert!((6000..6200).any(|minute| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            kept_after_a_failed_read(minute)
+        }));
+        for minute in 7000..7005 {
+            assert!(kept_after_a_failed_read(minute));
+        }
+
+        // The first heartbeat needs the event on the damaged page. The watcher
+        // sends it again.
+        let heartbeat = |second: i64| ds.heartbeat("damaged", event(8000 * 60 + second), 60.0);
+        assert!(heartbeat(0).is_err());
+        for second in [0, 10, 20] {
+            heartbeat(second).unwrap();
+        }
+        let start = Some(event(8000 * 60).timestamp);
+        let recorded = ds.get_events("damaged", start, None, None).unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].duration, chrono::Duration::seconds(50));
+        ds.close();
     }
 }

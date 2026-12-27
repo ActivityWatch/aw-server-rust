@@ -1879,6 +1879,104 @@ mod api_tests {
         endpoints::build_rocket(state, config::AWConfig::default())
     }
 
+    /// An export that fails after the headers are sent used to look like a
+    /// finished download of 0 bytes. Over a real connection: only there does it
+    /// show whether the client is told.
+    #[test]
+    fn export_of_a_damaged_database_is_a_failed_download() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("damaged.sqlite");
+        let path_str = path.to_str().unwrap();
+        let datastore = aw_datastore::Datastore::new(path_str.to_string(), false);
+        for id in ["damaged", "whole"] {
+            let bucket: Bucket = serde_json::from_value(json!({
+                "id": id, "type": "test", "client": "test", "hostname": "test"
+            }))
+            .unwrap();
+            datastore.create_bucket(&bucket).unwrap();
+            let events: Vec<_> = (0..200)
+                .map(|i| {
+                    let mut event = aw_models::Event {
+                        timestamp: chrono::DateTime::from_timestamp(1_700_000_000 + i, 0).unwrap(),
+                        ..Default::default()
+                    };
+                    event.data.insert("title".into(), json!("x".repeat(200)));
+                    event
+                })
+                .collect();
+            datastore.insert_events(id, &events).unwrap();
+        }
+        datastore.force_commit().unwrap();
+        datastore.close();
+
+        // Zero the page with the oldest events. The CSV export reads the newest
+        // one before it answers, so this one also fails only after the headers.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let (offset, size): (u64, usize) = conn
+            .query_row(
+                "SELECT pgoffset, pgsize FROM dbstat
+                 WHERE name = 'events' AND pagetype = 'leaf' ORDER BY path LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        drop(conn);
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&vec![0; size]).unwrap();
+        drop(file);
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let state = endpoints::ServerState::new(
+            aw_datastore::Datastore::new(path_str.to_string(), false),
+            endpoints::AssetResolver::new(None),
+            "test_id".to_string(),
+        );
+        let aw_config = config::AWConfig {
+            port,
+            ..Default::default()
+        };
+        std::thread::spawn(move || {
+            rocket::execute(endpoints::build_rocket(state, aw_config).launch())
+        });
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let get = |path: &str| {
+            http.get(format!("http://127.0.0.1:{port}/api/0/{path}"))
+                .send()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while get("info").is_err() {
+            assert!(std::time::Instant::now() < deadline, "server did not start");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        for path in [
+            "export",
+            "buckets/damaged/export",
+            "buckets/damaged/export/csv",
+        ] {
+            let response = get(path).unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{path}");
+            let body = response.bytes();
+            assert!(body.is_err(), "{path} ended normally: {body:?}");
+        }
+        for path in ["buckets/whole/export", "buckets/whole/export/csv"] {
+            let body = get(path).unwrap().text().unwrap();
+            assert_eq!(body.matches(&"x".repeat(200)).count(), 200, "{path}");
+        }
+    }
+
     #[test]
     fn query_reader_sees_new_buckets_and_fresh_heartbeats() {
         let dir = tempfile::tempdir().unwrap();

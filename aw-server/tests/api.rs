@@ -1879,6 +1879,21 @@ mod api_tests {
         endpoints::build_rocket(state, config::AWConfig::default())
     }
 
+    /// Stops a launched server and its database worker, also when a test fails.
+    struct StopOnDrop {
+        shutdown: rocket::Shutdown,
+        thread: Option<std::thread::JoinHandle<()>>,
+        datastore: aw_datastore::Datastore,
+    }
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.shutdown.clone().notify();
+            let _ = self.thread.take().unwrap().join();
+            self.datastore.close();
+        }
+    }
+
     /// An export that fails after the headers are sent used to look like a
     /// finished download of 0 bytes. Over a real connection: only there does it
     /// show whether the client is told.
@@ -1935,8 +1950,9 @@ mod api_tests {
             .local_addr()
             .unwrap()
             .port();
+        let datastore = aw_datastore::Datastore::new(path_str.to_string(), false);
         let state = endpoints::ServerState::new(
-            aw_datastore::Datastore::new(path_str.to_string(), false),
+            datastore.clone(),
             endpoints::AssetResolver::new(None),
             "test_id".to_string(),
         );
@@ -1944,9 +1960,23 @@ mod api_tests {
             port,
             ..Default::default()
         };
-        std::thread::spawn(move || {
-            rocket::execute(endpoints::build_rocket(state, aw_config).launch())
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            rocket::execute(async move {
+                let server = endpoints::build_rocket(state, aw_config)
+                    .ignite()
+                    .await
+                    .unwrap();
+                sender.send(server.shutdown()).unwrap();
+                server.launch().await.unwrap();
+            })
         });
+        // Declared after `dir`, so the server has stopped before its files go.
+        let _server = StopOnDrop {
+            shutdown: receiver.recv().unwrap(),
+            thread: Some(thread),
+            datastore,
+        };
         let http = reqwest::blocking::Client::builder()
             .no_proxy()
             .build()
@@ -1969,7 +1999,11 @@ mod api_tests {
             let response = get(path).unwrap();
             assert_eq!(response.status().as_u16(), 200, "{path}");
             let body = response.bytes();
-            assert!(body.is_err(), "{path} ended normally: {body:?}");
+            // A timeout is an error too, but then the client was left waiting.
+            assert!(
+                matches!(&body, Err(err) if !err.is_timeout()),
+                "{path} ended normally or hung: {body:?}"
+            );
         }
         for path in ["buckets/whole/export", "buckets/whole/export/csv"] {
             let body = get(path).unwrap().text().unwrap();

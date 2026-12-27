@@ -55,11 +55,17 @@ impl HostCheck {
             .hostnames
             .iter()
             .map(|hostname| {
-                // The 400 shows the Host with its port, so accept it that way
-                let hostname = hostname.trim();
-                host_without_port(hostname)
-                    .unwrap_or(hostname)
-                    .to_ascii_lowercase()
+                // The 400 shows the Host with its port, so accept it that way.
+                let (normalized, looks_like_url) = normalize_configured_hostname(hostname);
+                if looks_like_url {
+                    warn!(
+                        "Configured `hostnames` entry '{}' looks like a URL rather than a \
+                         hostname; use the bare hostname (e.g. \"aw.example.com\") so Host \
+                         header matching works.",
+                        hostname
+                    );
+                }
+                normalized
             })
             .collect();
 
@@ -88,6 +94,7 @@ impl HostCheck {
 
     /// True if the (port-stripped) Host header value may be served.
     fn is_allowed_host(&self, host: &str) -> bool {
+        let host = host.strip_suffix('.').unwrap_or(host);
         if host.eq_ignore_ascii_case("localhost") {
             return true;
         }
@@ -112,6 +119,20 @@ impl HostCheck {
             None => false,
         }
     }
+}
+
+/// Normalize a configured `hostnames` entry: trim whitespace, strip an
+/// optional `:port`, drop one trailing dot, and lowercase. Also reports
+/// whether the raw entry looks like a URL (contains `://` or `/`).
+fn normalize_configured_hostname(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    let looks_like_url = trimmed.contains("://") || trimmed.contains('/');
+    let without_port = host_without_port(trimmed).unwrap_or(trimmed);
+    let normalized = without_port
+        .strip_suffix('.')
+        .unwrap_or(without_port)
+        .to_ascii_lowercase();
+    (normalized, looks_like_url)
 }
 
 /// Strip the port from a Host header value, keeping IPv6 literals intact:
@@ -368,6 +389,37 @@ mod tests {
 
         for (host, status) in [
             ("aw.example.com:5600", Status::Ok),
+            ("aw.example.com", Status::Ok),
+            ("other.example.com:5600", Status::BadRequest),
+        ] {
+            let res = client
+                .get("/api/0/info")
+                .header(Header::new("Host", host))
+                .dispatch();
+            assert_eq!(res.status(), status, "Host {host}");
+        }
+    }
+
+    #[test]
+    fn test_configured_hostname_trailing_dot_and_url_detection() {
+        let (normalized, looks_like_url) =
+            super::normalize_configured_hostname(" AW.example.com.:5600 ");
+        assert_eq!(normalized, "aw.example.com");
+        assert!(!looks_like_url);
+
+        let (_, looks_like_url) =
+            super::normalize_configured_hostname("https://aw.example.com:5600");
+        assert!(looks_like_url);
+
+        let (_, looks_like_url) = super::normalize_configured_hostname("aw.example.com/api");
+        assert!(looks_like_url);
+
+        let server = setup_public_server_with_hostnames(vec!["aw.example.com.".to_string()]);
+        let client = rocket::local::blocking::Client::tracked(server).expect("valid instance");
+
+        for (host, status) in [
+            ("aw.example.com:5600", Status::Ok),
+            ("aw.example.com.:5600", Status::Ok),
             ("aw.example.com", Status::Ok),
             ("other.example.com:5600", Status::BadRequest),
         ] {

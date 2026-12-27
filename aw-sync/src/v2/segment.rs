@@ -964,7 +964,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // Linux only: macOS (APFS) refuses to create a non-UTF-8 name (EILSEQ).
+    #[cfg(target_os = "linux")]
     #[test]
     fn corrupt_aside_path_keeps_non_utf8_bytes() {
         use std::ffi::OsString;

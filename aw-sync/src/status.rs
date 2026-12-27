@@ -257,10 +257,15 @@ fn own_damage_warnings(
             _ => None,
         };
         if let Some(damage) = damage {
+            // The check here reads the whole file; a push only reads the schema
+            // before it writes, so damage deep in pages the push never touches
+            // does not fail it and no pass moves the file aside. Say what the
+            // user can do instead of promising a repair that may never come.
             warnings.push(format!(
-                "this device's own sync file {} is damaged ({damage}); other devices get \
-                 nothing new from it. The next pass that writes it moves it aside and starts a \
-                 new one",
+                "this device's own sync file {} is damaged ({damage}). A pass that fails to \
+                 write it moves it aside and starts a new one; to repair it now, stop aw-sync \
+                 and delete the file, and the next push writes a new one from the local \
+                 database",
                 db.display()
             ));
         }
@@ -796,6 +801,11 @@ mod tests {
         assert_eq!(before.len(), 1, "{before:?}");
         assert!(before[0].contains("is damaged"), "{before:?}");
         assert!(before[0].contains("dev-me"), "{before:?}");
+        // A push only reads the schema, so damage deep in pages it never reads
+        // does not fail it. The warning must not promise a repair that only an
+        // incomplete push triggers; it must tell the user what they can do.
+        assert!(before[0].contains("delete the file"), "{before:?}");
+        assert!(!before[0].contains("next pass that writes"), "{before:?}");
 
         let own_dir = root.join("me/dev-me");
         crate::staging::set_aside_damaged(&own_dir, false).unwrap();

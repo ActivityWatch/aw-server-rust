@@ -89,6 +89,16 @@ pub(crate) fn set_aside_damaged(own_dir: &Path, thorough: bool) -> Option<String
 /// Only the newest copy is kept, so that a folder on a failing disk doesn't
 /// fill up with them, here and on every other device.
 fn move_aside(own_dir: &Path, db: &Path) -> io::Result<PathBuf> {
+    move_aside_with(own_dir, db, &mut |from, to| {
+        retry_briefly(|| fs::rename(from, to))
+    })
+}
+
+fn move_aside_with(
+    own_dir: &Path,
+    db: &Path,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let older = damaged_copies(own_dir);
     let time = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let with_suffix = |path: &Path, suffix: &str| {
@@ -109,27 +119,56 @@ fn move_aside(own_dir: &Path, db: &Path) -> io::Result<PathBuf> {
     // Each step is tried again for a moment: the datastore's worker acks its
     // close before it drops the connection, and on Windows a file that is still
     // open cannot be moved.
-    for (base, tag) in sidecars {
-        let wal = with_suffix(&base, "-wal");
-        match fs::metadata(&wal) {
-            Ok(m) if m.len() > 0 => {
-                retry_briefly(|| fs::rename(&wal, with_suffix(&copy, &format!("{tag}-wal"))))?
+    let mut moved_wals: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let outcome = (|| -> io::Result<()> {
+        for (base, tag) in sidecars {
+            let wal = with_suffix(&base, "-wal");
+            let wal_copy = with_suffix(&copy, &format!("{tag}-wal"));
+            match fs::metadata(&wal) {
+                Ok(m) if m.len() > 0 => {
+                    rename(&wal, &wal_copy)?;
+                    moved_wals.push((wal, wal_copy));
+                }
+                _ => retry_briefly(|| {
+                    remove_if_present(&wal, &mut Vec::new()).map_err(io::Error::other)
+                })?,
             }
-            _ => retry_briefly(|| {
-                remove_if_present(&wal, &mut Vec::new()).map_err(io::Error::other)
-            })?,
+            retry_briefly(|| {
+                remove_if_present(&with_suffix(&base, "-shm"), &mut Vec::new())
+                    .map_err(io::Error::other)
+            })?;
         }
-        retry_briefly(|| {
-            remove_if_present(&with_suffix(&base, "-shm"), &mut Vec::new())
-                .map_err(io::Error::other)
-        })?;
+        rename(db, &copy)
+    })();
+    if let Err(e) = outcome {
+        // Put the WALs back. On their own they hold committed frames of a file
+        // that is still in place; the next pass reads a copy's WAL only next to
+        // its copy, so it would delete these as stale orphans and the frames
+        // would be gone for good.
+        for (wal, wal_copy) in moved_wals {
+            if let Err(back) = rename(&wal_copy, &wal) {
+                warn!(
+                    "Could not put {} back after moving {} aside failed: {back}",
+                    wal.display(),
+                    db.display()
+                );
+            }
+        }
+        return Err(e);
     }
-    retry_briefly(|| fs::rename(db, &copy))?;
 
     // A `test.db` next to `sync.db` is kept for the user to look at. Alone, the
     // next push would take it over, so leave an empty database in the place.
+    // The move already succeeded, so a failure here must not read as "moving
+    // it aside failed"; say what will happen instead.
     if db.ends_with("sync.db") && own_dir.join("test.db").exists() {
-        fs::File::create(db)?;
+        if let Err(e) = fs::File::create(db) {
+            warn!(
+                "Moved the damaged file aside, but could not leave an empty {} so the kept \
+                 test.db is not taken over: {e}",
+                db.display()
+            );
+        }
     }
 
     // Without the copy itself, nor its WAL, should the clock have been set back.
@@ -393,6 +432,39 @@ mod tests {
             }
         });
         assert_eq!(result.unwrap(), 3);
+    }
+
+    /// The WAL is moved before the main file so a new db never finds it. If the
+    /// main file cannot be moved (a Windows handle held longer than the
+    /// retries), the WAL must go back: the next pass deletes a copy's WAL that
+    /// has no copy, and the committed frames it holds would be gone for good.
+    #[test]
+    fn a_failed_move_puts_the_wal_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, db) = own_dir_with_db(tmp.path());
+        fs::write(&db, [7; 9000]).unwrap();
+        fs::write(dir.join("sync.db-wal"), b"committed frames").unwrap();
+
+        let result = move_aside_with(&dir, &db, &mut |from, to| {
+            if from == db {
+                Err(io::Error::other("still open"))
+            } else {
+                fs::rename(from, to)
+            }
+        });
+
+        assert!(result.is_err());
+        assert!(db.exists());
+        assert_eq!(
+            fs::read(dir.join("sync.db-wal")).unwrap(),
+            b"committed frames",
+            "the WAL of the file still in place must not be left as an orphan copy"
+        );
+        assert!(
+            damaged_copies(&dir).is_empty(),
+            "{:?}",
+            damaged_copies(&dir)
+        );
     }
 
     #[test]

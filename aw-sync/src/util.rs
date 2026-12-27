@@ -1425,12 +1425,17 @@ pub struct BucketInspect {
 pub fn inspect_sync_db(path: &Path, kind: SyncEntryKind) -> Result<DbInspect, String> {
     use rusqlite::{Connection, OpenFlags};
 
-    let conn = match path.to_str() {
-        Some(p) if kind != SyncEntryKind::OwnStaging => Connection::open_with_flags(
+    let conn = if kind == SyncEntryKind::OwnStaging {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    } else {
+        // The URI needs a UTF-8 path. Without one, a plain open is no substitute.
+        let p = path
+            .to_str()
+            .ok_or_else(|| format!("not read, its path is not UTF-8: {}", path.display()))?;
+        Connection::open_with_flags(
             aw_datastore::sqlite_readonly_uri(p),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        ),
-        _ => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY),
+        )
     }
     .map_err(|e| format!("failed to open {} read-only: {e}", path.display()))?;
 
@@ -1866,6 +1871,36 @@ mod scan_tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["sync.db"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Linux only: macOS and Windows don't allow such a file name.
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    #[test]
+    fn inspect_sync_db_adds_nothing_beside_a_peer_db_with_a_non_utf8_name() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = temp_sync_dir();
+        fs::create_dir_all(&root).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.db");
+        let conn = rusqlite::Connection::open(root.join("sync.db")).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE buckets (id INTEGER PRIMARY KEY, name TEXT, hostname TEXT);
+             CREATE TABLE events (id INTEGER PRIMARY KEY, bucketrow INTEGER, endtime INTEGER);",
+        )
+        .unwrap();
+        conn.close().unwrap();
+        fs::rename(root.join("sync.db"), root.join(name)).unwrap();
+
+        let result = inspect_sync_db(&root.join(name), SyncEntryKind::Peer);
+
+        let names: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [name]);
+        assert!(result.unwrap_err().contains("not UTF-8"));
         let _ = fs::remove_dir_all(&root);
     }
 

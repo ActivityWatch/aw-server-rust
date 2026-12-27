@@ -100,12 +100,17 @@ fn move_aside(own_dir: &Path, db: &Path) -> io::Result<PathBuf> {
 
     // The WAL first: a new db must never find the one of the damaged file.
     let wal = with_suffix(db, "-wal");
+    // Each step is tried again for a moment: the datastore's worker acks its
+    // close before it drops the connection, and on Windows a file that is still
+    // open cannot be moved.
     match fs::metadata(&wal) {
-        Ok(m) if m.len() > 0 => fs::rename(&wal, with_suffix(&copy, "-wal"))?,
-        _ => remove_if_present(&wal, &mut Vec::new()).map_err(io::Error::other)?,
+        Ok(m) if m.len() > 0 => retry_briefly(|| fs::rename(&wal, with_suffix(&copy, "-wal")))?,
+        _ => retry_briefly(|| remove_if_present(&wal, &mut Vec::new()).map_err(io::Error::other))?,
     }
-    remove_if_present(&with_suffix(db, "-shm"), &mut Vec::new()).map_err(io::Error::other)?;
-    fs::rename(db, &copy)?;
+    retry_briefly(|| {
+        remove_if_present(&with_suffix(db, "-shm"), &mut Vec::new()).map_err(io::Error::other)
+    })?;
+    retry_briefly(|| fs::rename(db, &copy))?;
 
     // A `test.db` next to `sync.db` is kept for the user to look at. Alone, the
     // next push would take it over, so leave an empty database in the place.
@@ -113,13 +118,33 @@ fn move_aside(own_dir: &Path, db: &Path) -> io::Result<PathBuf> {
         fs::File::create(db)?;
     }
 
-    // Without the copy itself, should the clock have been set back.
-    for path in older.into_iter().filter(|p| !p.starts_with(&copy)) {
+    // Without the copy itself, nor its WAL, should the clock have been set back.
+    for path in older.into_iter().filter(|p| !is_copy_or_wal(p, &copy)) {
         if let Err(e) = fs::remove_file(&path) {
             warn!("Could not remove {}: {e}", path.display());
         }
     }
     Ok(copy)
+}
+
+/// `Path::starts_with` compares whole components, so it would not see `<copy>-wal`.
+fn is_copy_or_wal(path: &Path, copy: &Path) -> bool {
+    path.to_string_lossy().starts_with(&*copy.to_string_lossy())
+}
+
+/// Try a file operation again for up to a second while it fails.
+fn retry_briefly<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const TRIES: u32 = 10;
+    let mut tries = 1;
+    loop {
+        match op() {
+            Err(_) if tries < TRIES => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// What [`set_aside_damaged`] left in this device's own directory.
@@ -305,6 +330,36 @@ mod tests {
             assert_eq!(fs::read(&peer).unwrap(), content, "not ours to touch");
             assert_eq!(set_aside_damaged(&dir, false), None);
         }
+    }
+
+    /// An older copy that has the new copy's name must not take the new copy's
+    /// WAL with it (`Path::starts_with` only matches the exact path).
+    #[test]
+    fn the_cleanup_spares_the_wal_of_the_new_copy() {
+        let copy = Path::new("/own/sync.db.damaged-20260101T000000.000Z");
+        let wal = Path::new("/own/sync.db.damaged-20260101T000000.000Z-wal");
+        let older = Path::new("/own/sync.db.damaged-20250101T000000.000Z");
+        assert!(is_copy_or_wal(copy, copy) && is_copy_or_wal(wal, copy));
+        assert!(!is_copy_or_wal(older, copy));
+        assert!(!is_copy_or_wal(
+            Path::new("/own/sync.db.damaged-20250101T000000.000Z-wal"),
+            copy
+        ));
+    }
+
+    /// A file that is still open for a moment (Windows) does not fail the move.
+    #[test]
+    fn a_move_that_fails_at_first_is_tried_again() {
+        let mut calls = 0;
+        let result = retry_briefly(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::other("still open"))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result.unwrap(), 3);
     }
 
     #[test]

@@ -1921,10 +1921,14 @@ mod integrity_tests {
             )
             .unwrap();
         drop(conn);
-        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        overwrite_page(&path, page);
+        path
+    }
+
+    fn overwrite_page(path: &str, page: u64) {
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.seek(SeekFrom::Start((page - 1) * 4096)).unwrap();
         file.write_all(&[0; 4096]).unwrap();
-        path
     }
 
     fn event(second: i64) -> Event {
@@ -1991,6 +1995,44 @@ mod integrity_tests {
         assert!(rebuild_indexes(&mut conn, &path).unwrap().is_none());
         assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
         assert_eq!(copies(&dir).len(), 1);
+    }
+
+    /// Events that can't be read must not look like events that aren't there.
+    #[test]
+    fn unreadable_events_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        // "between" shares the damaged page.
+        for id in ["damaged", "between", "whole"] {
+            let bucket = serde_json::json!({
+                "id": id, "type": "t", "client": "c", "hostname": "h"
+            });
+            ds.create_bucket(&serde_json::from_value(bucket).unwrap())
+                .unwrap();
+            let mut events = (0..5000).map(|i| event(i * 60)).collect::<Vec<_>>();
+            let marker = format!("newest of {id}");
+            events[4999].data.insert("title".into(), marker.into());
+            ds.insert_events(id, &events).unwrap();
+        }
+        ds.close();
+        let marker = b"newest of damaged";
+        let file = std::fs::read(&path).unwrap();
+        let at = file.windows(marker.len()).position(|w| w == marker);
+        overwrite_page(&path, at.unwrap() as u64 / 4096 + 1);
+
+        let ds = Datastore::new(path, false);
+        assert!(ds.get_events("damaged", None, None, None).is_err());
+        assert!(ds.get_events("damaged", None, None, Some(1)).is_err());
+        assert_eq!(
+            ds.get_events("whole", None, None, None).unwrap().len(),
+            5000
+        );
+        // Older events, for which the damaged page isn't read.
+        let end = Some(event(1000 * 60).timestamp);
+        let older = ds.get_events("damaged", None, end, None).unwrap();
+        assert_eq!(older.len(), 1001);
+        ds.close();
     }
 
     #[test]

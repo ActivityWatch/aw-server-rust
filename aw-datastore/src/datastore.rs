@@ -338,8 +338,9 @@ pub(crate) fn prefer_endtime_index(
 }
 
 /// How [`DatastoreInstance::get_events_inner`] clips events and treats a
-/// corrupt event row. Recovery unions must use `UnclippedStrict` so a partially
-/// read source rolls back instead of committing truncated history.
+/// corrupt event row, one whose content can't be parsed. (A failed read is an
+/// error in every mode.) Recovery unions must use `UnclippedStrict` so a
+/// partially read source rolls back instead of committing truncated history.
 #[derive(Clone, Copy)]
 enum EventRead {
     /// Clip events to the query range; tolerate corrupt rows (`get_events`).
@@ -1907,14 +1908,14 @@ impl DatastoreInstance {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
                 Ok(None) => break,
+                // SQLite can't go on after this (a damaged page, for example), so
+                // the remaining events are missing: don't return the others as
+                // if they were all.
                 Err(err) => {
-                    if strict_rows {
-                        return Err(DatastoreError::InternalError(format!(
-                            "Failed to read events in bucket {bucket_id}: {err}"
-                        )));
-                    }
                     warn!("Failed to read events in bucket {}: {}", bucket_id, err);
-                    break;
+                    return Err(DatastoreError::InternalError(format!(
+                        "Failed to read events in bucket {bucket_id}: {err}"
+                    )));
                 }
             };
             match parse_event_row(

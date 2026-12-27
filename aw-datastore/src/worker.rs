@@ -850,9 +850,9 @@ impl DatastoreWorker {
             // After a failed commit the kept writes go in first, ahead of
             // anything newer.
             let mut replayed = !self.commit_failing;
-            // To tell whether this commit shows that writing works again: an
-            // empty one succeeds on a full disk too.
-            let changes_at_start = self.commit_failing.then(|| total_changes(&tx));
+            // To tell whether this commit shows if writing works: an empty one
+            // succeeds on a full disk, and fails after reading a damaged page.
+            let changes_at_start = total_changes(&tx);
             // Why this transaction cannot be committed any more.
             let mut aborted: Option<String> = None;
             loop {
@@ -947,7 +947,8 @@ impl DatastoreWorker {
                 "Committing DB! Force commit {}, {} uncommitted events",
                 self.commit, self.uncommitted_events
             );
-            let wrote = changes_at_start.is_some_and(|before| total_changes(&tx) > before);
+            let wrote = total_changes(&tx) > changes_at_start;
+            let had_writes = wrote || aborted.is_some() || !self.unsaved.is_empty();
             let committed = match aborted {
                 Some(reason) => {
                     // Fails if SQLite already rolled back, which is fine.
@@ -963,7 +964,7 @@ impl DatastoreWorker {
             };
             match committed {
                 Ok(()) => {
-                    if wrote {
+                    if wrote && self.commit_failing {
                         info!(
                             "Writing to the database works again, {} kept writes saved",
                             self.unsaved.len()
@@ -986,7 +987,9 @@ impl DatastoreWorker {
                     }
                 }
                 Err(err) => {
-                    if !self.commit_failing {
+                    if !had_writes {
+                        warn!("Failed to end a transaction without writes: {err}");
+                    } else if !self.commit_failing {
                         error!(
                             "Failed to commit datastore transaction: {err}. Writes are refused \
                              until a commit succeeds, and {} already answered will be written \
@@ -996,7 +999,9 @@ impl DatastoreWorker {
                     } else {
                         debug!("Still failing to commit datastore transaction: {err}");
                     }
-                    self.set_commit_failing(true);
+                    if had_writes {
+                        self.set_commit_failing(true);
+                    }
                     if self.quit && !self.unsaved.is_empty() {
                         error!(
                             "Shutting down with {} writes that could not be saved",
@@ -2313,6 +2318,10 @@ mod integrity_tests {
         }));
         for minute in 7000..7005 {
             assert!(kept_after_a_failed_read(minute));
+            // Nothing was lost, so nobody has to be told.
+            assert!(ds.get_events("damaged", None, None, None).is_err());
+            let _ = ds.get_bucket("whole");
+            assert!(!ds.writes_failing());
         }
 
         // The first heartbeat needs the event on the damaged page. The watcher

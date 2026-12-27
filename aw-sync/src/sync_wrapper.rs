@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::report::{PeerReport, SyncMode, SyncReport};
-use crate::sync::{other_folder_warnings, sync_run, OwnIdentity, SyncSpec};
+use crate::sync::{
+    other_folder_warnings, sync_run, sync_run_with_cursor_root, OwnIdentity, SyncSpec,
+};
 use aw_client_rust::blocking::AwClient;
 
 // Unused by the CLI binary since its sync pushes through `pull_all_partial`;
@@ -161,7 +163,10 @@ fn pull_db(client: &AwClient, host: &str, db_path: &Path) -> Result<SyncReport, 
         buckets: None, // Sync all buckets by default
         start: None,
     };
-    sync_run(client, &sync_spec, SyncMode::Pull)
+    // `path` is the peer's host folder here; pass the sync root so this pull
+    // and `sync_run` from the root resolve the same cursor store. The store
+    // itself lives in aw-sync's local state dir, not in the shared root (#789).
+    sync_run_with_cursor_root(client, &sync_spec, SyncMode::Pull, &sync_root_dir)
 }
 
 pub fn push(client: &AwClient) -> Result<SyncReport, Box<dyn Error>> {

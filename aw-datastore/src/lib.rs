@@ -41,6 +41,7 @@ pub use self::legacy_import::LEGACY_IMPORT_STATE_DONE;
 pub use self::legacy_import::LEGACY_IMPORT_STATE_FAILED;
 pub use self::legacy_import::LEGACY_IMPORT_STATE_IN_PROGRESS;
 pub use self::legacy_import::LEGACY_IMPORT_STATE_KEY;
+pub use self::privacy_filter::PrivacyFilterEngine;
 
 pub use self::worker::sqlite_readonly_uri;
 pub use self::worker::Datastore;

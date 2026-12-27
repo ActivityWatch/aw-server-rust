@@ -369,6 +369,35 @@ mod datastore_tests {
     }
 
     #[test]
+    fn rowid_reads_refresh_reader_bucket_cache() {
+        for max_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir
+                .path()
+                .join("reader.sqlite")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let writer = Datastore::new(path.clone(), false);
+            writer.get_buckets().unwrap();
+            let reader = Datastore::open_reader(path).unwrap();
+            let bucket = create_test_bucket(&writer);
+            let event = test_event(Utc::now(), Duration::seconds(1));
+            writer.insert_events(&bucket.id, &[event]).unwrap();
+            writer.force_commit().unwrap();
+            if max_first {
+                assert!(reader.get_max_event_rowid(&bucket.id).unwrap() > 0);
+            }
+            let (events, scanned) = reader.get_events_since_rowid(&bucket.id, 0, None).unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(scanned > 0);
+            assert_eq!(reader.get_max_event_rowid(&bucket.id).unwrap(), scanned);
+            reader.close();
+            writer.close();
+        }
+    }
+
+    #[test]
     fn test_migrate_test_bucket_names_renames_bucket_and_preserves_events() {
         let ds = Datastore::new_in_memory(false);
         let old_id = "aw-watcher-android-test_phone";

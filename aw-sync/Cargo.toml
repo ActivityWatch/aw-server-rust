@@ -22,7 +22,9 @@ toml = "0.9"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-reqwest = { version = "0.12", features = ["json", "blocking"] }
+# rustls like aw-server and aw-client-rust. The default TLS links OpenSSL, which
+# ties the Linux binary to the build machine's OpenSSL or glibc version.
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls-native-roots"] }
 dirs = "6"
 gethostname = "0.4.3"
 uuid = { version = "1", features = ["v4"] }
@@ -40,9 +42,6 @@ aw-server = { path = "../aw-server" }
 aw-models = { path = "../aw-models" }
 aw-datastore = { path = "../aw-datastore" }
 aw-client-rust = { path = "../aw-client-rust" }
-
-[target.'cfg(target_os="linux")'.dependencies]
-openssl = { version = "0.10.80", features = ["vendored"] }  # https://github.com/ActivityWatch/aw-server-rust/issues/478
 
 [target.'cfg(target_os="android")'.dependencies]
 jni = { version = "0.21", default-features = false }

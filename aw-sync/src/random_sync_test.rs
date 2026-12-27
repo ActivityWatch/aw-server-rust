@@ -1,8 +1,10 @@
-//! Random histories: new events, edits, writes that fail halfway and syncs, with fixed seeds.
+//! Random histories: new events, edits, writes that fail halfway and syncs, using fixed RNG seeds.
 //! After every round both sides must hold the same events, and one more pass must write nothing.
 //!
-//! A failure names its mode and seed, and the steps of the first one are printed. `AW_SYNC_RANDOM_RUNS=1500` runs more
-//! seeds per mode.
+//! This is fuzz coverage, not deterministic replay: production HashMap iteration can change write
+//! order, which changes where an injected failure lands and can change subsequent history edits.
+//! A seed alone therefore need not reproduce a failure. The first failure prints the steps saved
+//! from that actual run. `AW_SYNC_RANDOM_RUNS=1500` runs more seeds per mode.
 use crate::{sync_datastores, AccessMethod, SyncSpec};
 use aw_datastore::{Datastore, DatastoreError};
 use aw_models::{Bucket, Event};
@@ -237,7 +239,9 @@ fn run(seed: u64, m: Mode, steps: &mut Vec<String>) -> Result<(), String> {
     .unwrap();
     src.store.create_bucket(&b).unwrap();
     let titles = ["a", "b", "c"];
-    // no event may touch the next one exactly: starts are multiples of 10 us, ends never are
+    // Nonzero durations end 3 us off the 10 us start grid, avoiding exact adjacency there.
+    // Point events can still meet tied starts; Python millisecond flooring and damage below
+    // can also introduce adjacency. This is not a no-adjacency precondition.
     let dur = |r: &mut Rng| match r.n(4) {
         0 => 0,
         1 => r.n(300) as i64 * 10 + 3,

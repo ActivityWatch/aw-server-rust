@@ -221,11 +221,26 @@ mod tests {
         let host = root.join("phone");
         touch(&host.join("dev-a").join("test.db"));
         fs::set_permissions(&host, fs::Permissions::from_mode(0o000)).unwrap();
-        // Root bypasses permission bits, so the check is meaningless there.
-        let denied = fs::metadata(host.join("dev-a")).is_err();
+        // Root (and anything with CAP_DAC_OVERRIDE, e.g. a Docker test run)
+        // bypasses permission bits. Assert both worlds instead of skipping the
+        // root one, so the test cannot pass without checking anything.
+        let inspectable = fs::metadata(host.join("dev-a")).is_ok();
         let result = reset_own_staging(root, "phone", "dev-a");
+        // Restore before asserting so a panic cannot leave a 0o000 dir behind.
         fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
-        if denied {
+        if inspectable {
+            // The dir is readable, so the reset runs: it reports the staging
+            // file it removed. This is the branch root (and CAP_DAC_OVERRIDE)
+            // takes, and it must not be silently skipped.
+            let removed = result.expect("an inspectable dir must be reset");
+            assert!(
+                removed.iter().any(|p| p.ends_with("test.db")),
+                "{removed:?}"
+            );
+            assert!(!host.join("dev-a").join("test.db").exists());
+        } else {
+            // Not inspectable: the call must say so instead of reporting a
+            // reset that never happened, and it must leave the file alone.
             assert!(result.is_err(), "{result:?}");
             assert!(host.join("dev-a").join("test.db").exists());
         }

@@ -1672,6 +1672,41 @@ mod datastore_tests {
         );
     }
 
+    /// A dropped heartbeat used to leave the event before it open, so the next
+    /// equal heartbeat stretched that event over the private time.
+    #[test]
+    fn test_dropped_heartbeats_leave_a_gap() {
+        let ds = Datastore::new_in_memory(false);
+        let bucket = create_test_bucket(&ds);
+        let drop_secret =
+            r#"[{"enabled":true,"field":"title","pattern":"(?i)secret","action":"drop"}]"#;
+        ds.set_key_value("settings.privacy_filters", drop_secret)
+            .unwrap();
+
+        let start = Utc::now();
+        let titles = ["a.py", "a.py", "my secret file", "a.py", "a.py"];
+        for (i, title) in titles.iter().enumerate() {
+            let mut event = privacy_event(title);
+            event.timestamp = start + Duration::seconds(3 * i as i64);
+            event.duration = Duration::zero();
+            ds.heartbeat(&bucket.id, event, 10.0).unwrap();
+        }
+
+        let mut stored: Vec<(i64, i64)> = ds
+            .get_events(&bucket.id, None, None, None)
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    (e.timestamp - start).num_milliseconds(),
+                    e.duration.num_milliseconds(),
+                )
+            })
+            .collect();
+        stored.sort_unstable();
+        assert_eq!(stored, vec![(0, 3000), (9000, 3000)]);
+    }
+
     /// create_bucket used to insert attached events without the privacy engine,
     /// so a new-bucket import could persist titles a drop rule would discard.
     #[test]

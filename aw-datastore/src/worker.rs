@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -451,6 +451,10 @@ struct DatastoreWorker {
     uncommitted_events: usize,
     commit: bool,
     last_heartbeat: HashMap<String, Option<Event>>,
+    /// Buckets whose latest heartbeat was dropped by a privacy filter. The next
+    /// one starts a new event, so that the time of the dropped one isn't counted
+    /// for what was there before.
+    dropped_heartbeat: HashSet<String>,
     privacy_engine: PrivacyFilterEngine,
     /// `FileReader`: a bucket missing from the cache may have been created by
     /// the writer since we loaded it, so reload once before failing.
@@ -474,6 +478,7 @@ impl DatastoreWorker {
             uncommitted_events: 0,
             commit: false,
             last_heartbeat: HashMap::new(),
+            dropped_heartbeat: HashSet::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
             reader: false,
             repairs: Arc::default(),
@@ -994,8 +999,14 @@ impl DatastoreWorker {
                             .get(&bucketname)
                             .and_then(|e| e.clone())
                             .unwrap_or(event);
+                        self.dropped_heartbeat.insert(bucketname);
                         return Ok(Response::Event(last));
                     }
+                };
+                let pulsetime = if self.dropped_heartbeat.remove(&bucketname) {
+                    f64::NEG_INFINITY // never merges
+                } else {
+                    pulsetime
                 };
                 match ds.heartbeat(
                     tx,

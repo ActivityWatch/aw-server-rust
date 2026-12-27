@@ -207,6 +207,15 @@ impl PrivacyFilterEngine {
     /// Filter a single event for a given bucket.
     /// Applies all matching rules. Returns None if dropped, Some (possibly redacted) event if kept.
     pub fn filter_event(&self, bucket_id: &str, event: Event) -> Option<Event> {
+        // Drop rules see the event as it came in, wherever they stand in the list:
+        // a redact rule before them may hide what they look for.
+        if self
+            .rules
+            .iter()
+            .any(|r| r.action == PrivacyFilterAction::Drop && r.matches(bucket_id, &event))
+        {
+            return None;
+        }
         let mut event = event;
         for rule in &self.rules {
             if rule.matches(bucket_id, &event) {
@@ -455,6 +464,27 @@ mod tests {
             result.unwrap().data.get("title").unwrap().as_str().unwrap(),
             "REDACTED"
         );
+    }
+
+    #[test]
+    fn test_drop_rules_hold_wherever_they_stand() {
+        let mut rules = PrivacyFilterEngine::with_defaults().rules;
+        for _ in 0..2 {
+            let engine = PrivacyFilterEngine::new(rules.clone());
+            let event = test_event("Online Banking - Private Browsing");
+            assert_eq!(engine.filter_event("aw-watcher-window", event), None);
+            rules.reverse();
+        }
+    }
+
+    #[test]
+    fn test_drop_rule_on_a_replacement() {
+        let mut rules = PrivacyFilterEngine::with_defaults().rules;
+        rules.reverse();
+        rules[1].pattern = "REDACTED".to_string();
+        let engine = PrivacyFilterEngine::new(rules);
+        let event = test_event("Online Banking");
+        assert_eq!(engine.filter_event("aw-watcher-window", event), None);
     }
 
     #[test]

@@ -1672,39 +1672,125 @@ mod datastore_tests {
         );
     }
 
+    const GAP_START: &str = "2026-01-01T00:00:00Z";
+
+    fn drop_secrets(ds: &Datastore) {
+        let rule = r#"[{"enabled":true,"field":"title","pattern":"(?i)secret","action":"drop"}]"#;
+        ds.set_key_value("settings.privacy_filters", rule).unwrap();
+    }
+
+    fn heartbeat_at(ds: &Datastore, bucket_id: &str, second: i64, title: &str) {
+        let mut event = privacy_event(title);
+        event.timestamp = GAP_START.parse::<DateTime<Utc>>().unwrap() + Duration::seconds(second);
+        event.duration = Duration::zero();
+        ds.heartbeat(bucket_id, event, 10.0).unwrap();
+    }
+
+    /// Start and duration of the stored events, in seconds.
+    fn stored_seconds(ds: &Datastore, bucket_id: &str) -> Vec<(i64, i64)> {
+        let start = GAP_START.parse::<DateTime<Utc>>().unwrap();
+        let mut stored: Vec<(i64, i64)> = ds
+            .get_events(bucket_id, None, None, None)
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    (e.timestamp - start).num_seconds(),
+                    e.duration.num_seconds(),
+                )
+            })
+            .collect();
+        stored.sort_unstable();
+        stored
+    }
+
     /// A dropped heartbeat used to leave the event before it open, so the next
     /// equal heartbeat stretched that event over the private time.
     #[test]
     fn test_dropped_heartbeats_leave_a_gap() {
         let ds = Datastore::new_in_memory(false);
         let bucket = create_test_bucket(&ds);
-        let drop_secret =
-            r#"[{"enabled":true,"field":"title","pattern":"(?i)secret","action":"drop"}]"#;
-        ds.set_key_value("settings.privacy_filters", drop_secret)
-            .unwrap();
-
-        let start = Utc::now();
-        let titles = ["a.py", "a.py", "my secret file", "a.py", "a.py"];
-        for (i, title) in titles.iter().enumerate() {
-            let mut event = privacy_event(title);
-            event.timestamp = start + Duration::seconds(3 * i as i64);
-            event.duration = Duration::zero();
-            ds.heartbeat(&bucket.id, event, 10.0).unwrap();
+        drop_secrets(&ds);
+        for (second, title) in [
+            (0, "a.py"),
+            (3, "a.py"),
+            (6, "my secret file"),
+            (9, "a.py"),
+            (12, "a.py"),
+        ] {
+            heartbeat_at(&ds, &bucket.id, second, title);
         }
+        assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 3), (9, 3)]);
+    }
 
-        let mut stored: Vec<(i64, i64)> = ds
-            .get_events(&bucket.id, None, None, None)
-            .unwrap()
-            .iter()
-            .map(|e| {
-                (
-                    (e.timestamp - start).num_milliseconds(),
-                    e.duration.num_milliseconds(),
-                )
-            })
-            .collect();
-        stored.sort_unstable();
-        assert_eq!(stored, vec![(0, 3000), (9000, 3000)]);
+    #[test]
+    fn test_gap_survives_a_rejected_heartbeat() {
+        let ds = Datastore::new_in_memory(false);
+        let bucket = create_test_bucket(&ds);
+        drop_secrets(&ds);
+        heartbeat_at(&ds, &bucket.id, 0, "a.py");
+        heartbeat_at(&ds, &bucket.id, 3, "my secret file");
+        let mut invalid = privacy_event("a.py");
+        invalid.timestamp = "3000-01-01T00:00:00Z".parse().unwrap();
+        assert!(ds.heartbeat(&bucket.id, invalid, 10.0).is_err());
+        heartbeat_at(&ds, &bucket.id, 6, "a.py");
+        assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 0), (6, 0)]);
+    }
+
+    #[test]
+    fn test_gap_survives_renaming_the_bucket() {
+        let ds = Datastore::new_in_memory(false);
+        let old_id = "aw-watcher-android-test_phone";
+        create_named_test_bucket(&ds, old_id);
+        drop_secrets(&ds);
+        heartbeat_at(&ds, old_id, 0, "a.py");
+        heartbeat_at(&ds, old_id, 2, "my secret file");
+        ds.rename_bucket(old_id, "renamed").unwrap();
+        heartbeat_at(&ds, "renamed", 4, "a.py");
+        assert_eq!(stored_seconds(&ds, "renamed"), vec![(0, 0), (4, 0)]);
+
+        heartbeat_at(&ds, "renamed", 6, "my secret file");
+        ds.rename_bucket("renamed", old_id).unwrap();
+        assert_eq!(ds.migrate_test_bucket_names().unwrap(), 1);
+        let new_id = "aw-watcher-android_phone";
+        heartbeat_at(&ds, new_id, 8, "a.py");
+        assert_eq!(stored_seconds(&ds, new_id), vec![(0, 0), (4, 0), (8, 0)]);
+    }
+
+    /// The dropped heartbeat and the one after it are in the batch that fails:
+    /// the new event is gone, and the next heartbeat must not merge into the
+    /// event from before the private time.
+    #[test]
+    fn test_gap_survives_a_failed_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        let bucket = create_test_bucket(&ds);
+        drop_secrets(&ds);
+        ds.close();
+
+        // A foreign key that is checked at the commit, and doesn't hold.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (id REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_commit AFTER INSERT ON key_value WHEN NEW.key = 'fail_commit'
+             BEGIN INSERT INTO child VALUES (1); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let ds = Datastore::new(path, false);
+        heartbeat_at(&ds, &bucket.id, 0, "a.py");
+        ds.force_commit().unwrap();
+        heartbeat_at(&ds, &bucket.id, 3, "my secret file");
+        heartbeat_at(&ds, &bucket.id, 6, "a.py");
+        assert!(ds.set_key_value("fail_commit", "1").is_err());
+        assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 0)]);
+
+        heartbeat_at(&ds, &bucket.id, 9, "a.py");
+        assert_eq!(stored_seconds(&ds, &bucket.id), vec![(0, 0), (9, 0)]);
+        ds.close();
     }
 
     /// create_bucket used to insert attached events without the privacy engine,

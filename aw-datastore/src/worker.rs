@@ -1036,7 +1036,12 @@ impl DatastoreWorker {
                     // Start a new event without reading the last one, or this
                     // watcher would never record anything again.
                     ds.insert_events(tx, &bucketname, vec![filtered])
-                        .map(|mut events| events.pop().unwrap())
+                        .map(|mut events| {
+                            let event = events.pop().unwrap();
+                            self.last_heartbeat
+                                .insert(bucketname.clone(), Some(event.clone()));
+                            event
+                        })
                 } else {
                     ds.heartbeat(
                         tx,
@@ -2080,14 +2085,15 @@ mod integrity_tests {
         }
 
         // The first heartbeat needs the event on the damaged page. The watcher
-        // sends it again.
-        let heartbeat = |second: i64| ds.heartbeat("damaged", event(8000 * 60 + second), 60.0);
+        // sends it again. That event stays the newest one, as after the clock was
+        // set back, so the later heartbeats must not look it up again.
+        let heartbeat = |second: i64| ds.heartbeat("damaged", event(second - 6000), 60.0);
         assert!(heartbeat(0).is_err());
         for second in [0, 10, 20] {
             heartbeat(second).unwrap();
         }
-        let start = Some(event(8000 * 60).timestamp);
-        let recorded = ds.get_events("damaged", start, None, None).unwrap();
+        let end = Some(event(-3000).timestamp);
+        let recorded = ds.get_events("damaged", None, end, None).unwrap();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].duration, chrono::Duration::seconds(50));
         ds.close();

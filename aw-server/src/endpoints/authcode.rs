@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use rocket::data::{Data, ToByteUnit};
 use rocket::http::Status;
 use rocket::serde::json::Json;
 use rocket::State;
@@ -29,6 +30,10 @@ const CODE_TTL: Duration = Duration::from_secs(30);
 /// Most codes alive at once. A launcher mints one per click; a larger number
 /// means something is looping, so refuse rather than grow without bound.
 const MAX_LIVE_CODES: usize = 16;
+
+/// Largest exchange request, in bytes. The caller has not shown a key, so the
+/// server-wide JSON limit (sized for imports) would let anyone fill the memory.
+const MAX_EXCHANGE_BODY: u64 = 1024;
 
 #[derive(Default)]
 pub struct AuthCodes {
@@ -101,9 +106,9 @@ pub fn code_mint(
 }
 
 /// Redeem a code for the API key. Public: the caller has no key yet.
-#[post("/exchange", data = "<req>")]
-pub fn code_exchange(
-    req: Json<ExchangeRequest>,
+#[post("/exchange", data = "<body>")]
+pub async fn code_exchange(
+    body: Data<'_>,
     config: &State<AWConfig>,
     codes: &State<AuthCodes>,
 ) -> Result<Json<ExchangedToken>, HttpErrorJson> {
@@ -113,7 +118,25 @@ pub fn code_exchange(
             "Invalid, used or expired code.".to_string(),
         )
     };
+    let bad_request = || {
+        HttpErrorJson::new(
+            Status::BadRequest,
+            "Expected {\"code\": \"...\"}.".to_string(),
+        )
+    };
     let key = configured_key(config).ok_or_else(invalid)?;
+    let body = body
+        .open(MAX_EXCHANGE_BODY.bytes())
+        .into_string()
+        .await
+        .map_err(|_| bad_request())?;
+    if !body.is_complete() {
+        return Err(HttpErrorJson::new(
+            Status::PayloadTooLarge,
+            "The request is too large.".to_string(),
+        ));
+    }
+    let req: ExchangeRequest = serde_json::from_str(&body).map_err(|_| bad_request())?;
     if codes.redeem(&req.code, Instant::now()) {
         Ok(Json(ExchangedToken {
             token: key.to_string(),
@@ -193,6 +216,40 @@ mod tests {
     fn an_unknown_code_is_refused() {
         let client = client(Some("secret123"));
         assert_eq!(exchange(&client, "nope"), (Status::Unauthorized, None));
+    }
+
+    /// Nobody has shown a key yet at this point, so the import-sized JSON limit of the
+    /// other endpoints must not apply.
+    #[test]
+    fn a_large_body_is_refused_before_it_is_parsed() {
+        let client = client(Some("secret123"));
+        let code = mint(&client);
+        let padded = |padding: usize| {
+            client
+                .post("/api/0/auth/exchange")
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "localhost:5600"))
+                .body(format!("{{\"code\":\"{code}\"{}}}", " ".repeat(padding)))
+                .dispatch()
+                .status()
+        };
+        assert_eq!(padded(2000), Status::PayloadTooLarge);
+        // The code was not consumed by the refused request.
+        assert_eq!(padded(100), Status::Ok);
+    }
+
+    #[test]
+    fn a_malformed_body_is_a_bad_request() {
+        let client = client(Some("secret123"));
+        for body in ["", "not json", "{\"nope\":1}"] {
+            let res = client
+                .post("/api/0/auth/exchange")
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "localhost:5600"))
+                .body(body)
+                .dispatch();
+            assert_eq!(res.status(), Status::BadRequest, "{body}");
+        }
     }
 
     #[test]

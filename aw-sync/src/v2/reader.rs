@@ -28,15 +28,13 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 use aw_models::Event;
 
 use super::manifest::{
     bucket_slug, device_dir, manifest_path, validate_device_id, BucketEntry, Manifest, SegmentEntry,
 };
 use super::segment::{ReplaceRange, SegmentHeader};
-use super::MAX_V;
+use super::{sha256_hex, MAX_V};
 
 /// Resource bounds enforced when reading peer-controlled v2 sync files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1063,12 +1061,6 @@ fn validate_header_identity(
         });
     }
     Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
 }
 
 fn expected_segment_filename(slug: &str, generation: u64) -> String {

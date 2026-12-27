@@ -26,6 +26,7 @@ use aw_client_rust::blocking::AwClient;
 use aw_client_rust::single_instance::SingleInstanceError;
 
 mod accessmethod;
+mod checkpoint;
 mod dedupe;
 mod dirs;
 mod legacy_clean;

@@ -1761,6 +1761,47 @@ mod datastore_tests {
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }
 
+    /// A database can already hold a rule the engine rejects, saved before the
+    /// API refused them. The other rules must still apply after a restart.
+    #[test]
+    fn test_privacy_filter_reload_skips_only_invalid_rules() {
+        let test_dir = tempfile::tempdir().unwrap();
+        let db_path = test_dir
+            .path()
+            .join("datastore-unittest-privacy-filters-invalid.db");
+        let db_path_str = db_path.to_str().unwrap().to_string();
+
+        // Look-ahead is not supported by the regex crate, and the second rule
+        // lacks `enabled`.
+        let rules = r#"[
+            {"enabled":true,"field":"title","pattern":"bank(?=ing)","action":"drop"},
+            {"field":"title","pattern":"readme","action":"drop"},
+            {"enabled":true,"field":"title","pattern":"secret","action":"drop"}
+        ]"#;
+        {
+            let ds = Datastore::new(db_path_str.clone(), false);
+            create_test_bucket(&ds);
+            ds.set_key_value("settings.privacy_filters", rules).unwrap();
+            ds.force_commit().unwrap();
+            ds.close();
+        }
+        {
+            let ds = Datastore::new(db_path_str, false);
+            ds.insert_events(
+                "testid",
+                &[
+                    privacy_event("top secret notes"),
+                    privacy_event("readme.md"),
+                ],
+            )
+            .unwrap();
+            let events = ds.get_events("testid", None, None, None).unwrap();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0].data.get("title").unwrap(), "readme.md");
+            ds.close();
+        }
+    }
+
     /// ActivityWatch/aw-server-rust#693: a pull must not create `-wal`/`-shm`
     /// beside a file this device does not own.
     #[test]

@@ -1440,6 +1440,50 @@ mod api_tests {
     }
 
     #[test]
+    fn test_invalid_privacy_filters_are_refused() {
+        let server = setup_testserver();
+        let client = Client::untracked(server).expect("valid instance");
+        let host = Header::new("Host", "127.0.0.1:5600");
+
+        let rules = json!([{
+            "enabled": true,
+            "field": "title",
+            "pattern": "secret",
+            "action": "drop"
+        }]);
+        assert_eq!(
+            set_setting_request(&client, "privacy_filters", &rules),
+            rocket::http::Status::Created
+        );
+
+        let res = client
+            .post("/api/0/settings/privacy_filters")
+            .header(ContentType::JSON)
+            .header(host.clone())
+            .body(
+                r#"[{"enabled":true,"field":"title","pattern":"secret","action":"drop"},
+                    {"enabled":true,"field":"title","pattern":"bank(?=ing)","action":"drop"}]"#,
+            )
+            .dispatch();
+        assert_eq!(res.status(), rocket::http::Status::BadRequest);
+        let body = res.into_string().unwrap();
+        assert!(body.contains("Privacy filter rule 2"), "{body}");
+        assert!(body.contains("invalid regex"), "{body}");
+
+        let res = client
+            .get("/api/0/settings/privacy_filters")
+            .header(host)
+            .dispatch();
+        let stored: Value = serde_json::from_str(&res.into_string().unwrap()).unwrap();
+        assert_eq!(stored, rules);
+
+        assert_eq!(
+            set_setting_request(&client, "privacy_filters", &json!([])),
+            rocket::http::Status::Created
+        );
+    }
+
+    #[test]
     fn test_import_new_bucket_applies_privacy_filters() {
         let server = setup_testserver();
         let client = Client::untracked(server).expect("valid instance");

@@ -31,6 +31,7 @@ pub use self::datastore::validate_event_times;
 pub use self::datastore::DatastoreInstance;
 pub use self::datastore::MIN_READ_COMPAT_DB_VERSION;
 pub use self::datastore::NEWEST_DB_VERSION;
+pub use self::privacy_filter::validate_privacy_filters;
 
 pub use self::legacy_import::LegacyImportProgress;
 pub use self::legacy_import::LegacyImportProgressCallback;

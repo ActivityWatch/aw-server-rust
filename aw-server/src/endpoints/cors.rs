@@ -5,11 +5,11 @@ use rocket_cors::{AllowedHeaders, AllowedOrigins};
 use std::net::IpAddr;
 
 use crate::config::AWConfig;
-use crate::endpoints::hostcheck::host_without_port;
+use crate::endpoints::hostcheck::{host_without_port, normalize_configured_hostname};
 
 /// Whether the request comes from a page this server delivered: its `Origin` is
 /// `http://` followed by the `Host` the request was sent to, and that host is an
-/// IP address, `localhost` or a name listed in `hostnames`. A website can set
+/// IP address, `localhost` or a name in `hostnames` (normalized). A website can set
 /// neither header. Any other DNS name is not enough: a foreign site can point
 /// its own name at this computer (DNS rebinding), and then `Origin` and `Host`
 /// agree too.
@@ -26,6 +26,7 @@ fn is_own_page(request: &Request<'_>, hostnames: &[String]) -> bool {
         .strip_prefix("http://")
         .is_some_and(|page| page.eq_ignore_ascii_case(host))
         && host_without_port(host).is_some_and(|name| {
+            let name = name.strip_suffix('.').unwrap_or(name);
             name.eq_ignore_ascii_case("localhost")
                 || name.parse::<IpAddr>().is_ok()
                 || hostnames.iter().any(|h| h.eq_ignore_ascii_case(name))
@@ -47,7 +48,12 @@ impl OwnPageCors {
     pub fn new(cors: rocket_cors::Cors, config: &AWConfig) -> OwnPageCors {
         OwnPageCors {
             cors,
-            hostnames: config.hostnames.clone(),
+            // Read as the Host check reads them, or a page it serves can't write.
+            hostnames: config
+                .hostnames
+                .iter()
+                .map(|hostname| normalize_configured_hostname(hostname).0)
+                .collect(),
         }
     }
 }
@@ -209,12 +215,12 @@ mod tests {
                 "localhost.evil.example:5600",
             ),
         ] {
-            assert_eq!(create(origin, Some(host)), Status::BadRequest, "{origin}");
+            // Without `hostnames` the Host check is off, so CORS has to refuse it.
+            assert_eq!(create(origin, Some(host)), Status::Forbidden, "{origin}");
         }
     }
 
-    #[test]
-    fn a_name_listed_in_hostnames_may_write() {
+    fn client_with_hostname(hostname: &str) -> Client {
         let state = endpoints::ServerState::new(
             aw_datastore::Datastore::new_in_memory(false),
             endpoints::AssetResolver::new(None),
@@ -222,10 +228,42 @@ mod tests {
         );
         let config = AWConfig {
             address: "0.0.0.0".to_string(),
-            hostnames: vec!["nas.local".to_string()],
+            hostnames: vec![hostname.to_string()],
             ..AWConfig::default()
         };
-        let client = Client::tracked(endpoints::build_rocket(state, config)).unwrap();
+        Client::tracked(endpoints::build_rocket(state, config)).expect("valid instance")
+    }
+
+    #[test]
+    fn a_listed_name_is_read_as_the_host_check_reads_it() {
+        for hostname in ["NAS.local", "nas.local:5600", "nas.local."] {
+            let status = request(
+                &client_with_hostname(hostname),
+                Method::Post,
+                "http://nas.local:5600",
+                Some("nas.local:5600"),
+            );
+            assert_eq!(status, Status::Ok, "{hostname}");
+        }
+        let status = request(
+            &client_with_hostname("nas.local"),
+            Method::Post,
+            "http://nas.local.:5600",
+            Some("nas.local.:5600"),
+        );
+        assert_eq!(status, Status::Ok);
+    }
+
+    #[test]
+    fn a_name_listed_in_hostnames_may_write() {
+        let client = client_with_hostname("nas.local");
+        let unlisted = request(
+            &client,
+            Method::Post,
+            "http://evil.example:5600",
+            Some("evil.example:5600"),
+        );
+        assert_eq!(unlisted, Status::BadRequest);
         let listed = request(
             &client,
             Method::Post,
@@ -257,7 +295,7 @@ mod tests {
     #[test]
     fn an_origin_without_a_host_is_refused() {
         let status = create("http://192.168.1.50:5600", None);
-        assert_eq!(status, Status::BadRequest);
+        assert_eq!(status, Status::Forbidden);
     }
 
     #[test]

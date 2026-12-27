@@ -124,7 +124,7 @@ impl HostCheck {
 /// Normalize a configured `hostnames` entry: trim whitespace, strip an
 /// optional `:port`, drop one trailing dot, and lowercase. Also reports
 /// whether the raw entry looks like a URL (contains `://` or `/`).
-fn normalize_configured_hostname(raw: &str) -> (String, bool) {
+pub(super) fn normalize_configured_hostname(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
     let looks_like_url = trimmed.contains("://") || trimmed.contains('/');
     let without_port = host_without_port(trimmed).unwrap_or(trimmed);

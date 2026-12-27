@@ -146,6 +146,7 @@ impl SegmentWriter {
         // Age of an existing tail that no manifest entry vouches for, taken
         // from the file's mtime before the rewrite changes it.
         let mut recovered_first_written_at: Option<DateTime<Utc>> = None;
+        let mut tail_is_open = false;
         let mut should_start_new = if self.generation == 0 {
             true // First ever segment
         } else {
@@ -176,6 +177,7 @@ impl SegmentWriter {
                 let too_old = first_written_at
                     .map(|created| Utc::now() - created >= seal_max_age())
                     .unwrap_or(false);
+                tail_is_open = !already_sealed && size < SEAL_SIZE_BYTES;
                 already_sealed || size >= SEAL_SIZE_BYTES || too_old
             } else {
                 true
@@ -187,10 +189,11 @@ impl SegmentWriter {
         // make earlier events vanish from the sync folder. If the tail can't
         // be decoded, start a new generation instead of failing every pass
         // (#954); the corrupt file is moved aside once the new generation and
-        // manifest are durable.
+        // manifest are durable. A tail that expired is checked too,
+        // or its old event count would be sealed over bytes that don't decode.
         let mut corrupt_tail: Option<u64> = None;
         let mut existing_tail = Vec::new();
-        if !should_start_new {
+        if tail_is_open {
             match Self::read_segment_events(&self.segment_path(self.generation)) {
                 Ok(existing) => existing_tail = existing,
                 Err(SegmentReadError::Corrupt(e)) => {
@@ -1377,6 +1380,36 @@ mod tests {
             entry.segments[0].sha256,
             crate::v2::sha256_hex(&vec![3u8; SEAL_SIZE_BYTES as usize])
         );
+    }
+
+    #[test]
+    fn test_corrupt_expired_tail_is_moved_aside_not_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let device_id = "test-host_corrupt_expired";
+        let bucket = make_bucket();
+        let mut writer = SegmentWriter::new(dir.path(), device_id, &bucket.id).unwrap();
+        writer.write_events(&bucket, &[make_event(0, 1)]).unwrap();
+
+        // The machine was off for two days and a syncer truncated the tail.
+        let mut manifest = Manifest::load_or_default(dir.path(), device_id, "host").unwrap();
+        let entry = manifest.buckets.get_mut(&bucket.id).unwrap();
+        entry.segments[0].first_written_at = Some(Utc::now() - chrono::Duration::days(2));
+        manifest.save(dir.path(), device_id).unwrap();
+        let tail = writer.segment_path(1);
+        fs::write(&tail, b"garbage").unwrap();
+
+        assert_eq!(
+            writer.write_events(&bucket, &[make_event(60, 2)]).unwrap(),
+            2
+        );
+        assert_eq!(
+            manifest_generations(dir.path(), device_id, &bucket.id),
+            vec![2]
+        );
+        assert!(!tail.exists());
+        assert!(corrupt_aside_path(&tail)
+            .to_string_lossy()
+            .ends_with(".corrupt.1"));
     }
 
     #[test]

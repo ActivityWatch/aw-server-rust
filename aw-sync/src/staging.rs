@@ -597,20 +597,28 @@ mod tests {
         assert!(damaged_copies(&dir).is_empty());
     }
 
+    /// A permission error is not damage: nothing is reported and nothing is
+    /// moved. When the tests run as root a mode-000 file is still readable, so
+    /// the error cannot be built there; the assertions then run against a
+    /// readable file, and `what_is_no_damage_stays_where_it_is` covers the
+    /// unreadable branch with an exclusive lock that root cannot bypass.
     #[cfg(unix)]
     #[test]
     fn an_unreadable_own_file_is_not_damage() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let (dir, db) = own_dir_with_db(tmp.path());
-        fs::write(&db, [7; 9000]).unwrap();
         fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
-        // Root reads it anyway, and then it is damaged.
-        if fs::read(&db).is_err() {
-            assert_eq!(set_aside_damaged(&dir, false), None);
-            assert_eq!(set_aside_damaged(&dir, true), None);
-            assert!(db.exists());
+        let unreadable = fs::read(&db).is_err();
+        for thorough in [false, true] {
+            assert_eq!(
+                set_aside_damaged(&dir, thorough),
+                None,
+                "unreadable={unreadable}, thorough={thorough}"
+            );
         }
+        assert!(db.exists());
+        assert!(damaged_copies(&dir).is_empty());
     }
 
     #[test]

@@ -603,6 +603,54 @@ mod query_tests {
     }
 
     #[test]
+    fn test_filter_keyvals_numbers() {
+        // Numbers in a query are floats, while watchers usually store integers
+        let ds = setup_datastore_with_bucket();
+        let events: Vec<Event> = serde_json::from_str(
+            r#"[
+                {"timestamp": "2026-01-01T10:00:00Z", "duration": 1, "data": {"a": 1}},
+                {"timestamp": "2026-01-01T10:00:01Z", "duration": 1, "data": {"a": 2.0}},
+                {"timestamp": "2026-01-01T10:00:02Z", "duration": 1, "data": {"a": 2.5}},
+                {"timestamp": "2026-01-01T10:00:03Z", "duration": 1, "data": {"a": [1, 2]}},
+                {"timestamp": "2026-01-01T10:00:04Z", "duration": 1, "data": {"a": 3}},
+                {"timestamp": "2026-01-01T10:00:05Z", "duration": 1, "data": {"a": 9007199254740992}},
+                {"timestamp": "2026-01-01T10:00:06Z", "duration": 1, "data": {"a": 9007199254740993}}
+            ]"#,
+        )
+        .unwrap();
+        ds.insert_events(BUCKET_ID, &events).unwrap();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        let values = |function: &str| {
+            let code = format!(
+                r#"events = sort_by_timestamp(query_bucket("{BUCKET_ID}"));
+                return {function}(events, "a", [1, 2, 2.5, [1, 2], 9007199254740992]);"#
+            );
+            let result = aw_query::query(&code, &interval, &ds).unwrap();
+            let events: Vec<Event> = Vec::try_from(&result).unwrap();
+            events
+                .into_iter()
+                .map(|e| e.data["a"].clone())
+                .collect::<Vec<_>>()
+        };
+        // 2^53 + 1 rounds to 2^53 as a float, so it must not match the 2^53 query value
+        assert_eq!(
+            values("filter_keyvals"),
+            [
+                json!(1),
+                json!(2.0),
+                json!(2.5),
+                json!([1, 2]),
+                json!(9007199254740992_u64)
+            ]
+        );
+        assert_eq!(
+            values("exclude_keyvals"),
+            [json!(3), json!(9007199254740993_u64)]
+        );
+    }
+
+    #[test]
     fn test_categorize() {
         let ds = setup_datastore_populated();
         let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
@@ -746,6 +794,142 @@ mod query_tests {
         let event = events.first().unwrap();
         let tags = event.data.get("$tags").unwrap();
         assert_eq!(tags, &serde_json::json!(vec!["title-match"]));
+    }
+
+    #[test]
+    fn test_tag_fields_map() {
+        // Option B for ActivityWatch/aw-webui#939: per-field patterns on the
+        // existing `regex` rule, ANDed. mstsc and winbox show the same host in
+        // their titles, so only app AND title distinguish them.
+        let ds = setup_datastore_with_bucket();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        let event = |app: &str, title: &str| Event {
+            id: None,
+            timestamp: chrono::Utc::now(),
+            duration: Duration::seconds(1),
+            data: json_map! { "app": json!(app), "title": json!(title) },
+        };
+        ds.insert_events(
+            BUCKET_ID,
+            &[
+                event("mstsc.exe", "office.example.com - Remote Desktop"),
+                event("winbox64.exe", "admin@office.example.com"),
+                event("firefox", "office.example.com"),
+            ],
+        )
+        .unwrap();
+
+        let code = format!(
+            r#"
+            events = query_bucket("{}");
+            events = tag(events, [["rdp", {{ "type": "regex", "fields": {{ "app": "mstsc.exe", "title": "office.example" }} }}], ["winbox", {{ "type": "regex", "fields": {{ "app": "winbox", "title": "office.example" }} }}]]);
+            return  events;"#,
+            BUCKET_ID
+        );
+        let result: DataType = aw_query::query(&code, &interval, &ds).unwrap();
+        let events: Vec<Event> = Vec::try_from(&result).unwrap();
+        assert_eq!(events.len(), 3);
+
+        // `query_bucket` returns events newest-first, so key by app instead of
+        // relying on insertion order.
+        let tags_by_app: std::collections::HashMap<String, serde_json::Value> = events
+            .iter()
+            .map(|e| {
+                (
+                    e.data.get("app").unwrap().as_str().unwrap().to_string(),
+                    e.data.get("$tags").cloned().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(tags_by_app["mstsc.exe"], serde_json::json!(vec!["rdp"]));
+        assert_eq!(
+            tags_by_app["winbox64.exe"],
+            serde_json::json!(vec!["winbox"])
+        );
+        assert_eq!(
+            tags_by_app["firefox"],
+            serde_json::json!(Vec::<String>::new())
+        );
+
+        // Empty `regex`/`select_keys` count as unset, so a config that serializes
+        // them next to `fields` still parses. A server that predates the field
+        // map reads an empty `regex` alone as no match, but an empty
+        // `select_keys` list is a compile error there, so editors should omit
+        // both members rather than send them empty.
+        let code = format!(
+            r#"
+            events = query_bucket("{}");
+            events = tag(events, [["rdp", {{ "type": "regex", "regex": "", "select_keys": [], "fields": {{ "app": "mstsc" }} }}]]);
+            return  events;"#,
+            BUCKET_ID
+        );
+        let result: DataType = aw_query::query(&code, &interval, &ds).unwrap();
+        let events: Vec<Event> = Vec::try_from(&result).unwrap();
+        let rdp_tags: Vec<_> = events
+            .iter()
+            .filter(|e| e.data.get("app").unwrap().as_str() == Some("mstsc.exe"))
+            .map(|e| e.data.get("$tags").cloned().unwrap())
+            .collect();
+        assert_eq!(rdp_tags, vec![serde_json::json!(vec!["rdp"])]);
+    }
+
+    #[test]
+    fn test_rule_parsing_fields_map() {
+        let ds = setup_datastore_populated();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        // A fields rule may not smuggle in a single pattern: older servers read
+        // only `regex`, so silently ignoring it would change what the rule means.
+        for member in [r#""regex": "value""#, r#""select_keys": ["app"]"#] {
+            let code = format!(
+                r#"
+                events = [];
+                events = tag(events, [["t", {{ "type": "regex", {member}, "fields": {{ "app": "value" }} }}]]);
+                return  events;"#
+            );
+            let res = aw_query::query(&code, &interval, &ds);
+            assert_err_type!(res, QueryError::InvalidFunctionParameters(_));
+        }
+
+        // Malformed or empty field maps are rejected rather than matching all.
+        for fields in [
+            r#""fields": []"#,
+            r#""fields": {}"#,
+            r#""fields": { "app": 5 }"#,
+            r#""fields": { "app": "" }"#,
+        ] {
+            let code = format!(
+                r#"
+                events = [];
+                events = tag(events, [["t", {{ "type": "regex", {fields} }}]]);
+                return  events;"#
+            );
+            let res = aw_query::query(&code, &interval, &ds);
+            assert_err_type!(res, QueryError::InvalidFunctionParameters(_));
+        }
+
+        // An uncompilable per-field pattern is reported as a regex error.
+        let code = r#"
+            events = [];
+            events = tag(events, [["t", { "type": "regex", "fields": { "app": "!#¤%&/(=" } }]]);
+            return  events;"#;
+        let res = aw_query::query(code, &interval, &ds);
+        assert_err_type!(res, QueryError::RegexCompileError(_));
+
+        // The error names the field whose pattern is broken, not only the
+        // compile position, so one bad rule in a large set can be found.
+        let code = r#"
+            events = [];
+            events = tag(events, [["t", { "type": "regex", "fields": { "app": "mstsc", "title": "(" } }]]);
+            return  events;"#;
+        match aw_query::query(code, &interval, &ds) {
+            Err(QueryError::RegexCompileError(msg)) => {
+                assert!(msg.contains("'title'"), "field missing from: {msg}");
+                assert!(!msg.contains("'app'"), "wrong field named in: {msg}");
+            }
+            other => panic!("expected RegexCompileError, got {other:?}"),
+        }
     }
 
     #[test]
@@ -967,6 +1151,100 @@ mod query_tests {
         let code = String::from(r#"return "a"+"b";"#);
         let res = aw_query::query(&code, &interval, &ds).unwrap();
         assert_eq!(res, DataType::String("ab".to_string()));
+    }
+
+    #[test]
+    fn test_type_errors_do_not_dump_values() {
+        let ds = setup_datastore_with_bucket();
+        let title = "x".repeat(1000);
+        let events: Vec<Event> = (0..50)
+            .map(|i| Event {
+                id: None,
+                timestamp: chrono::Utc::now() - Duration::minutes(i),
+                duration: Duration::seconds(1),
+                data: json_map! {"title": json!(title)},
+            })
+            .collect();
+        ds.insert_events(BUCKET_ID, &events).unwrap();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+
+        let cases = [
+            (
+                "return find_bucket(e);",
+                r#"InvalidFunctionParameters("Expected function parameter of type String, list contains List of 50 items")"#,
+            ),
+            (
+                "return sum_durations([e]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type List of Events, list contains List of 50 items")"#,
+            ),
+            (
+                "return sum_durations(1);",
+                r#"InvalidFunctionParameters("Expected function parameter of type List, got Number")"#,
+            ),
+            (
+                "return merge_events_by_keys([e], [\"title\"]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type List of Events, list contains List of 50 items")"#,
+            ),
+            (
+                "return contains(1, \"a\");",
+                r#"InvalidFunctionParameters("function contains got first argument Number, expected type List or Dict")"#,
+            ),
+            (
+                "return contains({\"a\": e}, e);",
+                r#"InvalidFunctionParameters("function contains got second argument List of 50 items, expected type String")"#,
+            ),
+            (
+                "return e == 1;",
+                r#"InvalidType("Cannot compare values of different types List of 50 items and Number")"#,
+            ),
+            (
+                "if e { RETURN = 1; }",
+                r#"InvalidType("if condition must be a boolean, got List of 50 items")"#,
+            ),
+            (
+                "if False { RETURN = 1; } elif {\"a\": e} { RETURN = 2; }",
+                r#"InvalidType("if condition must be a boolean, got Dict of 1 entry")"#,
+            ),
+            (
+                "if 1 { RETURN = 1; }",
+                r#"InvalidType("if condition must be a boolean, got Number")"#,
+            ),
+            (
+                "return tag(e, [[\"a\"]]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (tag, rule) tuples, got List of 1 item")"#,
+            ),
+            (
+                "return tag(e, [\"a\"]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (tag, rule) tuples, got String")"#,
+            ),
+            (
+                "return tag(e, [[\"a\", e]]);",
+                r#"InvalidFunctionParameters("Expected rule dict, got List of 50 items")"#,
+            ),
+            (
+                "return categorize(e, [[[\"a\"]]]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (category, rule) tuples, got List of 1 item")"#,
+            ),
+            (
+                "return categorize(e, [\"a\"]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type list of (category, rule) tuples, got String")"#,
+            ),
+            (
+                "return categorize(e, [[e, {\"type\": \"none\"}]]);",
+                r#"InvalidFunctionParameters("Expected function parameter of type String, list contains Event")"#,
+            ),
+            (
+                "return limit_events(e, e);",
+                r#"InvalidFunctionParameters("Expected function parameter of type Number, got List of 50 items")"#,
+            ),
+        ];
+        for (body, expected) in cases {
+            let code = format!(r#"e = query_bucket("{BUCKET_ID}"); {body}"#);
+            match aw_query::query(&code, &interval, &ds) {
+                Ok(ok) => panic!("Expected an error for {body}, got {ok:?}"),
+                Err(e) => assert_eq!(format!("{e:?}"), expected, "for {body}"),
+            }
+        }
     }
 
     #[test]

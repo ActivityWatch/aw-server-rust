@@ -1,4 +1,5 @@
-use std::cmp::max;
+use std::cmp::{max, Reverse};
+use std::collections::{BTreeSet, BinaryHeap};
 
 use aw_models::Event;
 use chrono::{DateTime, Duration, Utc};
@@ -30,72 +31,114 @@ pub fn filter_period_intersect(events: Vec<Event>, filter_events: Vec<Event>) ->
     // Negative-duration events (invalid imports, clock jumps) are discarded on both sides, like in
     // `flood`: an interval that ends before it starts has no time to keep, and passing one through
     // would make later duration sums lose time.
+    if events.is_empty() || filter_events.is_empty() {
+        return Vec::new();
+    }
+
     let mut events = sort_by_timestamp(events);
-    let mut filter_events = sort_by_timestamp(filter_events);
     events.retain(|e| e.duration >= Duration::zero());
-    filter_events.retain(|e| e.duration >= Duration::zero());
+    if events.is_empty() {
+        return Vec::new();
+    }
 
-    let mut filtered_events = Vec::new();
-    let mut i = 0;
-    let mut j = 0;
-    // First filter event that can still intersect events[i] or a later event. Events may overlap,
-    // so a later event can start within a filter event that an earlier, longer event has already
-    // been walked past: each event starts scanning the filter events from here instead of from j.
-    let mut window_start = 0;
-    // Start of the part of events[i] that has not been emitted yet, so that overlapping filter
-    // events don't emit the same time twice.
-    let mut emitted_until: Option<DateTime<Utc>> = None;
-    while i < events.len() && window_start < filter_events.len() {
-        if j == filter_events.len() {
-            // No filter event left for this event, but the next one can start earlier in them
-            i += 1;
-            j = window_start;
-            emitted_until = None;
-            continue;
+    let mut filters: Vec<(DateTime<Utc>, DateTime<Utc>)> = filter_events
+        .into_iter()
+        .filter(|e| e.duration >= Duration::zero())
+        .map(|e| (e.timestamp, e.calculate_endtime()))
+        .collect();
+    if filters.is_empty() {
+        return Vec::new();
+    }
+    // Stable sort preserves the relative order of equal-start filter events (e.g. a zero-duration
+    // filter event followed by a longer one starting at the same timestamp).
+    filters.sort_by_key(|&(start, _)| start);
+
+    let mut filtered_events = Vec::with_capacity(events.len());
+    let mut is_sorted = true;
+    let push_event = |out: &mut Vec<Event>, is_sorted: &mut bool, e: Event| {
+        if *is_sorted {
+            if let Some(prev) = out.last() {
+                if e.timestamp < prev.timestamp {
+                    *is_sorted = false;
+                }
+            }
         }
-        let event = &events[i];
-        let filter = &filter_events[j];
-        let e_start = match emitted_until {
-            Some(t) => max(t, event.timestamp),
-            None => event.timestamp,
-        };
-        let e_end = event.calculate_endtime();
-        let (f_start, f_end) = (filter.timestamp, filter.calculate_endtime());
+        out.push(e);
+    };
 
-        match intersection(e_start, e_end, f_start, f_end) {
-            Some((start, end)) => {
-                let mut e = event.clone();
-                e.timestamp = start;
-                e.duration = end - start;
-                filtered_events.push(e);
-                if e_end <= f_end {
-                    i += 1;
-                    j = window_start;
-                    emitted_until = None;
-                } else {
-                    j += 1;
+    // Filter events, in start order, that have started by the end of an event seen so far and
+    // have not ended before the latest event start. Events are sorted by start, so a filter event
+    // that ends before one event starts can't intersect any later event and is dropped for good.
+    // Events may overlap, so a later event can start within a filter event that an earlier,
+    // longer event has already been walked past: it scans `live`, not just the filters after it.
+    // Pruning the whole set (rather than advancing a start index) keeps one long filter event
+    // from pinning every short filter event behind it (#959). Ended filter events are found
+    // through `ends`, a min-heap on end time, so each event pays only for the filter events it
+    // actually visits plus those that just ended, not for every live one.
+    let mut live: BTreeSet<usize> = BTreeSet::new();
+    let mut ends: BinaryHeap<Reverse<(DateTime<Utc>, usize)>> = BinaryHeap::new();
+    let mut next_filter = 0;
+    'events: for mut event in events {
+        let e_orig_start = event.timestamp;
+        let e_end = event.calculate_endtime();
+        while next_filter < filters.len() && filters[next_filter].0 <= e_end {
+            live.insert(next_filter);
+            ends.push(Reverse((filters[next_filter].1, next_filter)));
+            next_filter += 1;
+        }
+        while let Some(&Reverse((f_end, k))) = ends.peek() {
+            if f_end >= e_orig_start {
+                break;
+            }
+            ends.pop();
+            live.remove(&k);
+        }
+        // Start of the part of the event that has not been emitted yet, so that overlapping
+        // filter events don't emit the same time twice.
+        let mut emitted_until: Option<DateTime<Utc>> = None;
+        // Defer emitting the last matched part so we can move `event` into it instead of cloning.
+        let mut pending: Option<(DateTime<Utc>, Duration)> = None;
+        for &k in &live {
+            let (f_start, f_end) = filters[k];
+            let e_start = match emitted_until {
+                Some(t) => max(t, e_orig_start),
+                None => e_orig_start,
+            };
+            match intersection(e_start, e_end, f_start, f_end) {
+                Some((start, end)) => {
+                    if let Some((p_start, p_dur)) = pending.take() {
+                        let mut e = event.clone();
+                        e.timestamp = p_start;
+                        e.duration = p_dur;
+                        push_event(&mut filtered_events, &mut is_sorted, e);
+                    }
+                    if e_end <= f_end {
+                        event.timestamp = start;
+                        event.duration = end - start;
+                        push_event(&mut filtered_events, &mut is_sorted, event);
+                        continue 'events;
+                    }
+                    pending = Some((start, end - start));
                     emitted_until = Some(end);
                 }
+                // Event ended before filter event started, and so before every later one
+                None if e_end <= f_start => break,
+                // Event started after filter event ended
+                None => {}
             }
-            // Event ended before filter event started
-            None if e_end <= f_start => {
-                i += 1;
-                j = window_start;
-                emitted_until = None;
-            }
-            // Event started after filter event ended
-            None => {
-                // Events are sorted by start, so a filter event ending before this event starts
-                // can't intersect any later event either.
-                if j == window_start && f_end < event.timestamp {
-                    window_start += 1;
-                }
-                j += 1
-            }
+        }
+        if let Some((p_start, p_dur)) = pending {
+            event.timestamp = p_start;
+            event.duration = p_dur;
+            push_event(&mut filtered_events, &mut is_sorted, event);
         }
     }
     // Parts of overlapping events are emitted per event, so put them back in time order
-    sort_by_timestamp(filtered_events)
+    if is_sorted {
+        filtered_events
+    } else {
+        sort_by_timestamp(filtered_events)
+    }
 }
 
 /// Intersection of the intervals `a` and `b`, with the semantics of `Timeslot.intersection` from
@@ -460,5 +503,70 @@ mod tests {
         );
         assert_eq!(res, vec![ev(0, 2, "a"), ev(8, 1, "b")]);
         assert!(res.iter().all(|e| e.duration >= Duration::zero()));
+    }
+
+    #[test]
+    fn test_filter_period_intersect_long_filter_does_not_pin_short_ones() {
+        // ActivityWatch/aw-server-rust#959: one long filter event kept every short filter event
+        // behind it in the scan, so each event rescanned them all (quadratic). The short filter
+        // events end before any event starts; only the long one intersects.
+        let n = 40_000;
+        let mut filters = vec![ev(0, 1000, "")];
+        filters.extend((0..n).map(|_| ev(1, 0, "")));
+        let events: Vec<Event> = (0..n).map(|_| ev(999, 2, "x")).collect();
+        let started = std::time::Instant::now();
+        let res = filter_period_intersect(events, filters);
+        assert_eq!(res.len(), n as usize);
+        assert!(res.iter().all(|e| *e == ev(999, 1, "x")));
+        // Quadratic takes ~24 s in a release build at this size (minutes in debug); linear takes
+        // well under a second in release and a few in debug.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_filter_period_intersect_long_event_does_not_rescan_later_filters() {
+        // One event spanning everything admits every filter event at once; each short event after
+        // it must stop at the first live filter instead of walking the ones far ahead of it.
+        let n: i64 = 40_000;
+        let mut events = vec![ev(0, 4 * n, "long")];
+        events.extend((1..=n).map(|k| ev(k, 1, "short")));
+        let mut filters = vec![ev(0, n + 1, "")];
+        filters.extend((0..n).map(|k| ev(2 * n + 2 * k, 1, "")));
+        let started = std::time::Instant::now();
+        let res = filter_period_intersect(events, filters);
+        // The long event yields one part per filter event, each short event one part.
+        assert_eq!(res.len(), (1 + n + n) as usize);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_filter_period_intersect_move_and_multi_split_preserves_data() {
+        // Exercises every emission path:
+        // - 0 matches (dropped)
+        // - 1 match with e_end <= f_end (moved directly)
+        // - 1 match with e_end > f_end (moved via pending after loop)
+        // - 3 matches (first two cloned from pending, last moved)
+        // - overlapping event causing out-of-order emission (triggers final sort)
+        let res = filter_period_intersect(
+            vec![
+                ev(0, 2, "dropped"),
+                ev(5, 3, "single-inside"),
+                ev(9, 4, "single-overhang"),
+                ev(14, 20, "multi-split"),
+                ev(16, 1, "nested-inside-multi"),
+            ],
+            vec![ev(4, 6, ""), ev(15, 3, ""), ev(20, 4, ""), ev(28, 3, "")],
+        );
+        assert_eq!(
+            res,
+            vec![
+                ev(5, 3, "single-inside"),
+                ev(9, 1, "single-overhang"),
+                ev(15, 3, "multi-split"),
+                ev(16, 1, "nested-inside-multi"),
+                ev(20, 4, "multi-split"),
+                ev(28, 3, "multi-split"),
+            ]
+        );
     }
 }

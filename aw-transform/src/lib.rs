@@ -28,7 +28,7 @@ mod flood;
 pub use flood::flood;
 
 mod merge;
-pub use merge::merge_events_by_keys;
+pub use merge::{merge_cow_events_by_keys, merge_events_by_keys};
 
 mod merge_subwatcher_fields;
 pub use merge_subwatcher_fields::merge_subwatcher_fields;
@@ -47,7 +47,7 @@ mod filter_period;
 pub use filter_period::filter_period_intersect;
 
 mod split_url;
-pub use split_url::split_url_event;
+pub use split_url::{split_url_event, split_url_events};
 
 mod period_union;
 pub use period_union::period_union;

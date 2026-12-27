@@ -139,6 +139,8 @@ impl QueryParams {
 
 /// Helper function to serialize classes in the format expected by the categorize function
 /// This version builds the query string directly without JSON serialization to avoid double-escaping
+/// of backslashes. Both query parsers (aw-query and aw-server-python's query2) unescape only `\"`
+/// in string literals, so double quotes are the one character that still needs escaping.
 fn serialize_classes(classes: &[ClassRule]) -> String {
     let mut parts = Vec::new();
 
@@ -148,7 +150,7 @@ fn serialize_classes(classes: &[ClassRule]) -> String {
             "[{}]",
             category_id
                 .iter()
-                .map(|s| format!("\"{}\"", s))
+                .map(|s| format!("\"{}\"", escape_doublequote(s)))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -157,9 +159,27 @@ fn serialize_classes(classes: &[ClassRule]) -> String {
         let mut spec_parts = Vec::new();
         spec_parts.push(format!("\"type\": \"{}\"", category_spec.spec_type));
 
-        // Only include regex for non-"none" types, and use raw pattern without escaping
-        if category_spec.spec_type != "none" {
-            spec_parts.push(format!("\"regex\": \"{}\"", category_spec.regex));
+        // Only include patterns for non-"none" types; escape only double quotes (see above)
+        if let (true, Some(fields)) = (category_spec.spec_type != "none", &category_spec.fields) {
+            let patterns: Vec<String> = fields
+                .iter()
+                .map(|(field, pattern)| {
+                    format!(
+                        "\"{}\": \"{}\"",
+                        escape_doublequote(field),
+                        escape_doublequote(pattern)
+                    )
+                })
+                .collect();
+            // The empty regex is for servers that don't know `fields`: they match
+            // nothing for it, and fail the whole query if it is missing.
+            spec_parts.push("\"regex\": \"\"".to_string());
+            spec_parts.push(format!("\"fields\": {{{}}}", patterns.join(", ")));
+        } else if category_spec.spec_type != "none" {
+            spec_parts.push(format!(
+                "\"regex\": \"{}\"",
+                escape_doublequote(&category_spec.regex)
+            ));
         }
 
         // Always include ignore_case field
@@ -401,6 +421,73 @@ mod tests {
         assert_eq!(escape_doublequote("plain"), "plain");
     }
 
+    /// A category name or regex containing `"` must not break the generated query: both
+    /// aw-query and aw-server-python's query2 reject an unescaped quote in a string literal.
+    #[test]
+    fn test_canonical_events_with_quotes_in_classes() {
+        use aw_datastore::Datastore;
+        use aw_models::{Bucket, BucketMetadata, Event, TimeInterval};
+        use chrono::{Duration, TimeZone, Utc};
+        use serde_json::{json, Map, Value};
+
+        let ds = Datastore::new_in_memory(false);
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+        for (id, data) in [
+            (
+                "aw-watcher-window_h",
+                json!({"app": "x", "title": "say \"hi\""}),
+            ),
+            ("aw-watcher-afk_h", json!({"status": "not-afk"})),
+        ] {
+            ds.create_bucket(&Bucket {
+                bid: None,
+                id: id.to_string(),
+                _type: "t".to_string(),
+                client: "t".to_string(),
+                hostname: "h".to_string(),
+                created: Some(start),
+                data: Map::new(),
+                metadata: BucketMetadata::default(),
+                events: None,
+                last_updated: None,
+            })
+            .unwrap();
+            let data: Map<String, Value> = serde_json::from_value(data).unwrap();
+            ds.insert_events(id, &[Event::new(start, Duration::seconds(60), data)])
+                .unwrap();
+        }
+
+        let params = QueryParams::Desktop(DesktopQueryParams {
+            base: QueryParamsBase {
+                bid_browsers: vec![],
+                classes: vec![(
+                    vec!["Quotes \"q\"".to_string()],
+                    crate::classes::CategorySpec {
+                        spec_type: "regex".to_string(),
+                        regex: r#"say "hi""#.to_string(),
+                        ignore_case: false,
+                        fields: None,
+                    },
+                )],
+                filter_classes: vec![],
+                filter_afk: true,
+                include_audible: true,
+            },
+            bid_window: "aw-watcher-window_h".to_string(),
+            bid_afk: "aw-watcher-afk_h".to_string(),
+            always_active_pattern: None,
+        });
+        let query = format!("{}\nRETURN = events;", params.canonical_events());
+        let ti = TimeInterval::new(start, start + Duration::hours(1));
+        let result = aw_query::query(&query, &ti, &ds).expect("query with quotes should run");
+        let result = serde_json::to_value(result).unwrap();
+        assert_eq!(
+            result[0]["data"]["$category"],
+            json!(["Quotes \"q\""]),
+            "{result}"
+        );
+    }
+
     #[test]
     fn test_pretty_query() {
         let query = "\n    events = query_bucket(\"x\");  \n\n\t RETURN = events;\n   \n";
@@ -449,6 +536,7 @@ mod tests {
                     spec_type: "regex".to_string(),
                     regex: "Google Docs".to_string(),
                     ignore_case: false,
+                    fields: None,
                 },
             ),
             (
@@ -457,6 +545,7 @@ mod tests {
                     spec_type: "regex".to_string(),
                     regex: "GitHub|vim".to_string(),
                     ignore_case: true,
+                    fields: None,
                 },
             ),
         ];
@@ -471,6 +560,19 @@ mod tests {
         assert!(serialized.contains("\"type\": \"regex\""));
         assert!(serialized.contains("\"ignore_case\": false"));
         assert!(serialized.contains("\"ignore_case\": true"));
+    }
+
+    #[test]
+    fn test_classes_serialization_with_fields() {
+        // A pattern per field, and no regex of its own.
+        let classes = crate::classes::classes_from_settings_json(&serde_json::json!([{
+            "name": ["Remote"],
+            "rule": {"type": "regex", "fields": {"app": "mstsc\\.exe", "title": "say \"hi\""}}
+        }]));
+        assert_eq!(
+            serialize_classes(&classes),
+            r#"[[["Remote"], {"type": "regex", "regex": "", "fields": {"app": "mstsc\.exe", "title": "say \"hi\""}, "ignore_case": false}]]"#
+        );
     }
 
     #[test]
@@ -504,6 +606,7 @@ mod tests {
                 spec_type: "regex".to_string(),
                 regex: "test".to_string(),
                 ignore_case: false,
+                fields: None,
             },
         )];
 

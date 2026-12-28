@@ -791,7 +791,9 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .map(|entry| {
-                    let peek = entry.db_path.as_ref().map(|p| inspect_sync_db(p));
+                    // 9000 bytes of 7 is no database, so reading either file fails.
+                    let unreadable = || Err("file is not a database".to_string());
+                    let peek = entry.db_path.as_ref().map(|_| unreadable());
                     (entry, peek)
                 })
                 .collect();

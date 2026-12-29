@@ -51,6 +51,19 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
         _ => path.to_string(),
     };
     let path = target.as_str();
+    // Two servers started at once would replace each other's files. The second
+    // would stop anyway, because the port is taken.
+    let lock_path = format!("{path}.salvage-lock");
+    let lock = fs::File::create(&lock_path).map_err(|e| format!("could not create a lock: {e}"))?;
+    if let Err(fs::TryLockError::WouldBlock) = lock.try_lock() {
+        return Err("another process is saving its events right now".to_string());
+    }
+    let result = salvage_locked(path);
+    let _ = remove(&lock_path);
+    result
+}
+
+fn salvage_locked(path: &str) -> Result<Salvaged, String> {
     let now = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let copy = format!("{path}.corrupt-{now}");
     let new = format!("{path}.salvaging");
@@ -393,7 +406,11 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
                         let Ok((id, bucket, start, end, data)) = event_row(row) else {
                             continue;
                         };
-                        if !buckets.contains(&bucket) {
+                        // An event with unreadable data is never shown, so it
+                        // counts as lost.
+                        if !buckets.contains(&bucket)
+                            || serde_json::from_str::<serde_json::Map<_, _>>(&data).is_err()
+                        {
                             continue;
                         }
                         saved += insert

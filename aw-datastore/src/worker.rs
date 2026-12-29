@@ -2543,6 +2543,34 @@ mod integrity_tests {
     }
 
     #[test]
+    fn event_with_damaged_data_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let mut file = std::fs::read(&path).unwrap();
+        let data = format!("{{\"title\":\"window {:0>100}", 2500);
+        let at = file.windows(data.len()).position(|w| w == data.as_bytes());
+        file[at.unwrap()] = b'x';
+        std::fs::write(&path, file).unwrap();
+        assert_eq!(salvage(&path).unwrap().events, 4999);
+        let ds = Datastore::new(path, false);
+        assert_eq!(ds.get_events("b", None, None, None).unwrap().len(), 4999);
+        ds.close();
+    }
+
+    #[test]
+    fn only_one_process_salvages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let lock = std::fs::File::create(format!("{path}.salvage-lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(salvage(&path).err().unwrap().contains("another process"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        drop(lock);
+        assert_eq!(salvage(&path).unwrap().events, 5000);
+        assert!(!std::fs::exists(format!("{path}.salvage-lock")).unwrap());
+    }
+
+    #[test]
     fn recording_goes_on_after_a_very_high_number() {
         for damaged in [false, true] {
             let dir = tempfile::tempdir().unwrap();

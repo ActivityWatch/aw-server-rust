@@ -59,16 +59,17 @@ pub mod android {
     // giving two workers with separate SQLite connections and heartbeat caches.
     static DATASTORE: OnceLock<Datastore> = OnceLock::new();
 
+    fn db_path_str() -> String {
+        dirs::db_path("default")
+            .expect("Failed to get db path")
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
     fn openDatastore() -> Datastore {
         DATASTORE
-            .get_or_init(|| {
-                let db_dir = dirs::db_path("default")
-                    .expect("Failed to get db path")
-                    .to_str()
-                    .unwrap()
-                    .to_string();
-                Datastore::new(db_dir, false)
-            })
+            .get_or_init(|| Datastore::new(db_path_str(), false))
             .clone()
     }
 
@@ -211,7 +212,11 @@ pub mod android {
             device_id::get_device_id(),
         );
         info!("Using server_state:: device_id: {}", server_state.device_id);
+        // Attach the shared QUERY_CACHE before attach_reader() so
+        // register_reader() applies to the cache JNI writes invalidate.
         server_state.query_cache = Arc::clone(query_cache());
+        server_state.attach_reader(&db_path_str());
+        let reader_handle = server_state.reader.clone();
 
         let mut server_config = crate::config::create_config("default", None);
         server_config.port = port;
@@ -222,6 +227,9 @@ pub mod android {
         let _ = endpoints::build_rocket(server_state, server_config)
             .launch()
             .await;
+        if let Some(reader) = &reader_handle {
+            reader.close();
+        }
     }
 
     static INIT: Once = Once::new();
@@ -628,11 +636,14 @@ pub mod android {
                 },
                 bid_android,
             };
+            // Android callers (CategoryTimeWidgetUpdater, NotifyWorker) only read
+            // `cat_events`; omit raw `events` to avoid serializing and copying
+            // thousands of unused events across JNI on every refresh.
             let query_code = format!(
                 r#"{}
     duration = sum_durations(events);
     cat_events = sort_by_duration(merge_events_by_keys(events, ["$category"]));
-    RETURN = {{"events": events, "duration": duration, "cat_events": cat_events}};"#,
+    RETURN = {{"duration": duration, "cat_events": cat_events}};"#,
                 build_android_canonical_events(&params)
             );
 

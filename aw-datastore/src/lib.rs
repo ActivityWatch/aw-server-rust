@@ -25,6 +25,7 @@ mod legacy_settings;
 mod privacy_filter;
 pub mod recovery;
 mod request_channel;
+mod salvage;
 mod worker;
 
 pub use self::datastore::validate_event_times;

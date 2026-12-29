@@ -1,0 +1,306 @@
+//! Save what can be read of a database that is too damaged to start with.
+//!
+//! A forced power-off can cut off the end of the file. SQLite then refuses to
+//! read any of it, so the server could not start although nearly all events are
+//! still there (ActivityWatch/activitywatch#1412). Damaged indexes are repaired
+//! without loss by [`crate::index_repair`]; this is for when that is not enough.
+//!
+//! Buckets and settings must be complete: events without their bucket can't be
+//! shown, and without its settings the server would record what the privacy
+//! filters are there to keep out. If they are not, the file stays as it was.
+use std::collections::HashSet;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, Row};
+
+use crate::datastore::{DatastoreInstance, MIN_READ_COMPAT_DB_VERSION};
+
+pub(crate) struct Salvaged {
+    /// Where the damaged file was kept.
+    pub copy: PathBuf,
+    pub events: usize,
+    /// Events that could not be read, if an index still knows how many there were.
+    pub lost: Option<usize>,
+}
+
+/// Whether SQLite calls the file at `path` damaged before it reads any table.
+pub(crate) fn is_unreadable(path: &str) -> bool {
+    let read = || -> rusqlite::Result<i64> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+    };
+    read().is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt))
+}
+
+/// Replace the database at `path` with a new one that has everything readable.
+///
+/// No connection to it may be open. The damaged file is kept beside it.
+pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
+    // Replace the file a link points to, not the link.
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)
+            .map_err(|e| format!("could not follow the link: {e}"))?
+            .to_str()
+            .ok_or("the path is not valid UTF-8")?
+            .to_string(),
+        _ => path.to_string(),
+    };
+    let path = target.as_str();
+    let now = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+    let copy = format!("{path}.corrupt-{now}");
+    let new = format!("{path}.salvaged");
+    let read = remove(&new)
+        .and_then(|()| copy_file(path, &copy))
+        .and_then(|()| match Path::new(&wal(path)).exists() {
+            true => copy_file(&wal(path), &wal(&copy)),
+            false => Ok(()),
+        })
+        .and_then(|()| pad(&copy))
+        .and_then(|()| read_into(&copy, &new))
+        .and_then(|counts| {
+            // The history is private; keep it as private as it was.
+            fs::metadata(path)
+                .and_then(|meta| fs::set_permissions(&new, meta.permissions()))
+                .map_err(|e| format!("could not set the permissions: {e}"))?;
+            Ok(counts)
+        });
+    let _ = remove(&format!("{copy}-shm"));
+    // Opening the copy makes an empty one if there was none.
+    if fs::metadata(wal(&copy)).is_ok_and(|meta| meta.len() == 0) {
+        let _ = remove(&wal(&copy));
+    }
+    let (events, lost) = match read {
+        Ok(counts) => counts,
+        Err(e) => {
+            // Nothing has changed, so don't leave another copy on every start.
+            for file in [&new, &format!("{new}-journal"), &copy, &wal(&copy)] {
+                let _ = remove(file);
+            }
+            return Err(e);
+        }
+    };
+    // The WAL goes first, because SQLite would apply it to the new file. From
+    // here on the copy is the only complete original, and stays.
+    remove(&wal(path))?;
+    remove(&format!("{path}-shm"))?;
+    if let Err(e) = fs::rename(&new, path) {
+        // Its events are needed again on the next start.
+        if Path::new(&wal(&copy)).exists() {
+            copy_file(&wal(&copy), &wal(path))?;
+        }
+        return Err(format!("could not replace the file: {e}"));
+    }
+    Ok(Salvaged {
+        copy: PathBuf::from(copy),
+        events,
+        lost,
+    })
+}
+
+fn wal(path: &str) -> String {
+    format!("{path}-wal")
+}
+
+fn remove(path: &str) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("could not remove {path}: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn copy_file(from: &str, to: &str) -> Result<(), String> {
+    fs::copy(from, to)
+        .and_then(|_| fs::OpenOptions::new().write(true).open(to)?.sync_all())
+        .map_err(|e| format!("could not copy the damaged file: {e}"))
+}
+
+/// SQLite refuses a file shorter than its header says. Fill the missing end
+/// with empty pages, which are then the only ones it can't read.
+fn pad(path: &str) -> Result<(), String> {
+    let pad = || -> std::io::Result<()> {
+        let mut header = [0u8; 32];
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        file.read_exact(&mut header)?;
+        let page_size = match u16::from_be_bytes([header[16], header[17]]) {
+            1 => 65536,
+            size => u64::from(size),
+        };
+        let pages = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
+        let expected = u64::from(pages) * page_size;
+        let actual = file.metadata()?.len();
+        // More than half missing: rather a damaged header than a short file.
+        if actual < expected && expected <= actual * 2 {
+            file.set_len(expected)?;
+            file.sync_all()?;
+        }
+        Ok(())
+    };
+    pad().map_err(|e| format!("could not prepare the copy: {e}"))
+}
+
+/// Returns the number of events saved, and of those lost if that is known.
+fn read_into(copy: &str, new: &str) -> Result<(usize, Option<usize>), String> {
+    let old = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    let version: i32 = old
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if version < MIN_READ_COMPAT_DB_VERSION {
+        return Err(format!("database version {version} is too old for this"));
+    }
+
+    let mut conn = Connection::open(new).map_err(|e| e.to_string())?;
+    DatastoreInstance::new(&conn, true).map_err(|e| format!("{e:?}"))?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    copy_whole_table(&old, &tx, "buckets")?;
+    copy_whole_table(&old, &tx, "key_value")?;
+    let events = copy_events(&old, &tx)?;
+    // An index has every event, also those whose own page is damaged.
+    let lost = old
+        .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+        .ok()
+        .and_then(|all: usize| all.checked_sub(events));
+    tx.commit().map_err(|e| e.to_string())?;
+
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if check != "ok" {
+        return Err(format!("the new file is damaged too: {check}"));
+    }
+    conn.close().map_err(|(_, e)| e.to_string())?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(new)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| e.to_string())?;
+    Ok((events, lost))
+}
+
+/// All rows or an error.
+fn copy_whole_table(old: &Connection, new: &Connection, table: &str) -> Result<(), String> {
+    let copy = || -> rusqlite::Result<()> {
+        let mut select = old.prepare(&format!("SELECT * FROM {table} NOT INDEXED"))?;
+        let columns = select.column_names().join(", ");
+        let count = select.column_count();
+        let marks = vec!["?"; count].join(", ");
+        let mut insert =
+            new.prepare(&format!("INSERT INTO {table} ({columns}) VALUES ({marks})"))?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let values = (0..count)
+                .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            insert.execute(rusqlite::params_from_iter(values))?;
+        }
+        Ok(())
+    };
+    copy().map_err(|e| format!("could not read all of '{table}': {e}"))
+}
+
+type EventRow = (i64, i64, i64, i64, String);
+
+fn event_row(row: &Row) -> rusqlite::Result<EventRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
+    let text = |e: rusqlite::Error| e.to_string();
+    let last_id: i64 = old
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
+            [],
+            |row| row.get(0),
+        )
+        .or_else(|e| match e {
+            // No event was ever stored.
+            rusqlite::Error::QueryReturnedNoRows => Ok(0),
+            e => Err(e),
+        })
+        .map_err(|e| format!("could not read the last event's number: {e}"))?;
+    let buckets = new
+        .prepare("SELECT id FROM buckets")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<HashSet<i64>>>()
+        })
+        .map_err(text)?;
+    let mut select = old
+        .prepare(
+            "SELECT id, bucketrow, starttime, endtime, data FROM events NOT INDEXED
+             WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
+        )
+        .map_err(text)?;
+    // Every lookup starts at the root of the table. Without it nothing is left.
+    let reachable = |id: i64, select: &mut rusqlite::Statement| {
+        select
+            .query(params![id, id])
+            .and_then(|mut rows| rows.next().map(|_| ()))
+            .is_ok()
+    };
+    if ![1, last_id / 2, last_id]
+        .into_iter()
+        .any(|id| reachable(id, &mut select))
+    {
+        return Err("could not read any events".to_string());
+    }
+    let mut insert = new
+        .prepare(
+            "INSERT INTO events (id, bucketrow, starttime, endtime, data)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .map_err(text)?;
+
+    let mut saved = 0;
+    // Read on until a damaged page, then halve what is left around it.
+    let mut ranges = vec![(1, last_id)];
+    while let Some((first, last)) = ranges.pop() {
+        let mut next = first;
+        let mut rows = select.query(params![first, last]).map_err(text)?;
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    let id: i64 = row.get(0).map_err(text)?;
+                    next = id + 1;
+                    // A damaged page can also give rows that make no sense.
+                    let Ok((id, bucket, start, end, data)) = event_row(row) else {
+                        continue;
+                    };
+                    if !buckets.contains(&bucket) || start > end {
+                        continue;
+                    }
+                    insert
+                        .execute(params![id, bucket, start, end, data])
+                        .map_err(text)?;
+                    saved += 1;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    if next < last {
+                        let middle = next + (last - next) / 2;
+                        ranges.push((middle + 1, last));
+                        ranges.push((next, middle));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // Numbers of lost events must not be used again.
+    new.execute(
+        "UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'events'",
+        [last_id],
+    )
+    .map_err(text)?;
+    Ok(saved)
+}

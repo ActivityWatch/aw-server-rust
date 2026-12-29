@@ -28,6 +28,7 @@ use crate::legacy_import::{
 };
 use crate::privacy_filter::PrivacyFilterEngine;
 use crate::request_channel;
+use crate::salvage::{is_unreadable, salvage};
 use crate::DatastoreError;
 use crate::DatastoreInstance;
 use crate::DatastoreMethod;
@@ -214,6 +215,62 @@ fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
             );
             false
         }
+    }
+}
+
+/// Save the readable events of a database the server can't start with.
+fn salvage_or_panic(path: &str) {
+    let start = std::time::Instant::now();
+    match salvage(path) {
+        Ok(saved) => {
+            let lost = match saved.lost {
+                Some(lost) => format!("{lost} could not be read"),
+                None => "the damaged part could not be read".to_string(),
+            };
+            error!(
+                "The database {path} was damaged. Saved {} events into a new file in {:.2?}; {lost}. \
+                 The damaged file was kept as {}.",
+                saved.events,
+                start.elapsed(),
+                saved.copy.display()
+            );
+        }
+        Err(e) => panic!(
+            "The database {path} is damaged and could not be saved: {e}. Back up the file, then \
+             recover it with `sqlite3 <db> .recover | sqlite3 <new db>` \
+             (https://sqlite.org/recovery.html) or restore a backup."
+        ),
+    }
+}
+
+/// Settings SQLite does not keep in the file, and the switch to WAL.
+fn configure(conn: &Connection, method: &DatastoreMethod, read_only: bool) {
+    // System SQLite may default to foreign keys off; match the bundled build
+    // explicitly before opening any transaction.
+    conn.pragma_update(None, "foreign_keys", true)
+        .expect("Failed to enable foreign key enforcement");
+
+    // Set busy timeout to handle concurrent access on systems with strict file locking (e.g., Windows)
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("Failed to set busy timeout");
+
+    // WAL / synchronous=FULL are writes. Skip them on a peer file: a pull
+    // must not create `-wal`/`-shm` in a directory this device does not
+    // own (ActivityWatch/aw-server-rust#693). In-memory databases ignore
+    // the request (journal_mode stays "memory").
+    if !read_only {
+        let journal_mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .expect("Failed to query journal_mode");
+        if !matches!(method, DatastoreMethod::Memory()) && journal_mode != "wal" {
+            warn!("Failed to enable WAL (journal_mode={journal_mode}), continuing without it");
+        }
+        conn.pragma_update(None, "synchronous", "FULL")
+            .expect("Failed to set synchronous=FULL");
+        // Overwrite deleted events. SQLite only marks their space as free
+        // otherwise, and the text stays readable in the file.
+        conn.pragma_update_and_check(None, "secure_delete", "ON", |_| Ok(()))
+            .expect("Failed to set secure_delete=ON");
     }
 }
 
@@ -613,6 +670,9 @@ impl DatastoreWorker {
                 Connection::open_in_memory().expect("Failed to create in-memory datastore")
             }
             DatastoreMethod::File(path) => {
+                if is_unreadable(path) {
+                    salvage_or_panic(path);
+                }
                 Connection::open(path).expect("Failed to create datastore")
             }
             DatastoreMethod::FileReadOnly(path) => {
@@ -648,40 +708,7 @@ impl DatastoreWorker {
             self.write_protected.store(true, Ordering::SeqCst);
         }
 
-        // System SQLite may default to foreign keys off; match the bundled build
-        // explicitly before opening any transaction.
-        conn.pragma_update(None, "foreign_keys", true)
-            .expect("Failed to enable foreign key enforcement");
-
-        // Set busy timeout to handle concurrent access on systems with strict file locking (e.g., Windows)
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .expect("Failed to set busy timeout");
-
-        // WAL / synchronous=FULL are writes. Skip them on a peer file: a pull
-        // must not create `-wal`/`-shm` in a directory this device does not
-        // own (ActivityWatch/aw-server-rust#693). In-memory databases ignore
-        // the request (journal_mode stays "memory").
-        if !read_only {
-            let journal_mode: String = conn
-                .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-                .expect("Failed to query journal_mode");
-            if !matches!(&method, DatastoreMethod::Memory()) && journal_mode != "wal" {
-                warn!("Failed to enable WAL (journal_mode={journal_mode}), continuing without it");
-            }
-            conn.pragma_update(None, "synchronous", "FULL")
-                .expect("Failed to set synchronous=FULL");
-            // Overwrite deleted events. SQLite only marks their space as free
-            // otherwise, and the text stays readable in the file.
-            conn.pragma_update_and_check(None, "secure_delete", "ON", |_| Ok(()))
-                .expect("Failed to set secure_delete=ON");
-        }
-
-        // After the WAL switch: that needs an exclusive lock a concurrent
-        // reader would hold up. Encrypted files would need the key; skipped.
-        let mut damaged = Arc::new(AtomicBool::new(false));
-        if let DatastoreMethod::File(path) = &method {
-            spawn_integrity_check(path.clone(), damaged.clone());
-        }
+        configure(&conn, &method, read_only);
 
         let mut ds = match (DatastoreInstance::new(&conn, !read_only), &method) {
             // Loading the buckets reads a whole index. If that is what is
@@ -690,13 +717,24 @@ impl DatastoreWorker {
                 if quick_check(path).is_ok_and(|problems| !problems.is_empty()) =>
             {
                 error!("Failed to load the buckets of {path}, which is damaged: {e:?}");
-                repair(&mut conn, path, &self.repairs);
-                // The check above may still be reading the old state.
-                damaged = Arc::default();
+                if !repair(&mut conn, path, &self.repairs) {
+                    drop(conn);
+                    salvage_or_panic(path);
+                    conn = Connection::open(path).expect("Failed to open the new datastore");
+                    configure(&conn, &method, read_only);
+                }
                 DatastoreInstance::new(&conn, true).unwrap()
             }
             (ds, _) => ds.unwrap(),
         };
+
+        // After the WAL switch: that needs an exclusive lock a concurrent
+        // reader would hold up. And after the repairs above, which it would
+        // hold up too. Encrypted files would need the key; skipped.
+        let damaged = Arc::new(AtomicBool::new(false));
+        if let DatastoreMethod::File(path) = &method {
+            spawn_integrity_check(path.clone(), damaged.clone());
+        }
 
         // A durable migration request survives a process dying between path
         // resolution and actual Python import (including embedded/Tauri startup).
@@ -2048,7 +2086,7 @@ mod sqlite_readonly_uri_tests {
 
 #[cfg(test)]
 mod integrity_tests {
-    use super::{quick_check, rebuild_indexes, Datastore};
+    use super::{is_unreadable, quick_check, rebuild_indexes, salvage, Datastore};
     use crate::index_repair::replace_indexes;
     use aw_models::Event;
     use rusqlite::Connection;
@@ -2142,6 +2180,7 @@ mod integrity_tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.to_str().unwrap().contains(".corrupt-"))
+            .filter(|path| !path.to_str().unwrap().ends_with("-wal"))
             .collect()
     }
 
@@ -2244,6 +2283,147 @@ mod integrity_tests {
 
         assert!(std::fs::read(&path).unwrap() == before);
         assert!(copies(&dir).is_empty());
+    }
+
+    /// A closed database with 5000 events of which some data is long enough to
+    /// fill many pages, and a setting.
+    fn full_db(dir: &tempfile::TempDir) -> String {
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        let bucket = serde_json::json!({
+            "id": "b", "type": "t", "client": "c", "hostname": "h"
+        });
+        ds.create_bucket(&serde_json::from_value(bucket).unwrap())
+            .unwrap();
+        ds.set_key_value("settings.test", "\"kept\"").unwrap();
+        let mut events = (0..5000).map(|i| event(i * 60)).collect::<Vec<_>>();
+        for (i, event) in events.iter_mut().enumerate() {
+            let title = format!("window {i:0>100}");
+            event.data.insert("title".into(), title.into());
+        }
+        ds.insert_events("b", &events).unwrap();
+        ds.close();
+        path
+    }
+
+    fn overwrite_page_with(path: &str, marker: &str) {
+        let file = std::fs::read(path).unwrap();
+        let marker = marker.as_bytes();
+        let at = file.windows(marker.len()).position(|w| w == marker);
+        overwrite_page(path, at.unwrap() as u64 / 4096 + 1);
+    }
+
+    /// After a power-off in the middle of a write the file can end too early,
+    /// and SQLite refuses to read any of it.
+    #[test]
+    fn cut_off_file_is_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        file.set_len(len - 3 * 4096 - 100).unwrap();
+        drop(file);
+        assert!(is_unreadable(&path));
+
+        let ds = Datastore::new(path.clone(), false);
+        let saved = ds.get_events("b", None, None, None).unwrap();
+        assert!((4800..=5000).contains(&saved.len()), "{}", saved.len());
+        assert_eq!(ds.get_key_value("settings.test").unwrap(), "\"kept\"");
+        // Goes on recording, without giving out a lost event's number again.
+        let new = ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+        assert!(new[0].id.unwrap() > 5000);
+        ds.close();
+        assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
+        assert_eq!(copies(&dir).len(), 1);
+
+        // The next start finds nothing to do.
+        let ds = Datastore::new(path, false);
+        let events = ds.get_events("b", None, None, None).unwrap();
+        assert_eq!(events.len(), saved.len() + 1);
+        ds.close();
+        assert_eq!(copies(&dir).len(), 1);
+    }
+
+    /// Rebuilding the indexes is not enough here, and without this one the
+    /// server can't load its buckets.
+    #[test]
+    fn damaged_index_and_events_are_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        overwrite_page_with(&path, &format!("window {:0>100}", 2500));
+        let conn = Connection::open(&path).unwrap();
+        let index = "SELECT rootpage FROM sqlite_master
+                     WHERE name = 'events_bucketrow_endtime_starttime_index'";
+        let page = conn.query_row(index, [], |row| row.get(0)).unwrap();
+        drop(conn);
+        overwrite_page(&path, page);
+
+        let ds = Datastore::new(path.clone(), false);
+        let saved = ds.get_events("b", None, None, None).unwrap().len();
+        assert!((4900..5000).contains(&saved), "{saved}");
+        ds.close();
+        assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
+        assert_eq!(copies(&dir).len(), 1);
+    }
+
+    /// Without the settings the privacy filters would be gone.
+    #[test]
+    fn nothing_changes_if_buckets_or_settings_are_lost() {
+        for table in ["buckets", "key_value"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = damaged_db(&dir, table);
+            let before = std::fs::read(&path).unwrap();
+            let error = salvage(&path).err().unwrap();
+            assert!(error.contains(table), "{error}");
+            assert!(std::fs::read(&path).unwrap() == before);
+            let files = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(files, 1, "{table}");
+        }
+    }
+
+    #[test]
+    fn salvage_keeps_events_that_are_only_in_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let ds = Datastore::new(path.clone(), false);
+        ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+        ds.force_commit().unwrap();
+        // As a power-off would leave it.
+        let crashed = dir.path().join("crashed.db").to_str().unwrap().to_string();
+        std::fs::copy(&path, &crashed).unwrap();
+        std::fs::copy(format!("{path}-wal"), format!("{crashed}-wal")).unwrap();
+        ds.close();
+        overwrite_page_with(&crashed, &format!("window {:0>100}", 2500));
+
+        let saved = salvage(&crashed).unwrap();
+        assert!((4900..5001).contains(&saved.events), "{}", saved.events);
+        assert!(!std::path::Path::new(&format!("{crashed}-wal")).exists());
+        let ds = Datastore::new(crashed, false);
+        let newest = ds.get_events("b", None, None, Some(1)).unwrap();
+        assert_eq!(newest[0].timestamp, event(5000 * 60).timestamp);
+        ds.close();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn salvage_keeps_links_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        let saved = salvage(link.to_str().unwrap()).unwrap();
+        assert_eq!((saved.events, saved.lost), (5000, Some(0)));
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        // The database, the link and the copy.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        for file in [std::path::Path::new(&path), &saved.copy] {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
     }
 
     #[test]

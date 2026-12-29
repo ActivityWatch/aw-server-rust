@@ -2691,11 +2691,13 @@ mod integrity_tests {
         let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
         // A file can't take the place of a folder.
         std::fs::create_dir(file("db")).unwrap();
+        // Different contents, to see that the WAL was removed and then put back.
         for name in ["db-wal", "copy-wal", "new"] {
-            std::fs::write(file(name), "events").unwrap();
+            std::fs::write(file(name), name).unwrap();
         }
         assert!(replace(&file("db"), &file("new"), &file("copy")).is_err());
-        assert_eq!(std::fs::read(file("db-wal")).unwrap(), b"events");
+        assert_eq!(std::fs::read(file("db-wal")).unwrap(), b"copy-wal");
+        assert!(!std::path::Path::new(&file("copy-wal")).exists());
     }
 
     #[test]

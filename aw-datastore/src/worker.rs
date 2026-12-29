@@ -184,8 +184,8 @@ fn spawn_integrity_check(path: String, damaged: Arc<AtomicBool>) {
 }
 
 /// Repair a database that failed the integrity check, if only its indexes are
-/// damaged. Otherwise say what the user can do.
-fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
+/// damaged. Otherwise say what the user can do, unless the events are saved next.
+fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64, salvage_next: bool) -> bool {
     let start = std::time::Instant::now();
     match rebuild_indexes(conn, path) {
         Ok(copy) => {
@@ -204,6 +204,10 @@ fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
                 );
             }
             true
+        }
+        Err(e) if salvage_next => {
+            warn!("Could not repair {path} by rebuilding its indexes ({e}).");
+            false
         }
         Err(e) => {
             error!(
@@ -720,7 +724,7 @@ impl DatastoreWorker {
                 if quick_check(path).is_ok_and(|problems| !problems.is_empty()) =>
             {
                 error!("Failed to load the buckets of {path}, which is damaged: {e:?}");
-                if !repair(&mut conn, path, &self.repairs) && self.salvage {
+                if !repair(&mut conn, path, &self.repairs, self.salvage) && self.salvage {
                     drop(conn);
                     salvage_or_panic(path);
                     conn = Connection::open(path).expect("Failed to open the new datastore");
@@ -847,7 +851,7 @@ impl DatastoreWorker {
         loop {
             if let DatastoreMethod::File(path) = &method {
                 if damaged.swap(false, Ordering::AcqRel) {
-                    if repair(&mut conn, path, &self.repairs) {
+                    if repair(&mut conn, path, &self.repairs, false) {
                         // Queries answered from a damaged index may have left
                         // wrong time spans in the bucket cache.
                         if let Err(e) = ds.reload_buckets(&conn) {

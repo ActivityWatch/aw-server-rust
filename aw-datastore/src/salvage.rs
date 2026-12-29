@@ -133,10 +133,17 @@ fn unfinished_replacement(path: &str, done: &str) -> Option<usize> {
         .ok()
 }
 
+/// `.` for a path that is only a file name.
+fn folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 fn newest_copy(path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
     let prefix = format!("{}.corrupt-", path.file_name()?.to_str()?);
-    fs::read_dir(path.parent()?)
+    fs::read_dir(folder(path))
         .ok()?
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|file| {
@@ -168,9 +175,7 @@ pub(crate) fn replace(path: &str, new: &str, copy: &str) -> Result<(), String> {
 /// So that a new name is still there after a power cut. Windows can't do this.
 fn sync_folder(path: &str) -> std::io::Result<()> {
     #[cfg(unix)]
-    if let Some(folder) = Path::new(path).parent().filter(|p| p.is_dir()) {
-        fs::File::open(folder)?.sync_all()?;
-    }
+    fs::File::open(folder(Path::new(path)))?.sync_all()?;
     let _ = path;
     Ok(())
 }
@@ -419,4 +424,10 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
         })
         .map_err(text)?;
     Ok(saved)
+}
+
+#[test]
+fn folder_of_a_file_name_is_the_current_one() {
+    assert_eq!(folder(Path::new("a.db")), Path::new("."));
+    assert_eq!(folder(Path::new("b/a.db")), Path::new("b"));
 }

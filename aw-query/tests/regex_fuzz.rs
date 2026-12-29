@@ -1,9 +1,9 @@
 //! Property-based fuzz tests for regex compilation in aw-query.
 //!
-//! These tests verify that invalid regex patterns fed into the query language
-//! (via categorize, tag, or filter_keyvals_regex) are rejected with
-//! QueryError::RegexCompileError rather than panicking or returning a
-//! server-side 500-equivalent error.
+//! These tests verify what invalid regex patterns fed into the query language
+//! do. In categorize and tag they skip their own rule, in filter_keyvals_regex
+//! they are rejected with QueryError::RegexCompileError. None may panic or
+//! return a server-side 500-equivalent error.
 
 use aw_datastore::Datastore;
 use aw_models::{Bucket, BucketMetadata, TimeInterval};
@@ -113,36 +113,28 @@ fn filter_keyvals_regex_query(pattern: &str) -> String {
 }
 
 proptest! {
-    /// Any invalid regex pattern passed to categorize() must produce
-    /// QueryError::RegexCompileError, never panic.
+    /// Any invalid regex pattern passed to categorize() skips its rule and leaves
+    /// the query working.
     #[test]
-    fn categorize_rejects_invalid_regex(pattern in invalid_regex_strategy()) {
+    fn categorize_skips_invalid_regex(pattern in invalid_regex_strategy()) {
         let ds = setup_datastore_with_bucket();
         let interval = setup_interval();
         let code = categorize_query(&pattern);
 
         let result = aw_query::query(&code, &interval, &ds);
-        prop_assert!(
-            matches!(result, Err(QueryError::RegexCompileError(_))),
-            "Expected RegexCompileError for pattern {:?}, got {:?}",
-            pattern, result
-        );
+        prop_assert!(result.is_ok(), "pattern {:?}: {:?}", pattern, result);
     }
 
-    /// Any invalid regex pattern passed to tag() must produce
-    /// QueryError::RegexCompileError, never panic.
+    /// Any invalid regex pattern passed to tag() skips its rule and leaves
+    /// the query working.
     #[test]
-    fn tag_rejects_invalid_regex(pattern in invalid_regex_strategy()) {
+    fn tag_skips_invalid_regex(pattern in invalid_regex_strategy()) {
         let ds = setup_datastore_with_bucket();
         let interval = setup_interval();
         let code = tag_query(&pattern);
 
         let result = aw_query::query(&code, &interval, &ds);
-        prop_assert!(
-            matches!(result, Err(QueryError::RegexCompileError(_))),
-            "Expected RegexCompileError for pattern {:?}, got {:?}",
-            pattern, result
-        );
+        prop_assert!(result.is_ok(), "pattern {:?}: {:?}", pattern, result);
     }
 
     /// Any invalid regex pattern passed to filter_keyvals_regex() must produce
@@ -248,8 +240,43 @@ fn classification_accepts_ordinary_rules_above_cache_budget() {
     }
 }
 
+/// Patterns a JavaScript client accepts and this regex engine doesn't. Each one
+/// used to fail the whole query, and with it every view that uses categories.
 #[test]
-fn classification_rejects_oversized_compiled_rules() {
+fn invalid_rule_leaves_the_other_rules_working() {
+    let ds = setup_datastore_with_bucket();
+    let interval = setup_interval();
+    let mut event = aw_models::Event::default();
+    event.data.insert("title".into(), json!("good"));
+    ds.insert_events("testid", &[event]).unwrap();
+    for bad in [r"C:\Users", "[[]Draft", "[", "a{2000000}z"] {
+        for (call, key, expected) in [
+            (
+                format!(
+                    r#"categorize(events, [[["Bad"], {{"type":"regex","regex":"{bad}"}}], [["Good"], {{"type":"regex","regex":"good"}}]])"#
+                ),
+                "$category",
+                json!(["Good"]),
+            ),
+            (
+                format!(
+                    r#"tag(events, [["bad", {{"type":"regex","regex":"{bad}"}}], ["good", {{"type":"regex","regex":"good"}}]])"#
+                ),
+                "$tags",
+                json!(["good"]),
+            ),
+        ] {
+            let code = format!(r#"events = query_bucket("testid"); return {call};"#);
+            let result = aw_query::query(&code, &interval, &ds).unwrap();
+            let events = Vec::<aw_models::Event>::try_from(&result).unwrap();
+            assert_eq!(events.len(), 1, "{bad}");
+            assert_eq!(events[0].data[key], expected, "{bad}");
+        }
+    }
+}
+
+#[test]
+fn classification_skips_oversized_compiled_rules() {
     let ds = setup_datastore_with_bucket();
     let interval = setup_interval();
     for code in [
@@ -259,9 +286,6 @@ fn classification_rejects_oversized_compiled_rules() {
         r#"return tag([], [["large", {"type":"regex", "fields":{"title":"a{2000000}z"}, "ignore_case":true}]]);"#,
     ] {
         let result = aw_query::query(code, &interval, &ds);
-        assert!(
-            matches!(result, Err(QueryError::RegexCompileError(_))),
-            "oversized rule must report a compilation error: {result:?}"
-        );
+        assert!(result.is_ok(), "oversized rule must be skipped: {result:?}");
     }
 }

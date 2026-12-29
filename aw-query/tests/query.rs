@@ -909,26 +909,20 @@ mod query_tests {
             assert_err_type!(res, QueryError::InvalidFunctionParameters(_));
         }
 
-        // An uncompilable per-field pattern is reported as a regex error.
+        // One broken field disables the whole rule. Matching on the other field
+        // alone would tag more than the rule asks for.
         let code = r#"
-            events = [];
-            events = tag(events, [["t", { "type": "regex", "fields": { "app": "!#¤%&/(=" } }]]);
+            events = query_bucket("testid");
+            events = tag(events, [
+                ["broken", { "type": "regex", "fields": { "key": "value", "title": "(" } }],
+                ["good", { "type": "regex", "fields": { "key": "value" } }]
+            ]);
             return  events;"#;
-        let res = aw_query::query(code, &interval, &ds);
-        assert_err_type!(res, QueryError::RegexCompileError(_));
-
-        // The error names the field whose pattern is broken, not only the
-        // compile position, so one bad rule in a large set can be found.
-        let code = r#"
-            events = [];
-            events = tag(events, [["t", { "type": "regex", "fields": { "app": "mstsc", "title": "(" } }]]);
-            return  events;"#;
-        match aw_query::query(code, &interval, &ds) {
-            Err(QueryError::RegexCompileError(msg)) => {
-                assert!(msg.contains("'title'"), "field missing from: {msg}");
-                assert!(!msg.contains("'app'"), "wrong field named in: {msg}");
-            }
-            other => panic!("expected RegexCompileError, got {other:?}"),
+        let result = aw_query::query(code, &interval, &ds).unwrap();
+        let events = Vec::<Event>::try_from(&result).unwrap();
+        assert!(!events.is_empty());
+        for event in events {
+            assert_eq!(event.data["$tags"], serde_json::json!(["good"]));
         }
     }
 
@@ -1030,13 +1024,20 @@ mod query_tests {
         let res = aw_query::query(code, &interval, &ds);
         assert_err_type!(res, QueryError::InvalidFunctionParameters(_));
 
-        // Test regex rule where uncompilable regex is supplied
+        // Test regex rule where select_keys is empty
+        let code = r#"
+            events = [];
+            events = tag(events, [["testtag", { "type": "regex", "regex": "test", "select_keys": [] }]]);
+            return  events;"#;
+        let res = aw_query::query(code, &interval, &ds);
+        assert_err_type!(res, QueryError::InvalidFunctionParameters(_));
+
+        // An uncompilable regex skips its rule, not the query
         let code = r#"
             events = [];
             events = tag(events, [["testtag", { "type": "regex", "regex": "!#¤%&/(=" }]]);
             return  events;"#;
-        let res = aw_query::query(code, &interval, &ds);
-        assert_err_type!(res, QueryError::RegexCompileError(_));
+        aw_query::query(code, &interval, &ds).unwrap();
 
         // Test categorize rule with non-integer priority
         let code = r#"

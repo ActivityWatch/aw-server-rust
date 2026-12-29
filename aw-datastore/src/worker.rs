@@ -2330,6 +2330,8 @@ mod integrity_tests {
         assert!(heartbeat(0).is_err());
         for second in [0, 10, 20] {
             heartbeat(second).unwrap();
+            // Somebody looks at the damaged time in between.
+            assert!(ds.get_events("damaged", None, None, None).is_err());
         }
         let end = Some(event(-3000).timestamp);
         let recorded = ds.get_events("damaged", None, end, None).unwrap();

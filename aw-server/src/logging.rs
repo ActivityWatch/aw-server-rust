@@ -39,7 +39,13 @@ fn hide_api_key(line: &str) -> String {
                 closes
             })
         } else {
-            value.find(|c: char| c.is_whitespace() || matches!(c, '&' | '#' | '"'))
+            // Query values in serialized headers can contain escaped quotes too.
+            let mut escaped = false;
+            value.find(|c: char| {
+                let closes = c.is_whitespace() || matches!(c, '&' | '#') || (c == '"' && !escaped);
+                escaped = c == '\\' && !escaped;
+                closes
+            })
         }
         .unwrap_or(value.len());
         out.push_str(&rest[..start]);
@@ -191,6 +197,14 @@ mod tests {
             (
                 r#"{"authorization": "bearer s3 \"cret\\", "accept": "*/*"}"#,
                 r#"{"authorization": "bearer ***", "accept": "*/*"}"#,
+            ),
+            (
+                r#"{"referer": "http://localhost:5600/?token=prefix\"s3cret"}"#,
+                r#"{"referer": "http://localhost:5600/?token=***"}"#,
+            ),
+            (
+                r#"{"referer": "http://localhost:5600/?a=1&token=prefix\"s3cret\\", "accept": "*/*"}"#,
+                r#"{"referer": "http://localhost:5600/?a=1&token=***", "accept": "*/*"}"#,
             ),
             (
                 "GET /?token=s3cret text/html:",

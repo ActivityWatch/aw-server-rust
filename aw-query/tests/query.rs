@@ -1096,6 +1096,14 @@ mod query_tests {
         // Query-level coverage for the all/any logical rules: the JSON accepted by
         // `tag`/`categorize` is exercised end to end, not just the rule constructor.
         let ds = setup_datastore_populated();
+        // Next to the two `value` events, one that differs and has a second field.
+        let other = Event {
+            id: None,
+            timestamp: chrono::Utc::now(),
+            duration: Duration::seconds(0),
+            data: json_map! {"key": json!("value2"), "app": json!("Safari")},
+        };
+        ds.insert_events(BUCKET_ID, &[other]).unwrap();
         let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
 
         let run = |code: &str| -> Vec<Event> {
@@ -1114,7 +1122,7 @@ mod query_tests {
                 .count()
         };
 
-        // `any` matches when any nested rule matches; both populated events match one branch.
+        // `any` matches when any nested rule matches; every event matches one branch.
         let code = format!(
             r#"
             events = query_bucket("{BUCKET_ID}");
@@ -1125,23 +1133,31 @@ mod query_tests {
             return  events;"#
         );
         let events = run(&code);
-        assert!(!events.is_empty());
+        assert_eq!(events.len(), 3);
         assert_eq!(count_tagged(&events, "logical-any"), events.len());
 
-        // `all` requires every nested rule; no event satisfies both, so nothing is tagged.
+        // `all` requires every nested rule: one event has both values, and no
+        // event has both of the second pair although each value occurs.
         let code = format!(
             r#"
             events = query_bucket("{BUCKET_ID}");
-            events = tag(events, [["logical-all", {{ "type": "all", "rules": [
-                {{ "type": "regex", "regex": "^value$" }},
-                {{ "type": "regex", "regex": "^value2$" }}
-            ] }}]]);
+            events = tag(events, [
+                ["both", {{ "type": "all", "rules": [
+                    {{ "type": "regex", "regex": "^value2$" }},
+                    {{ "type": "regex", "regex": "^Safari$" }}
+                ] }}],
+                ["never", {{ "type": "all", "rules": [
+                    {{ "type": "regex", "regex": "^value$" }},
+                    {{ "type": "regex", "regex": "^Safari$" }}
+                ] }}]
+            ]);
             return  events;"#
         );
         let events = run(&code);
-        assert_eq!(count_tagged(&events, "logical-all"), 0);
+        assert_eq!(count_tagged(&events, "both"), 1);
+        assert_eq!(count_tagged(&events, "never"), 0);
 
-        // Nesting: any(value, all(value2, value2)) matches both events.
+        // Nesting: the third event is only reached through the inner `all`.
         let code = format!(
             r#"
             events = query_bucket("{BUCKET_ID}");
@@ -1149,26 +1165,35 @@ mod query_tests {
                 {{ "type": "regex", "regex": "^value$" }},
                 {{ "type": "all", "rules": [
                     {{ "type": "regex", "regex": "^value2$" }},
-                    {{ "type": "regex", "regex": "^value2$" }}
+                    {{ "type": "regex", "regex": "^Safari$" }}
                 ] }}
             ] }}]]);
             return  events;"#
         );
         let events = run(&code);
-        assert_eq!(count_tagged(&events, "logical-nested"), events.len());
+        assert_eq!(count_tagged(&events, "logical-nested"), 3);
 
-        // An empty rule list is rejected: a vacuous `all`/`any` would match every event.
-        for rtype in ["all", "any"] {
+        // Clients send every category rule with every query, so a group without
+        // rules, or one nested past the parser's bound, matches nothing and
+        // leaves the other rules working instead of failing the query.
+        let mut deep = r#"{ "type": "regex", "regex": "^value$" }"#.to_string();
+        for _ in 0..40 {
+            deep = format!(r#"{{ "type": "all", "rules": [{deep}] }}"#);
+        }
+        for skipped in [
+            r#"{ "type": "all", "rules": [] }"#,
+            r#"{ "type": "any", "rules": [] }"#,
+            deep.as_str(),
+        ] {
             let code = format!(
                 r#"
-                events = [];
-                events = tag(events, [["t", {{ "type": "{rtype}", "rules": [] }}]]);
+                events = query_bucket("{BUCKET_ID}");
+                events = tag(events, [["skipped", {skipped}], ["ok", {{ "type": "regex", "regex": "^value$" }}]]);
                 return  events;"#
             );
-            assert_err_type!(
-                aw_query::query(&code, &interval, &ds),
-                QueryError::InvalidFunctionParameters(_)
-            );
+            let events = run(&code);
+            assert_eq!(count_tagged(&events, "skipped"), 0);
+            assert_eq!(count_tagged(&events, "ok"), 2);
         }
 
         // A missing `rules` field is rejected.
@@ -1188,23 +1213,6 @@ mod query_tests {
             return  events;"#;
         assert_err_type!(
             aw_query::query(code, &interval, &ds),
-            QueryError::InvalidFunctionParameters(_)
-        );
-
-        // Nesting deeper than the parser's bound is rejected rather than
-        // overflowing the stack while parsing.
-        let mut deep = r#"{ "type": "regex", "regex": "^value$" }"#.to_string();
-        for _ in 0..40 {
-            deep = format!(r#"{{ "type": "all", "rules": [{deep}] }}"#);
-        }
-        let code = format!(
-            r#"
-            events = [];
-            events = tag(events, [["t", {deep}]]);
-            return  events;"#
-        );
-        assert_err_type!(
-            aw_query::query(&code, &interval, &ds),
             QueryError::InvalidFunctionParameters(_)
         );
 

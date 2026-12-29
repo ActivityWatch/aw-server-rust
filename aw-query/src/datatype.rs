@@ -488,9 +488,8 @@ fn rule_from_datatype(data: &DataType, depth: usize) -> Result<Rule, QueryError>
         Ok(Rule::None)
     } else if rtype == "all" || rtype == "any" {
         if depth >= MAX_RULE_DEPTH {
-            return Err(QueryError::InvalidFunctionParameters(format!(
-                "rule nesting exceeds the maximum depth of {MAX_RULE_DEPTH}"
-            )));
+            warn!("Skipping a rule, it is nested more than {MAX_RULE_DEPTH} levels deep");
+            return Ok(Rule::None);
         }
         let operator = if rtype == "all" {
             LogicalOperator::All
@@ -513,9 +512,15 @@ fn rule_from_datatype(data: &DataType, depth: usize) -> Result<Rule, QueryError>
                 )))
             }
         };
-        LogicalRule::new(rules, operator)
-            .map(Rule::Logical)
-            .map_err(QueryError::InvalidFunctionParameters)
+        // Like a regex that doesn't compile below: a group left without rules
+        // matches nothing, it must not fail every other category's rule.
+        Ok(match LogicalRule::new(rules, operator) {
+            Ok(rule) => Rule::Logical(rule),
+            Err(err) => {
+                warn!("Skipping an '{rtype}' rule: {err}");
+                Rule::None
+            }
+        })
     } else if rtype == "regex" {
         let ignore_case_val = match obj.get("ignore_case") {
             Some(case_val) => case_val,

@@ -423,7 +423,12 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
         |row| row.get(0),
     );
     let (last_id, sequence) = match known {
-        Ok(last_id) => (last_id, last_id),
+        // A readable sequence can itself be damaged. It must not hide intact
+        // pages after it, but a larger sequence still reserves deleted IDs.
+        Ok(last_id) => (
+            last_id.max(number_above_all_events(old).map_err(text)?),
+            last_id,
+        ),
         Err(_) => {
             let last_id = number_above_all_events(old).map_err(text)?;
             // The highest possible number would leave none for new events.
@@ -512,7 +517,14 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
     if saved == 0 && failed + rejected > 0 {
         return Err("could not read any events".to_string());
     }
-    // Numbers of lost events must not be used again.
+    // Numbers of lost events must not be used again, and a damaged low sequence
+    // must not move the replacement's counter behind the events we saved.
+    let highest_saved: i64 = new
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |row| {
+            row.get(0)
+        })
+        .map_err(text)?;
+    let sequence = sequence.max(highest_saved);
     new.execute("DELETE FROM sqlite_sequence WHERE name = 'events'", [])
         .and_then(|_| {
             new.execute(

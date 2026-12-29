@@ -394,7 +394,14 @@ pub(crate) fn replace_with(
 ) -> Result<(), String> {
     // The WAL goes first, because SQLite would apply it to the new file. Without
     // the sync, a power cut could bring it back beside the new file.
-    remove(&wal(path))
+    // After an earlier error it was moved back from the copy, and is the only one.
+    let has_events = fs::metadata(wal(path)).is_ok_and(|meta| meta.len() > 0);
+    let removed = if has_events && !Path::new(&wal(copy)).exists() {
+        fs::rename(wal(path), wal(copy)).map_err(|e| format!("could not move the WAL: {e}"))
+    } else {
+        remove(&wal(path))
+    };
+    removed
         .and_then(|()| remove(&format!("{path}-shm")))
         .and_then(|()| sync_folder(path).map_err(|e| format!("could not sync the folder: {e}")))
         .and_then(|()| {

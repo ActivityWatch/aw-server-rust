@@ -2837,13 +2837,19 @@ mod integrity_tests {
         let expected = [(None, "old".to_string()), (None, "new".to_string())];
         assert_eq!(*synced.borrow(), expected);
 
-        // If that is not possible, everything stays as it was.
+        // If that is not possible, everything stays as it was, however often it
+        // is tried.
         fill();
         let failing = |_: &str| Err(std::io::Error::other("no sync"));
-        assert!(replace_with(&path, &new, &copy, failing).is_err());
-        assert_eq!(read(&path).unwrap(), "old");
-        assert_eq!(read(&wal).unwrap(), "wal");
-        assert_eq!(read(&new).unwrap(), "new");
+        for attempt in 1..=3 {
+            assert!(replace_with(&path, &new, &copy, failing).is_err());
+            assert_eq!(read(&path).unwrap(), "old");
+            assert_eq!(read(&wal).as_deref(), Some("wal"), "attempt {attempt}");
+            assert_eq!(read(&new).unwrap(), "new");
+        }
+        // The copy is complete again afterwards.
+        replace_with(&path, &new, &copy, |_| Ok(())).unwrap();
+        assert_eq!((read(&wal), read(&copy_wal)), (None, Some("wal".into())));
     }
 
     /// The new file was damaged as well before it could take its place. The

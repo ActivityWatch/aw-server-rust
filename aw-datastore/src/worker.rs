@@ -28,7 +28,7 @@ use crate::legacy_import::{
 };
 use crate::privacy_filter::PrivacyFilterEngine;
 use crate::request_channel;
-use crate::salvage::{is_unreadable, salvage};
+use crate::salvage::{is_unreadable, lock, salvage};
 use crate::DatastoreError;
 use crate::DatastoreInstance;
 use crate::DatastoreMethod;
@@ -225,7 +225,14 @@ fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64, salvage_next: 
 /// Save the readable events of a database the server can't start with.
 fn salvage_or_panic(path: &str) {
     let start = std::time::Instant::now();
-    match salvage(path) {
+    let lock = lock(path);
+    let is_damaged =
+        || is_unreadable(path) || !quick_check(path).is_ok_and(|problems| problems.is_empty());
+    if lock.is_ok() && !is_damaged() {
+        info!("Another process has just saved the events of {path}");
+        return;
+    }
+    match lock.and_then(|_lock| salvage(path)) {
         Ok(saved) => {
             let lost = match saved.lost {
                 Some(lost) => format!("{lost} could not be read"),
@@ -2113,7 +2120,7 @@ mod sqlite_readonly_uri_tests {
 
 #[cfg(test)]
 mod integrity_tests {
-    use super::{is_unreadable, quick_check, rebuild_indexes, salvage, Datastore};
+    use super::{is_unreadable, lock, quick_check, rebuild_indexes, salvage, Datastore};
     use crate::index_repair::replace_indexes;
     use crate::salvage::replace;
     use aw_models::Event;
@@ -2561,13 +2568,23 @@ mod integrity_tests {
     fn only_one_process_salvages() {
         let dir = tempfile::tempdir().unwrap();
         let path = full_db(&dir);
-        let lock = std::fs::File::create(format!("{path}.salvage-lock")).unwrap();
-        lock.lock().unwrap();
-        assert!(salvage(&path).err().unwrap().contains("another process"));
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-        drop(lock);
-        assert_eq!(salvage(&path).unwrap().events, 5000);
-        assert!(!std::fs::exists(format!("{path}.salvage-lock")).unwrap());
+        let first = lock(&path).unwrap();
+        assert!(lock(&path).err().unwrap().contains("another process"));
+        drop(first);
+        // The second one comes when the first is done.
+        super::salvage_or_panic(&path);
+        assert!(copies(&dir).is_empty());
+    }
+
+    #[test]
+    fn nothing_changes_if_no_event_makes_sense() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("UPDATE events SET data = 'x'", []).unwrap();
+        conn.close().unwrap();
+        assert!(salvage(&path).err().unwrap().contains("any events"));
+        assert!(copies(&dir).is_empty());
     }
 
     #[test]

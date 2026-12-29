@@ -37,9 +37,27 @@ pub(crate) fn is_unreadable(path: &str) -> bool {
     read().is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt))
 }
 
+/// Two servers started at once would replace each other's files. The empty lock
+/// file stays: if it were removed, a third could lock a new one at the same time.
+pub(crate) fn lock(path: &str) -> Result<fs::File, String> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(format!("{path}.salvage-lock"))
+        .map_err(|e| format!("could not create a lock: {e}"))?;
+    match lock.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => {
+            Err("another process is saving its events right now".to_string())
+        }
+        // Not every file system has locks.
+        _ => Ok(lock),
+    }
+}
+
 /// Replace the database at `path` with a new one that has everything readable.
 ///
-/// No connection to it may be open. The damaged file is kept beside it.
+/// Take the [`lock`] first. No connection to the database may be open. The damaged file is kept beside it.
 pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
     // Replace the file a link points to, not the link.
     let target = match fs::symlink_metadata(path) {
@@ -51,19 +69,6 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
         _ => path.to_string(),
     };
     let path = target.as_str();
-    // Two servers started at once would replace each other's files. The second
-    // would stop anyway, because the port is taken.
-    let lock_path = format!("{path}.salvage-lock");
-    let lock = fs::File::create(&lock_path).map_err(|e| format!("could not create a lock: {e}"))?;
-    if let Err(fs::TryLockError::WouldBlock) = lock.try_lock() {
-        return Err("another process is saving its events right now".to_string());
-    }
-    let result = salvage_locked(path);
-    let _ = remove(&lock_path);
-    result
-}
-
-fn salvage_locked(path: &str) -> Result<Salvaged, String> {
     let now = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let copy = format!("{path}.corrupt-{now}");
     let new = format!("{path}.salvaging");
@@ -378,6 +383,7 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
 
     let mut saved = 0;
     let mut failed = 0;
+    let mut rejected = 0;
     // Numbers below 1 only come from a client that chose them.
     for (first, last, attempts) in [(1, last_id, MAX_FAILED_READS), (i64::MIN, 0, 0)] {
         // Read on until a damaged page, then read both halves of the range. That
@@ -404,6 +410,7 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
                         }
                         beyond = 0;
                         let Ok((id, bucket, start, end, data)) = event_row(row) else {
+                            rejected += 1;
                             continue;
                         };
                         // An event with unreadable data is never shown, so it
@@ -411,6 +418,7 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
                         if !buckets.contains(&bucket)
                             || serde_json::from_str::<serde_json::Map<_, _>>(&data).is_err()
                         {
+                            rejected += 1;
                             continue;
                         }
                         saved += insert
@@ -432,7 +440,7 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
             }
         }
     }
-    if saved == 0 && failed > 0 {
+    if saved == 0 && failed + rejected > 0 {
         return Err("could not read any events".to_string());
     }
     // Numbers of lost events must not be used again.

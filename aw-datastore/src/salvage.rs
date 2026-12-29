@@ -163,6 +163,7 @@ fn read_into(copy: &str, new: &str) -> Result<(usize, Option<usize>), String> {
         return Err(format!("database version {version} is of a newer version"));
     }
 
+    create_private(new).map_err(|e| format!("could not create the new file: {e}"))?;
     let mut conn = Connection::open(new).map_err(|e| e.to_string())?;
     DatastoreInstance::new(&conn, true).map_err(|e| format!("{e:?}"))?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -189,6 +190,16 @@ fn read_into(copy: &str, new: &str) -> Result<(usize, Option<usize>), String> {
         .and_then(|file| file.sync_all())
         .map_err(|e| e.to_string())?;
     Ok((events, lost))
+}
+
+/// Nobody else may read the file while it is filled. It gets the permissions of
+/// the old one when it is complete.
+fn create_private(path: &str) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).map(|_| ())
 }
 
 /// All rows or an error.
@@ -266,7 +277,7 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
     }
     let mut insert = new
         .prepare(
-            "INSERT INTO events (id, bucketrow, starttime, endtime, data)
+            "INSERT OR IGNORE INTO events (id, bucketrow, starttime, endtime, data)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .map_err(text)?;
@@ -281,18 +292,18 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
             match rows.next() {
                 Ok(Some(row)) => {
                     let id: i64 = row.get(0).map_err(text)?;
-                    next = id + 1;
-                    // A damaged page can also give rows that make no sense.
+                    // A damaged page can also give rows that make no sense,
+                    // with a number that was already read, say.
+                    next = next.max(id + 1);
                     let Ok((id, bucket, start, end, data)) = event_row(row) else {
                         continue;
                     };
                     if !buckets.contains(&bucket) || start > end {
                         continue;
                     }
-                    insert
+                    saved += insert
                         .execute(params![id, bucket, start, end, data])
                         .map_err(text)?;
-                    saved += 1;
                 }
                 Ok(None) => break,
                 Err(_) => {
@@ -307,10 +318,13 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
         }
     }
     // Numbers of lost events must not be used again.
-    new.execute(
-        "UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'events'",
-        [last_id],
-    )
-    .map_err(text)?;
+    new.execute("DELETE FROM sqlite_sequence WHERE name = 'events'", [])
+        .and_then(|_| {
+            new.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('events', ?1)",
+                [last_id],
+            )
+        })
+        .map_err(text)?;
     Ok(saved)
 }

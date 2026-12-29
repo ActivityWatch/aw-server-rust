@@ -2424,6 +2424,47 @@ mod integrity_tests {
     }
 
     #[test]
+    fn event_with_a_wrong_number_does_not_stop_the_salvage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let mut file = std::fs::read(&path).unwrap();
+        let marker = format!("window {:0>100}", 2500);
+        let at = file
+            .windows(marker.len())
+            .position(|w| w == marker.as_bytes())
+            .unwrap();
+        // The number is in front of the event, in SQLite's variable length.
+        let number = [0x80 | (2501 >> 7) as u8, (2501 & 0x7f) as u8];
+        let before = at - 60
+            + file[at - 60..at]
+                .windows(2)
+                .position(|w| w == number)
+                .unwrap();
+        // Now 100, which was read already.
+        file[before..before + 2].copy_from_slice(&[0x80, 100]);
+        std::fs::write(&path, file).unwrap();
+        // Then a page that can't be read.
+        overwrite_page_with(&path, &format!("window {:0>100}", 4000));
+
+        let saved = salvage(&path).unwrap().events;
+        assert!((4900..5000).contains(&saved), "{saved}");
+    }
+
+    #[test]
+    fn numbers_are_not_reused_if_no_event_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM events", []).unwrap();
+        conn.close().unwrap();
+        assert_eq!(salvage(&path).unwrap().events, 0);
+        let ds = Datastore::new(path, false);
+        let new = ds.insert_events("b", &[event(0)]).unwrap();
+        assert_eq!(new[0].id, Some(5001));
+        ds.close();
+    }
+
+    #[test]
     fn failed_replacement_puts_the_wal_back() {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();

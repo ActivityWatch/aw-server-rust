@@ -78,7 +78,9 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
                 .and_then(|meta| fs::set_permissions(&new, meta.permissions()))
                 .map_err(|e| format!("could not set the permissions: {e}"))?;
             // Under this name it is complete.
-            fs::rename(&new, &done).map_err(|e| format!("could not rename the new file: {e}"))?;
+            fs::rename(&new, &done)
+                .and_then(|()| sync_folder(&done))
+                .map_err(|e| format!("could not rename the new file: {e}"))?;
             Ok(counts)
         });
     let _ = remove(&format!("{copy}-shm"));
@@ -149,6 +151,16 @@ pub(crate) fn replace(path: &str, new: &str, copy: &str) -> Result<(), String> {
                 }
             }
         })
+}
+
+/// So that a new name is still there after a power cut. Windows can't do this.
+fn sync_folder(path: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(folder) = Path::new(path).parent().filter(|p| p.is_dir()) {
+        fs::File::open(folder)?.sync_all()?;
+    }
+    let _ = path;
+    Ok(())
 }
 
 fn wal(path: &str) -> String {
@@ -304,7 +316,7 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
     let mut select = old
         .prepare(
             "SELECT id, bucketrow, starttime, endtime, data FROM events NOT INDEXED
-             WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
+             WHERE id >= ?1 ORDER BY id",
         )
         .map_err(text)?;
     let mut insert = new
@@ -323,14 +335,26 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
         let mut ranges = VecDeque::from([(first, last)]);
         while let Some((first, last)) = ranges.pop_front() {
             let mut next = first;
-            let mut rows = select.query(params![first, last]).map_err(text)?;
+            let mut beyond = 0;
+            let mut rows = select.query([first]).map_err(text)?;
             loop {
                 match rows.next() {
                     Ok(Some(row)) => {
                         let id: i64 = row.get(0).map_err(text)?;
-                        // A damaged page can also give rows that make no sense,
-                        // with a number that was already read, say.
-                        next = next.max(id.saturating_add(1));
+                        // A damaged page can also give rows that make no sense.
+                        // So one number beyond the range is not yet its end, and
+                        // beyond the last event there is none.
+                        if id > last {
+                            beyond += 1;
+                            if last < last_id && beyond == 2 {
+                                break;
+                            }
+                            continue;
+                        }
+                        beyond = 0;
+                        if id >= first {
+                            next = id + 1;
+                        }
                         let Ok((id, bucket, start, end, data)) = event_row(row) else {
                             continue;
                         };
@@ -342,6 +366,8 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
                             .map_err(text)?;
                     }
                     Ok(None) => break,
+                    // The page after the end of the range.
+                    Err(_) if beyond > 0 && last < last_id => break,
                     Err(_) => {
                         failed += 1;
                         if next < last && failed < attempts {

@@ -2513,6 +2513,34 @@ mod integrity_tests {
         assert_eq!(salvage(&path).unwrap().events, 5003);
     }
 
+    #[test]
+    fn events_are_salvaged_without_the_number_of_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM sqlite_sequence", []).unwrap();
+        conn.close().unwrap();
+        assert_eq!(salvage(&path).unwrap().events, 5000);
+    }
+
+    #[test]
+    fn the_only_copy_of_the_wal_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db").to_str().unwrap().to_string();
+        let copy = format!("{path}.corrupt-1");
+        let done = format!("{path}.salvaged");
+        let copy_wal = format!("{copy}-wal");
+        for file in [&path, &copy, &copy_wal, &done] {
+            std::fs::write(file, "x").unwrap();
+        }
+        crate::salvage::clean_up(&path, &copy);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+        // With the WAL back in its place they are not needed.
+        std::fs::write(format!("{path}-wal"), "x").unwrap();
+        crate::salvage::clean_up(&path, &copy);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
     /// The computer stopped again after the WAL was removed.
     #[test]
     fn interrupted_salvage_is_finished() {

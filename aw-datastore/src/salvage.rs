@@ -95,12 +95,24 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
             lost,
         }),
         Err(e) => {
-            // The file is as it was, so don't leave another copy on every start.
-            for file in [&new, &format!("{new}-journal"), &done, &copy, &wal(&copy)] {
-                let _ = remove(file);
-            }
+            clean_up(path, &copy);
             Err(e)
         }
+    }
+}
+
+/// The database at `path` is as it was, so don't leave another copy on every start.
+pub(crate) fn clean_up(path: &str, copy: &str) {
+    let new = format!("{path}.salvaging");
+    let _ = remove(&new);
+    let _ = remove(&format!("{new}-journal"));
+    if Path::new(&wal(copy)).exists() && !Path::new(&wal(path)).exists() {
+        // The WAL could not be put back, so these are the only files with its
+        // events. The next start tries the replacement again.
+        return;
+    }
+    for file in [&format!("{path}.salvaged"), copy, &wal(copy)] {
+        let _ = remove(file);
     }
 }
 
@@ -301,8 +313,12 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
             |row| row.get(0),
         )
         .or_else(|e| match e {
-            // No event was ever stored.
-            rusqlite::Error::QueryReturnedNoRows => Ok(0),
+            // No event was ever stored, or this row is lost.
+            rusqlite::Error::QueryReturnedNoRows => old.query_row(
+                "SELECT max(coalesce(max(id), 0), 0) FROM events NOT INDEXED",
+                [],
+                |row| row.get(0),
+            ),
             e => Err(e),
         })
         .map_err(|e| format!("could not read the last event's number: {e}"))?;

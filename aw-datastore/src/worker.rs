@@ -2111,6 +2111,7 @@ mod sqlite_readonly_uri_tests {
 mod integrity_tests {
     use super::{is_unreadable, quick_check, rebuild_indexes, salvage, Datastore};
     use crate::index_repair::replace_indexes;
+    use crate::salvage::replace;
     use aw_models::Event;
     use rusqlite::Connection;
     use std::io::{Seek, SeekFrom, Write};
@@ -2406,6 +2407,33 @@ mod integrity_tests {
             let files = std::fs::read_dir(dir.path()).unwrap().count();
             assert_eq!(files, 1, "{table}");
         }
+    }
+
+    /// Otherwise it would be written back in the format of this version.
+    #[test]
+    fn database_of_a_newer_version_is_not_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
+        conn.close().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(salvage(&path).err().unwrap().contains("newer"));
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert!(copies(&dir).is_empty());
+    }
+
+    #[test]
+    fn failed_replacement_puts_the_wal_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        // A file can't take the place of a folder.
+        std::fs::create_dir(file("db")).unwrap();
+        for name in ["db-wal", "copy-wal", "new"] {
+            std::fs::write(file(name), "events").unwrap();
+        }
+        assert!(replace(&file("db"), &file("new"), &file("copy")).is_err());
+        assert_eq!(std::fs::read(file("db-wal")).unwrap(), b"events");
     }
 
     #[test]

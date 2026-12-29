@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, Row};
 
-use crate::datastore::{DatastoreInstance, MIN_READ_COMPAT_DB_VERSION};
+use crate::datastore::{DatastoreInstance, MIN_READ_COMPAT_DB_VERSION, NEWEST_DB_VERSION};
 
 pub(crate) struct Salvaged {
     /// Where the damaged file was kept.
@@ -71,32 +71,39 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
     if fs::metadata(wal(&copy)).is_ok_and(|meta| meta.len() == 0) {
         let _ = remove(&wal(&copy));
     }
-    let (events, lost) = match read {
-        Ok(counts) => counts,
+    match read.and_then(|counts| replace(path, &new, &copy).map(|()| counts)) {
+        Ok((events, lost)) => Ok(Salvaged {
+            copy: PathBuf::from(copy),
+            events,
+            lost,
+        }),
         Err(e) => {
-            // Nothing has changed, so don't leave another copy on every start.
+            // The file is as it was, so don't leave another copy on every start.
             for file in [&new, &format!("{new}-journal"), &copy, &wal(&copy)] {
                 let _ = remove(file);
             }
-            return Err(e);
+            Err(e)
         }
-    };
-    // The WAL goes first, because SQLite would apply it to the new file. From
-    // here on the copy is the only complete original, and stays.
-    remove(&wal(path))?;
-    remove(&format!("{path}-shm"))?;
-    if let Err(e) = fs::rename(&new, path) {
-        // Its events are needed again on the next start.
-        if Path::new(&wal(&copy)).exists() {
-            copy_file(&wal(&copy), &wal(path))?;
-        }
-        return Err(format!("could not replace the file: {e}"));
     }
-    Ok(Salvaged {
-        copy: PathBuf::from(copy),
-        events,
-        lost,
-    })
+}
+
+/// Put `new` in the place of the database at `path`, of which `copy` is a copy.
+/// After an error the database is as it was.
+pub(crate) fn replace(path: &str, new: &str, copy: &str) -> Result<(), String> {
+    // The WAL goes first, because SQLite would apply it to the new file.
+    remove(&wal(path))
+        .and_then(|()| remove(&format!("{path}-shm")))
+        .and_then(|()| {
+            fs::rename(new, path).map_err(|e| format!("could not replace the file: {e}"))
+        })
+        .inspect_err(|_| {
+            // Its events are needed again on the next start.
+            if Path::new(&wal(copy)).exists() && !Path::new(&wal(path)).exists() {
+                if let Err(e) = fs::rename(wal(copy), wal(path)) {
+                    error!("Could not put {} back: {e}", wal(path));
+                }
+            }
+        })
 }
 
 fn wal(path: &str) -> String {
@@ -151,6 +158,9 @@ fn read_into(copy: &str, new: &str) -> Result<(usize, Option<usize>), String> {
         .map_err(|e| e.to_string())?;
     if version < MIN_READ_COMPAT_DB_VERSION {
         return Err(format!("database version {version} is too old for this"));
+    }
+    if version > NEWEST_DB_VERSION {
+        return Err(format!("database version {version} is of a newer version"));
     }
 
     let mut conn = Connection::open(new).map_err(|e| e.to_string())?;

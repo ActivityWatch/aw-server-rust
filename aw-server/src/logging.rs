@@ -13,14 +13,18 @@ use crate::dirs;
 /// mistyped key should not be logged either.
 fn hide_api_key(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut rest = line;
+    // ASCII lowercasing keeps the byte offsets. Build it only once, and scan
+    // forward for any marker rather than searching each remaining suffix.
+    let lower = line.to_ascii_lowercase();
+    let mut offset = 0;
     loop {
-        // ASCII lowercasing keeps the byte offsets.
-        let lower = rest.to_ascii_lowercase();
-        let next = ["bearer ", "?token=", "&token="]
-            .iter()
-            .filter_map(|mark| lower.find(mark).map(|at| (at + mark.len(), *mark)))
-            .min();
+        let rest = &line[offset..];
+        let next = lower[offset..].char_indices().find_map(|(at, _)| {
+            ["bearer ", "?token=", "&token="]
+                .into_iter()
+                .find(|mark| lower[offset + at..].starts_with(mark))
+                .map(|mark| (at + mark.len(), mark))
+        });
         let Some((start, mark)) = next else {
             out.push_str(rest);
             return out;
@@ -42,7 +46,7 @@ fn hide_api_key(line: &str) -> String {
         if end > 0 {
             out.push_str("***");
         }
-        rest = &value[end..];
+        offset += start + end;
     }
 }
 
@@ -201,6 +205,14 @@ mod tests {
                 "/?token=*** Bearer ***\nnext line",
             ),
             ("/?token= and nothing else", "/?token= and nothing else"),
+            (
+                "GET /?token=one&TOKEN=two&token=three&view=é text/html:",
+                "GET /?token=***&TOKEN=***&token=***&view=é text/html:",
+            ),
+            (
+                "é /?TOKEN=one&token=&ToKeN=two#尾",
+                "é /?TOKEN=***&token=&ToKeN=***#尾",
+            ),
         ] {
             assert_eq!(hide_api_key(logged), expected);
             let line = format_log_line(&log::Level::Debug, "_", &format_args!("{logged}"));

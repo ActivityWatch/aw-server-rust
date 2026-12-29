@@ -153,17 +153,18 @@ mod tests {
 /// an in-memory cache unless disabled per request with `?cache=false` or
 /// globally with `query_cache = false` in the config (see `query_cache`).
 ///
-/// Results are serialized once, into the same string the cache stores, so a
-/// cache miss does not pay a second full serialization for the response.
+/// Results are serialized once, straight into the response body. For a long
+/// period the events and their JSON are both large, so the events are freed
+/// before the cache copies its part out of the body.
 #[post("/?<cache>", data = "<query_req>", format = "application/json")]
 pub fn query(
     query_req: ApiJson<Query>,
     cache: Option<bool>,
     state: &State<ServerState>,
-) -> Result<RawJson<String>, HttpErrorJson> {
+) -> Result<RawJson<Vec<u8>>, HttpErrorJson> {
     let intervals = &query_req.0.timeperiods;
     if intervals.is_empty() {
-        return Ok(RawJson("[]".to_string()));
+        return Ok(RawJson(b"[]".to_vec()));
     }
     let query_code = query_req.0.query.join("\n");
     let use_cache = state.query_cache_enabled && cache.unwrap_or(true);
@@ -225,46 +226,49 @@ pub fn query(
         .query_timeout
         .and_then(|budget| request_start.checked_add(budget));
 
-    let evaluate = |interval: &aw_models::TimeInterval| -> Result<Arc<str>, HttpErrorJson> {
-        let started = Instant::now();
-        let result = aw_query::query_with_deadline(&query_code, interval, datastore, deadline);
-        match result {
-            Ok(data) => match serde_json::to_string(&data) {
-                Ok(serialized) => {
-                    // Serialization of a large result is part of the cost.
-                    let elapsed = started.elapsed();
-                    if elapsed >= SLOW_QUERY_THRESHOLD {
-                        info!(
-                            "Slow query ({:.1}s, {} bytes result) for timeperiod {interval}",
-                            elapsed.as_secs_f64(),
-                            serialized.len()
-                        );
-                    } else {
-                        debug!(
-                            "Query took {:.3}s for timeperiod {interval}",
-                            elapsed.as_secs_f64()
-                        );
+    // Appends the result for one timeperiod to the response body.
+    let evaluate =
+        |interval: &aw_models::TimeInterval, body: &mut Vec<u8>| -> Result<(), HttpErrorJson> {
+            let started = Instant::now();
+            let body_start = body.len();
+            let result = aw_query::query_with_deadline(&query_code, interval, datastore, deadline);
+            match result {
+                Ok(data) => match serde_json::to_writer(&mut *body, &data) {
+                    Ok(()) => {
+                        // Serialization of a large result is part of the cost.
+                        let elapsed = started.elapsed();
+                        if elapsed >= SLOW_QUERY_THRESHOLD {
+                            info!(
+                                "Slow query ({:.1}s, {} bytes result) for timeperiod {interval}",
+                                elapsed.as_secs_f64(),
+                                body.len() - body_start
+                            );
+                        } else {
+                            debug!(
+                                "Query took {:.3}s for timeperiod {interval}",
+                                elapsed.as_secs_f64()
+                            );
+                        }
+                        Ok(())
                     }
-                    Ok(Arc::from(serialized.as_str()))
-                }
+                    Err(e) => {
+                        warn!("Failed to serialize query result: {e}");
+                        Err(HttpErrorJson::new(
+                            Status::InternalServerError,
+                            e.to_string(),
+                        ))
+                    }
+                },
                 Err(e) => {
-                    warn!("Failed to serialize query result: {e}");
-                    Err(HttpErrorJson::new(
-                        Status::InternalServerError,
-                        e.to_string(),
-                    ))
+                    warn!(
+                        "Query failed after {:.1}s for timeperiod {interval}: {:?}",
+                        started.elapsed().as_secs_f64(),
+                        e
+                    );
+                    Err(HttpErrorJson::new(query_error_status(&e), e.to_string()))
                 }
-            },
-            Err(e) => {
-                warn!(
-                    "Query failed after {:.1}s for timeperiod {interval}: {:?}",
-                    started.elapsed().as_secs_f64(),
-                    e
-                );
-                Err(HttpErrorJson::new(query_error_status(&e), e.to_string()))
             }
-        }
-    };
+        };
 
     // The budget also covers cache hits and response assembly: a request
     // that repeats a large cached period many times is bounded too.
@@ -276,7 +280,7 @@ pub fn query(
     };
     let past_deadline = || deadline.is_some_and(|d| Instant::now() >= d);
 
-    let mut bodies: Vec<Arc<str>> = Vec::with_capacity(intervals.len());
+    let mut body: Vec<u8> = vec![b'['];
     for (i, interval) in intervals.iter().enumerate() {
         if past_deadline() {
             return Err(budget_exceeded(&format!(
@@ -285,40 +289,35 @@ pub fn query(
                 intervals.len()
             )));
         }
+        if i > 0 {
+            body.push(b',');
+        }
         let period = (interval.start().to_owned(), interval.end().to_owned());
-        if use_cache && state.query_cache.cacheable(period) {
-            let key = CacheKey::new(&query_code, period).after_repairs(repairs);
-            if let Some(cached) = state.query_cache.get(&key) {
-                bodies.push(cached);
-                continue;
-            }
-            let serialized = evaluate(interval)?;
-            if store_results {
-                state
-                    .query_cache
-                    .put(key, period, Arc::clone(&serialized), request_generation);
-            }
-            bodies.push(serialized);
+        if !(use_cache && state.query_cache.cacheable(period)) {
+            evaluate(interval, &mut body)?;
             continue;
         }
-        bodies.push(evaluate(interval)?);
+        let key = CacheKey::new(&query_code, period).after_repairs(repairs);
+        if let Some(cached) = state.query_cache.get(&key) {
+            body.extend_from_slice(cached.as_bytes());
+            continue;
+        }
+        let start = body.len();
+        evaluate(interval, &mut body)?;
+        if store_results {
+            // JSON is always UTF-8.
+            if let Ok(serialized) = std::str::from_utf8(&body[start..]) {
+                state
+                    .query_cache
+                    .put(key, period, Arc::from(serialized), request_generation);
+            }
+        }
     }
 
     if past_deadline() {
         return Err(budget_exceeded("building the response"));
     }
 
-    // Join the already-serialized results into the JSON array response body.
-    // The parts come either from the cache or from a single serialization, so
-    // no per-request `Value` copy is built.
-    let mut body = String::with_capacity(2 + bodies.len() * 16);
-    body.push('[');
-    for (i, part) in bodies.iter().enumerate() {
-        if i > 0 {
-            body.push(',');
-        }
-        body.push_str(part);
-    }
-    body.push(']');
+    body.push(b']');
     Ok(RawJson(body))
 }

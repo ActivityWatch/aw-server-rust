@@ -670,6 +670,10 @@ impl DatastoreWorker {
             }
             conn.pragma_update(None, "synchronous", "FULL")
                 .expect("Failed to set synchronous=FULL");
+            // Overwrite deleted events. SQLite only marks their space as free
+            // otherwise, and the text stays readable in the file.
+            conn.pragma_update_and_check(None, "secure_delete", "ON", |_| Ok(()))
+                .expect("Failed to set secure_delete=ON");
         }
 
         // After the WAL switch: that needs an exclusive lock a concurrent

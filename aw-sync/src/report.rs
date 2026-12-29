@@ -136,11 +136,9 @@ impl SyncReport {
     /// pass before didn't have are logged; the report always keeps all.
     pub fn capture_discovery_warnings(&mut self, warnings: Vec<String>) {
         static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-        for line in new_lines(&logged, &warnings) {
+        for line in take_new_lines(&LOGGED, &warnings) {
             warn!("{line}");
         }
-        logged.clone_from(&warnings);
         self.warnings.extend(warnings);
     }
 
@@ -302,9 +300,12 @@ impl SyncReport {
     }
 }
 
-/// The lines of `now` that `before` doesn't have.
-fn new_lines<'a>(before: &[String], now: &'a [String]) -> Vec<&'a String> {
-    now.iter().filter(|line| !before.contains(line)).collect()
+/// The lines of `now` that `last` doesn't have. `now` is the new `last`.
+fn take_new_lines<'a>(last: &Mutex<Vec<String>>, now: &'a [String]) -> Vec<&'a String> {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    let new = now.iter().filter(|line| !last.contains(line)).collect();
+    *last = now.to_vec();
+    new
 }
 
 impl PeerReport {
@@ -574,33 +575,36 @@ mod tests {
         assert!(text.contains("skipped  duplicate device_id abc"));
     }
 
-    /// ActivityWatch/aw-server-rust#682 / #695: a pass that finds zero peers
-    /// must still produce a report saying so — `peers: []` plus the discovery
-    /// warnings. Logging them and discarding the report was the silent failure.
     #[test]
-    fn repeated_discovery_warnings_stay_on_the_report_but_are_logged_once() {
+    fn only_new_discovery_warnings_are_logged() {
         let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let first = lines(&["2 skipped", "a", "b"]);
-        assert_eq!(new_lines(&[], &first).len(), 3);
-        assert!(new_lines(&first, &first).is_empty());
-        assert_eq!(
-            new_lines(&first, &lines(&["1 skipped", "a"])),
-            ["1 skipped"]
-        );
+        let last = Mutex::default();
+        let (both, one) = (lines(&["2 skipped", "a", "b"]), lines(&["1 skipped", "a"]));
+        assert_eq!(take_new_lines(&last, &both), ["2 skipped", "a", "b"]);
+        assert!(take_new_lines(&last, &both).is_empty());
+        assert_eq!(take_new_lines(&last, &one), ["1 skipped"]);
+        assert_eq!(take_new_lines(&last, &both), ["2 skipped", "b"]);
+    }
 
+    #[test]
+    fn the_report_keeps_discovery_warnings_that_are_not_logged_again() {
+        let warnings = vec!["2 skipped".to_string(), "a".to_string()];
         for _ in 0..2 {
             let mut report = SyncReport::new(SyncMode::Pull);
-            report.capture_discovery_warnings(first.clone());
-            assert_eq!(report.warnings, first);
-            assert!(report.summary_message().contains("2 skipped; a; b"));
+            report.capture_discovery_warnings(warnings.clone());
+            assert_eq!(report.warnings, warnings);
+            assert!(report.summary_message().ends_with("; 2 skipped; a"));
             let short = report.short_summary_message();
             assert!(
-                short.ends_with("; 3 line(s) of warnings, see `aw-sync status`"),
+                short.ends_with("; 2 line(s) of warnings, see `aw-sync status`"),
                 "{short}"
             );
         }
     }
 
+    /// ActivityWatch/aw-server-rust#682 / #695: a pass that finds zero peers
+    /// must still produce a report saying so — `peers: []` plus the discovery
+    /// warnings. Logging them and discarding the report was the silent failure.
     #[test]
     fn zero_peer_pass_reports_empty_peers_and_captures_discovery_warnings() {
         let root = std::env::temp_dir().join(format!(

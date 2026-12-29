@@ -285,6 +285,31 @@ mod tests {
         assert!(changed(&b, &[a]));
     }
 
+    /// A pass looks at the folder twice, and only the first look also sees the
+    /// legacy layout. The second must not make the next pass's choice look new.
+    #[test]
+    fn a_device_in_both_layouts_is_logged_once() {
+        let root = temp_sync_root();
+        let device = "device-both-layouts";
+        write_remote_db(&root, "host", device, 64);
+        write_remote_db(&root, "host-old", device, 8);
+        fs::create_dir_all(root.join(device)).unwrap();
+        fs::write(root.join(device).join("test.db"), [0u8; 16]).unwrap();
+
+        let selection = crate::sync::discover_peers(&root, "own-device").unwrap();
+        let found: Vec<_> = selection.selected.iter().map(|d| d.path.clone()).collect();
+        super::pull_discovery_warnings(&root, Some("own-device"), &found);
+        fs::remove_dir_all(&root).unwrap();
+
+        let losers: Vec<_> = selection.skipped.into_iter().map(|s| s.db).collect();
+        assert_eq!(losers.len(), 2);
+        assert!(!super::selection_changed(
+            device,
+            &selection.selected[0],
+            &losers
+        ));
+    }
+
     #[test]
     fn select_remote_dbs_detailed_reports_duplicate_skips() {
         let winner = super::RemoteDb {
@@ -625,7 +650,7 @@ pub(crate) struct RemoteSelection {
 /// bucket hostname, so both land in the same destination bucket, and resume
 /// then silently drops the older history. See ActivityWatch/aw-server-rust#683.
 pub(crate) fn select_remote_dbs_by_device_id(dbs: Vec<RemoteDb>) -> Vec<RemoteDb> {
-    select_remote_dbs_detailed(dbs).selected
+    select_remote_dbs(dbs, |_, _, _| {}).selected
 }
 
 /// Index of the database to import among `(path, size)` candidates.
@@ -663,8 +688,16 @@ pub(crate) fn select_best_candidate(candidates: &[(PathBuf, u64)]) -> Option<usi
 }
 
 /// Same collapse as [`select_remote_dbs_by_device_id`], but keeps the losers
-/// so a `SyncReport` can record `PeerOutcome::Skipped` instead of a log line.
+/// so a `SyncReport` can record `PeerOutcome::Skipped`, and logs them.
 pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection {
+    select_remote_dbs(dbs, log_selection)
+}
+
+/// `on_duplicates` gets the device ID, the database in use and the others.
+fn select_remote_dbs(
+    dbs: Vec<RemoteDb>,
+    on_duplicates: impl Fn(&str, &RemoteDb, &[RemoteDb]),
+) -> RemoteSelection {
     let mut by_device: HashMap<String, Vec<RemoteDb>> = HashMap::new();
     for db in dbs {
         by_device.entry(db.device_id.clone()).or_default().push(db);
@@ -679,23 +712,7 @@ pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection 
         let winner = group.swap_remove(winner_idx);
         let losers: Vec<RemoteDb> = group;
         if !losers.is_empty() {
-            let skip_paths: Vec<String> = losers
-                .iter()
-                .map(|d| format!("{} ({} bytes)", d.path.display(), d.size))
-                .collect();
-            let level = if selection_changed(&device_id, &winner, &losers) {
-                log::Level::Warn
-            } else {
-                log::Level::Debug
-            };
-            log!(
-                level,
-                "device_id {device_id} has {} databases; using {} ({} bytes), skipping: {:?}",
-                losers.len() + 1,
-                winner.path.display(),
-                winner.size,
-                skip_paths
-            );
+            on_duplicates(&device_id, &winner, &losers);
             for db in losers {
                 let reason = format!(
                     "duplicate device_id {device_id}; kept {}",
@@ -714,6 +731,26 @@ pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection 
     });
     skipped.sort_by(|a, b| a.db.path.cmp(&b.db.path));
     RemoteSelection { selected, skipped }
+}
+
+fn log_selection(device_id: &str, winner: &RemoteDb, losers: &[RemoteDb]) {
+    let level = if selection_changed(device_id, winner, losers) {
+        log::Level::Warn
+    } else {
+        log::Level::Debug
+    };
+    let skip_paths: Vec<String> = losers
+        .iter()
+        .map(|d| format!("{} ({} bytes)", d.path.display(), d.size))
+        .collect();
+    log!(
+        level,
+        "device_id {device_id} has {} databases; using {} ({} bytes), skipping: {:?}",
+        losers.len() + 1,
+        winner.path.display(),
+        winner.size,
+        skip_paths
+    );
 }
 
 /// Whether this process last chose differently among this device's databases.

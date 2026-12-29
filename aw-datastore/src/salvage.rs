@@ -8,7 +8,7 @@
 //! Buckets and settings must be complete: events without their bucket can't be
 //! shown, and without its settings the server would record what the privacy
 //! filters are there to keep out. If they are not, the file stays as it was.
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, Row};
 
 use crate::datastore::{DatastoreInstance, MIN_READ_COMPAT_DB_VERSION, NEWEST_DB_VERSION};
+
+/// Keeps the start from taking minutes. About 160 fail for each damaged page.
+const MAX_FAILED_READS: usize = 1_000_000;
 
 pub(crate) struct Salvaged {
     /// Where the damaged file was kept.
@@ -50,8 +53,18 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
     let path = target.as_str();
     let now = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let copy = format!("{path}.corrupt-{now}");
-    let new = format!("{path}.salvaged");
+    let new = format!("{path}.salvaging");
+    let done = format!("{path}.salvaged");
+    if let Some(events) = unfinished_replacement(path, &done) {
+        replace(path, &done, &copy)?;
+        return Ok(Salvaged {
+            copy: newest_copy(path).unwrap_or_default(),
+            events,
+            lost: None,
+        });
+    }
     let read = remove(&new)
+        .and_then(|()| remove(&done))
         .and_then(|()| copy_file(path, &copy))
         .and_then(|()| match Path::new(&wal(path)).exists() {
             true => copy_file(&wal(path), &wal(&copy)),
@@ -64,6 +77,8 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
             fs::metadata(path)
                 .and_then(|meta| fs::set_permissions(&new, meta.permissions()))
                 .map_err(|e| format!("could not set the permissions: {e}"))?;
+            // Under this name it is complete.
+            fs::rename(&new, &done).map_err(|e| format!("could not rename the new file: {e}"))?;
             Ok(counts)
         });
     let _ = remove(&format!("{copy}-shm"));
@@ -71,7 +86,7 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
     if fs::metadata(wal(&copy)).is_ok_and(|meta| meta.len() == 0) {
         let _ = remove(&wal(&copy));
     }
-    match read.and_then(|counts| replace(path, &new, &copy).map(|()| counts)) {
+    match read.and_then(|counts| replace(path, &done, &copy).map(|()| counts)) {
         Ok((events, lost)) => Ok(Salvaged {
             copy: PathBuf::from(copy),
             events,
@@ -79,12 +94,42 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
         }),
         Err(e) => {
             // The file is as it was, so don't leave another copy on every start.
-            for file in [&new, &format!("{new}-journal"), &copy, &wal(&copy)] {
+            for file in [&new, &format!("{new}-journal"), &done, &copy, &wal(&copy)] {
                 let _ = remove(file);
             }
             Err(e)
         }
     }
+}
+
+/// How many events are in the new file at `done`, if the computer stopped after
+/// the WAL of the database at `path` was removed and before `done` took its place.
+/// Reading the database again would then miss what was only in the WAL.
+fn unfinished_replacement(path: &str, done: &str) -> Option<usize> {
+    if fs::metadata(wal(path)).is_ok_and(|meta| meta.len() > 0) {
+        return None;
+    }
+    // Written to since, or replaced by hand: then `done` is out of date.
+    let modified = |path: &str| fs::metadata(path)?.modified();
+    if modified(path).ok()? > modified(done).ok()? {
+        return None;
+    }
+    let conn = Connection::open_with_flags(done, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    conn.query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+        .ok()
+}
+
+fn newest_copy(path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    let prefix = format!("{}.corrupt-", path.file_name()?.to_str()?);
+    fs::read_dir(path.parent()?)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|file| {
+            let name = file.file_name().and_then(|name| name.to_str());
+            name.is_some_and(|name| name.starts_with(&prefix) && name.ends_with('Z'))
+        })
+        .max()
 }
 
 /// Put `new` in the place of the database at `path`, of which `copy` is a copy.
@@ -262,19 +307,6 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
              WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
         )
         .map_err(text)?;
-    // Every lookup starts at the root of the table. Without it nothing is left.
-    let reachable = |id: i64, select: &mut rusqlite::Statement| {
-        select
-            .query(params![id, id])
-            .and_then(|mut rows| rows.next().map(|_| ()))
-            .is_ok()
-    };
-    if ![1, last_id / 2, last_id]
-        .into_iter()
-        .any(|id| reachable(id, &mut select))
-    {
-        return Err("could not read any events".to_string());
-    }
     let mut insert = new
         .prepare(
             "INSERT OR IGNORE INTO events (id, bucketrow, starttime, endtime, data)
@@ -283,39 +315,48 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
         .map_err(text)?;
 
     let mut saved = 0;
-    // Read on until a damaged page, then halve what is left around it.
-    let mut ranges = vec![(1, last_id)];
-    while let Some((first, last)) = ranges.pop() {
-        let mut next = first;
-        let mut rows = select.query(params![first, last]).map_err(text)?;
-        loop {
-            match rows.next() {
-                Ok(Some(row)) => {
-                    let id: i64 = row.get(0).map_err(text)?;
-                    // A damaged page can also give rows that make no sense,
-                    // with a number that was already read, say.
-                    next = next.max(id + 1);
-                    let Ok((id, bucket, start, end, data)) = event_row(row) else {
-                        continue;
-                    };
-                    if !buckets.contains(&bucket) || start > end {
-                        continue;
+    let mut failed = 0;
+    // Numbers below 1 only come from a client that chose them.
+    for (first, last, attempts) in [(1, last_id, MAX_FAILED_READS), (i64::MIN, 0, 0)] {
+        // Read on until a damaged page, then halve what is left around it. The
+        // widest ranges come first, for when there is too much damage to finish.
+        let mut ranges = VecDeque::from([(first, last)]);
+        while let Some((first, last)) = ranges.pop_front() {
+            let mut next = first;
+            let mut rows = select.query(params![first, last]).map_err(text)?;
+            loop {
+                match rows.next() {
+                    Ok(Some(row)) => {
+                        let id: i64 = row.get(0).map_err(text)?;
+                        // A damaged page can also give rows that make no sense,
+                        // with a number that was already read, say.
+                        next = next.max(id.saturating_add(1));
+                        let Ok((id, bucket, start, end, data)) = event_row(row) else {
+                            continue;
+                        };
+                        if !buckets.contains(&bucket) {
+                            continue;
+                        }
+                        saved += insert
+                            .execute(params![id, bucket, start, end, data])
+                            .map_err(text)?;
                     }
-                    saved += insert
-                        .execute(params![id, bucket, start, end, data])
-                        .map_err(text)?;
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    if next < last {
-                        let middle = next + (last - next) / 2;
-                        ranges.push((middle + 1, last));
-                        ranges.push((next, middle));
+                    Ok(None) => break,
+                    Err(_) => {
+                        failed += 1;
+                        if next < last && failed < attempts {
+                            let middle = next + (last - next) / 2;
+                            ranges.push_back((next, middle));
+                            ranges.push_back((middle + 1, last));
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
+    }
+    if saved == 0 && failed > 0 {
+        return Err("could not read any events".to_string());
     }
     // Numbers of lost events must not be used again.
     new.execute("DELETE FROM sqlite_sequence WHERE name = 'events'", [])

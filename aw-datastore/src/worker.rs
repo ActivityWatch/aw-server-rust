@@ -2451,6 +2451,74 @@ mod integrity_tests {
     }
 
     #[test]
+    fn damage_at_the_start_middle_and_end_is_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        for i in [0, 2499, 4999] {
+            overwrite_page_with(&path, &format!("window {i:0>100}"));
+        }
+        let saved = salvage(&path).unwrap().events;
+        assert!((4800..5000).contains(&saved), "{saved}");
+    }
+
+    /// If the page above all events is lost there is nothing to start with.
+    #[test]
+    fn nothing_changes_if_no_event_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = damaged_db(&dir, "events");
+        let before = std::fs::read(&path).unwrap();
+        assert!(salvage(&path).err().unwrap().contains("any events"));
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn events_with_unusual_numbers_and_durations_are_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO events (id, bucketrow, starttime, endtime, data)
+             SELECT -7, id, 5, 5, '{}' FROM buckets UNION ALL
+             SELECT 0, id, 5, 5, '{}' FROM buckets UNION ALL
+             SELECT 6000, id, 9, 5, '{}' FROM buckets;",
+        )
+        .unwrap();
+        conn.close().unwrap();
+        assert_eq!(salvage(&path).unwrap().events, 5003);
+    }
+
+    /// The computer stopped again after the WAL was removed.
+    #[test]
+    fn interrupted_salvage_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let done = format!("{path}.salvaged");
+        std::fs::copy(&path, &done).unwrap();
+        // In the damaged file there is one event less.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM events WHERE id = 1", []).unwrap();
+        conn.close().unwrap();
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let set_modified = |path: &str, time| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let damaged = std::fs::read(&path).unwrap();
+
+        set_modified(&path, older);
+        assert_eq!(salvage(&path).unwrap().events, 5000);
+        assert!(!std::path::Path::new(&done).exists());
+
+        // A database that was used since is newer than that file.
+        std::fs::rename(&path, &done).unwrap();
+        std::fs::write(&path, damaged).unwrap();
+        set_modified(&done, older);
+        assert_eq!(salvage(&path).unwrap().events, 4999);
+        assert!(!std::path::Path::new(&done).exists());
+    }
+
+    #[test]
     fn numbers_are_not_reused_if_no_event_is_left() {
         let dir = tempfile::tempdir().unwrap();
         let path = full_db(&dir);

@@ -406,6 +406,37 @@ mod tests {
         assert_eq!(allow_origin(&res), None, "query readable by any extension");
     }
 
+    /// The testing profile admits every `chrome-extension://` origin, so the
+    /// test above cannot show it for the official one. The default profile (what
+    /// a user runs on port 5600) lists that origin explicitly.
+    #[test]
+    fn test_official_chrome_extension_may_query_in_default_profile() {
+        let client = client();
+        let official = super::OFFICIAL_CHROME_EXTENSION_ORIGIN;
+
+        let res = client
+            .post("/api/0/query")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", official))
+            .body(QUERY_BODY)
+            .dispatch();
+        assert_eq!(res.status(), Status::Ok, "popup query blocked");
+        assert_eq!(allow_origin(&res).as_deref(), Some(official));
+
+        let res = client
+            .options("/api/0/query")
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", official))
+            .header(Header::new("Access-Control-Request-Method", "POST"))
+            .header(Header::new(
+                "Access-Control-Request-Headers",
+                "content-type",
+            ))
+            .dispatch();
+        assert_eq!(allow_origin(&res).as_deref(), Some(official));
+    }
+
     /// The exemption is for the one origin, not for anything that starts with it.
     #[test]
     fn test_official_chrome_extension_exemption_is_exact() {

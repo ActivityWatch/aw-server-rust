@@ -17,6 +17,73 @@ use crate::endpoints::{lock_ignoring_poison, HttpErrorJson, ServerState};
 /// trace in the log (ActivityWatch/aw-server-rust#805).
 const SLOW_QUERY_THRESHOLD: Duration = Duration::from_secs(1);
 
+/// Schedules an allocator trim when a slow request ends, on every return path
+/// and after its results are freed.
+struct TrimAfterSlowRequest(Instant);
+
+impl Drop for TrimAfterSlowRequest {
+    fn drop(&mut self) {
+        if self.0.elapsed() >= SLOW_QUERY_THRESHOLD {
+            schedule_allocator_trim();
+        }
+    }
+}
+
+/// Ask glibc to return freed heap arenas to the OS. Without this, a single
+/// year-scale query leaves 1.8–3.3 GiB of RSS retained indefinitely.
+///
+/// Runs on a background thread, so the response doesn't wait for it. Other
+/// threads can briefly wait for an arena while it is being trimmed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn schedule_allocator_trim() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+    }
+
+    static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    if REQUESTS.fetch_add(1, Ordering::AcqRel) > 0 {
+        return; // the running trim sees this request and goes again
+    }
+
+    let spawned = std::thread::Builder::new()
+        .name("malloc-trim".to_string())
+        .spawn(|| {
+            run_until_no_new_requests(&REQUESTS, || {
+                // SAFETY: `malloc_trim(0)` is a thread-safe glibc function with no
+                // preconditions; it returns freed heap pages to the OS.
+                unsafe {
+                    malloc_trim(0);
+                }
+            })
+        });
+    if spawned.is_err() {
+        REQUESTS.store(0, Ordering::Release);
+    }
+}
+
+/// Run `work`, and again if a request arrived meanwhile: a query that ends
+/// during a trim may have freed memory the trim had already passed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn run_until_no_new_requests(requests: &std::sync::atomic::AtomicUsize, mut work: impl FnMut()) {
+    use std::sync::atomic::Ordering;
+
+    loop {
+        let seen = requests.load(Ordering::Acquire);
+        work();
+        if requests
+            .compare_exchange(seen, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn schedule_allocator_trim() {}
+
 fn query_error_status(e: &QueryError) -> Status {
     match e {
         // BucketQueryError also wraps datastore failures, which are server
@@ -40,6 +107,24 @@ fn query_error_status(e: &QueryError) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn trim_runs_again_for_a_request_that_arrives_during_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = AtomicUsize::new(1);
+        let mut runs = 0;
+        run_until_no_new_requests(&requests, || {
+            runs += 1;
+            if runs == 1 {
+                // Two queries end during the first trim: one more run covers both.
+                requests.fetch_add(2, Ordering::AcqRel);
+            }
+        });
+        assert_eq!(runs, 2);
+        assert_eq!(requests.load(Ordering::Acquire), 0); // the next request starts a trim
+    }
 
     #[test]
     fn query_error_status_distinguishes_client_and_server_errors() {
@@ -84,6 +169,8 @@ pub fn query(
     let use_cache = state.query_cache_enabled && cache.unwrap_or(true);
     let datastore = state.query_datastore();
     let request_start = Instant::now();
+    // Declared before anything large, so it is dropped after it.
+    let _trim = TrimAfterSlowRequest(request_start);
     // Write generation every cached result is checked against. Recorded
     // before the flush below: a write after this point may be missing from
     // what the reader returns (it was not flushed), so `put` must refuse to

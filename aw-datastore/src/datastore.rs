@@ -534,7 +534,11 @@ pub(crate) fn parse_event_row(
     let id = row.get(0)?;
     let mut starttime_ns: i64 = row.get(1)?;
     let mut endtime_ns: i64 = row.get(2)?;
-    let data_str: String = row.get(3)?;
+    let data_ref = row.get_ref(3)?;
+    // A bare `?` would drop the column and stored type from the error.
+    let data_str = data_ref.as_str().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(3, data_ref.data_type(), Box::new(err))
+    })?;
 
     if let Some((starttime_filter_ns, endtime_filter_ns)) = clip {
         if starttime_ns < starttime_filter_ns {
@@ -547,7 +551,7 @@ pub(crate) fn parse_event_row(
     let duration_ns = endtime_ns - starttime_ns;
 
     let data: serde_json::map::Map<String, Value> =
-        serde_json::from_str(&data_str).map_err(|err| {
+        serde_json::from_str(data_str).map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(err))
         })?;
 
@@ -3214,5 +3218,26 @@ mod interval_bound_tests {
         let found = ds.get_events(&conn, "b", s, e, None).unwrap();
         conn.execute_batch("COMMIT").unwrap();
         assert_eq!(found.len(), 1, "long event restored by rollback was hidden");
+    }
+
+    #[test]
+    fn unreadable_event_data_names_the_column_and_stored_type() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (value, stored_type) in [
+            ("x'00'", "Blob"),
+            ("NULL", "Null"),
+            ("CAST(x'ff' AS TEXT)", "Text"),
+        ] {
+            let err = conn
+                .query_row(&format!("SELECT 1, 0, 1, {value}"), [], |row| {
+                    parse_event_row(row, None)
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("type {stored_type} at index: 3")),
+                "{value}: {err}"
+            );
+        }
     }
 }

@@ -311,6 +311,68 @@ mod tests {
     }
 
     #[test]
+    fn a_returning_duplicate_is_warned_again() {
+        use std::sync::Mutex;
+
+        struct Capture(Mutex<Vec<String>>);
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if record.level() == log::Level::Warn {
+                    self.0.lock().unwrap().push(record.args().to_string());
+                }
+            }
+            fn flush(&self) {}
+        }
+        static LOG: Capture = Capture(Mutex::new(Vec::new()));
+        log::set_logger(&LOG).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+
+        for legacy_duplicate in [false, true] {
+            let root = temp_sync_root();
+            let device = format!("returning-{}", super::unique_test_suffix());
+            let winner = write_remote_db(&root, "host", &device, 64);
+            let duplicate = if legacy_duplicate {
+                let dir = root.join(&device);
+                fs::create_dir_all(&dir).unwrap();
+                let db = dir.join("test.db");
+                fs::write(&db, [0u8; 8]).unwrap();
+                db
+            } else {
+                write_remote_db(&root, "old-host", &device, 8)
+            };
+            let count = || {
+                LOG.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| line.starts_with(&format!("device_id {device} has")))
+                    .count()
+            };
+            let discover = || {
+                let selection = crate::sync::discover_peers(&root, "own-device").unwrap();
+                let found: Vec<_> = selection.selected.iter().map(|d| d.path.clone()).collect();
+                super::pull_discovery_warnings(&root, Some("own-device"), &found);
+            };
+            discover();
+            discover();
+            assert_eq!(count(), 1, "unchanged duplicates should warn once");
+            fs::remove_file(&duplicate).unwrap();
+            discover();
+            assert_eq!(count(), 1, "a single database is not a warning");
+            fs::write(&duplicate, [0u8; 8]).unwrap();
+            discover();
+            assert_eq!(count(), 2, "a returning duplicate must warn again");
+            fs::write(&winner, [0u8; 96]).unwrap();
+            discover();
+            assert_eq!(count(), 2, "size alone must not repeat the warning");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn select_remote_dbs_detailed_reports_duplicate_skips() {
         let winner = super::RemoteDb {
             hostname: "host-a".into(),
@@ -693,10 +755,10 @@ pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection 
     select_remote_dbs(dbs, log_selection)
 }
 
-/// `on_duplicates` gets the device ID, the database in use and the others.
+/// `on_selection` gets each device ID, the database in use and any duplicates.
 fn select_remote_dbs(
     dbs: Vec<RemoteDb>,
-    on_duplicates: impl Fn(&str, &RemoteDb, &[RemoteDb]),
+    on_selection: impl Fn(&str, &RemoteDb, &[RemoteDb]),
 ) -> RemoteSelection {
     let mut by_device: HashMap<String, Vec<RemoteDb>> = HashMap::new();
     for db in dbs {
@@ -711,8 +773,10 @@ fn select_remote_dbs(
         let winner_idx = select_best_candidate(&candidates).expect("device_id group is non-empty");
         let winner = group.swap_remove(winner_idx);
         let losers: Vec<RemoteDb> = group;
+        // Observe single-database choices too, so a resolved duplicate can
+        // warn again if its old folder returns on a later pass.
+        on_selection(&device_id, &winner, &losers);
         if !losers.is_empty() {
-            on_duplicates(&device_id, &winner, &losers);
             for db in losers {
                 let reason = format!(
                     "duplicate device_id {device_id}; kept {}",
@@ -734,7 +798,11 @@ fn select_remote_dbs(
 }
 
 fn log_selection(device_id: &str, winner: &RemoteDb, losers: &[RemoteDb]) {
-    let level = if selection_changed(device_id, winner, losers) {
+    let changed = selection_changed(device_id, winner, losers);
+    if losers.is_empty() {
+        return;
+    }
+    let level = if changed {
         log::Level::Warn
     } else {
         log::Level::Debug
@@ -763,6 +831,9 @@ fn selection_changed(device_id: &str, winner: &RemoteDb, losers: &[RemoteDb]) ->
     paths.sort_unstable();
     paths.insert(0, winner.path.clone());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if losers.is_empty() {
+        return last.remove(device_id).is_some();
+    }
     if last.get(device_id) == Some(&paths) {
         return false;
     }
@@ -977,13 +1048,29 @@ pub struct SyncDirEntry {
 
 impl SyncDirEntry {
     pub fn diagnostic_line(&self) -> String {
-        let size = self
-            .db_size
-            .map(format_bytes)
-            .unwrap_or_else(|| "-".to_string());
+        self.format_diagnostic(true)
+    }
+
+    // File growth is not a discovery change. Status keeps the size column,
+    // but repeated daemon warnings describe only the layout and paths.
+    fn discovery_line(&self) -> String {
+        self.format_diagnostic(false)
+    }
+
+    fn format_diagnostic(&self, include_size: bool) -> String {
+        let size = if include_size {
+            format!(
+                "  {}",
+                self.db_size
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "-".to_string())
+            )
+        } else {
+            String::new()
+        };
         let layout = self.layout.map(|l| l.as_str()).unwrap_or("-");
         let mut line = format!(
-            "  [{:<12} {layout}] {}  {size}",
+            "  [{:<12} {layout}] {}{size}",
             self.kind.as_str(),
             self.path.display()
         );
@@ -1414,7 +1501,7 @@ pub fn pull_discovery_warnings(
             );
         } else {
             for entry in &scan {
-                lines.push(entry.diagnostic_line());
+                lines.push(entry.discovery_line());
             }
         }
     } else {
@@ -1434,7 +1521,7 @@ pub fn pull_discovery_warnings(
                 unreadable.len()
             ));
             for entry in unreadable {
-                lines.push(entry.diagnostic_line());
+                lines.push(entry.discovery_line());
             }
         }
         if !missed.is_empty() {
@@ -1443,7 +1530,7 @@ pub fn pull_discovery_warnings(
                 missed.len()
             ));
             for entry in missed {
-                lines.push(entry.diagnostic_line());
+                lines.push(entry.discovery_line());
             }
         }
     }

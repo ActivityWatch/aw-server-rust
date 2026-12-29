@@ -132,8 +132,8 @@ impl SyncReport {
     /// [`Self::capture_warnings`] for what the sync folder looks like.
     ///
     /// That is the same on nearly every pass of the daemon, and a folder with
-    /// many skipped databases takes hundreds of lines. So only lines that the
-    /// pass before didn't have are logged; the report always keeps all.
+    /// many skipped databases takes hundreds of lines. Log the complete block
+    /// only when it changes; the report always keeps all of it.
     pub fn capture_discovery_warnings(&mut self, warnings: Vec<String>) {
         static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
         for line in take_new_lines(&LOGGED, &warnings) {
@@ -300,10 +300,15 @@ impl SyncReport {
     }
 }
 
-/// The lines of `now` that `last` doesn't have. `now` is the new `last`.
+/// Log a changed discovery snapshot as a whole: its headings and entries
+/// explain one another. `now` is the new `last`, including an empty snapshot.
 fn take_new_lines<'a>(last: &Mutex<Vec<String>>, now: &'a [String]) -> Vec<&'a String> {
     let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
-    let new = now.iter().filter(|line| !last.contains(line)).collect();
+    let new = if last.as_slice() == now {
+        Vec::new()
+    } else {
+        now.iter().collect()
+    };
     *last = now.to_vec();
     new
 }
@@ -576,14 +581,44 @@ mod tests {
     }
 
     #[test]
-    fn only_new_discovery_warnings_are_logged() {
+    fn changed_discovery_warnings_are_logged_as_complete_snapshots() {
         let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let last = Mutex::default();
         let (both, one) = (lines(&["2 skipped", "a", "b"]), lines(&["1 skipped", "a"]));
         assert_eq!(take_new_lines(&last, &both), ["2 skipped", "a", "b"]);
         assert!(take_new_lines(&last, &both).is_empty());
-        assert_eq!(take_new_lines(&last, &one), ["1 skipped"]);
-        assert_eq!(take_new_lines(&last, &both), ["2 skipped", "b"]);
+        assert_eq!(take_new_lines(&last, &one), ["1 skipped", "a"]);
+        assert_eq!(take_new_lines(&last, &both), ["2 skipped", "a", "b"]);
+        assert!(take_new_lines(&last, &[]).is_empty());
+        assert_eq!(take_new_lines(&last, &both), ["2 skipped", "a", "b"]);
+    }
+
+    #[test]
+    fn growing_staging_db_does_not_repeat_discovery_warnings() {
+        let root = std::env::temp_dir().join(format!(
+            "aw-sync-growing-staging-{}",
+            crate::util::unique_test_suffix()
+        ));
+        let own = root.join("own-device");
+        fs::create_dir_all(&own).unwrap();
+        let db = own.join("test.db");
+        fs::write(&db, [0u8; 8]).unwrap();
+        let last = Mutex::default();
+        let warnings = crate::util::pull_discovery_warnings(&root, Some("own-device"), &[]);
+        assert_eq!(take_new_lines(&last, &warnings).len(), warnings.len());
+        fs::write(&db, vec![0u8; 200_000]).unwrap();
+        let grown = crate::util::pull_discovery_warnings(&root, Some("own-device"), &[]);
+        assert!(
+            take_new_lines(&last, &grown).is_empty(),
+            "size is not a layout change"
+        );
+        let mut report = SyncReport::new(SyncMode::Pull);
+        report.capture_discovery_warnings(grown.clone());
+        assert_eq!(
+            report.warnings, grown,
+            "reports still retain the full diagnostics"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

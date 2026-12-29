@@ -2525,13 +2525,41 @@ mod integrity_tests {
         conn.close().unwrap();
         assert_eq!(salvage(&path).unwrap().events, 5000);
 
-        // The page it is on can't be read, and neither can the last events.
-        let dir = tempfile::tempdir().unwrap();
-        let path = full_db(&dir);
-        overwrite_root(&path, "sqlite_sequence");
-        overwrite_page_with(&path, &format!("window {:0>100}", 4999));
-        let saved = salvage(&path).unwrap().events;
-        assert!((4900..5000).contains(&saved), "{saved}");
+        // The page it is on can't be read, and neither can some events.
+        for damaged in [vec![4999], vec![4095], vec![4095, 4999]] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            overwrite_root(&path, "sqlite_sequence");
+            for i in &damaged {
+                overwrite_page_with(&path, &format!("window {i:0>100}"));
+            }
+            let saved = salvage(&path).unwrap().events;
+            assert!((4900..5000).contains(&saved), "{damaged:?}: {saved}");
+        }
+    }
+
+    #[test]
+    fn recording_goes_on_after_a_very_high_number() {
+        for damaged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO events (id, bucketrow, starttime, endtime, data)
+                 SELECT 1 << 62, id, 5, 5, '{}' FROM buckets;
+                 DELETE FROM sqlite_sequence;",
+            )
+            .unwrap();
+            conn.close().unwrap();
+            if damaged {
+                overwrite_page_with(&path, &format!("window {:0>100}", 4999));
+            }
+            salvage(&path).unwrap();
+            let ds = Datastore::new(path, false);
+            ds.insert_events("b", &[event(9_000_000)]).unwrap();
+            ds.force_commit().unwrap();
+            ds.close();
+        }
     }
 
     #[test]

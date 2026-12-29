@@ -304,16 +304,23 @@ fn event_row(row: &Row) -> rusqlite::Result<EventRow> {
     ))
 }
 
-/// For when the number of the last event is lost: one that is less than twice as
-/// high, or 0 if no event is found. The page with the last events may be damaged
-/// too, so this looks for any event above 1, 2, 4 and so on.
+/// For when the number of the last event is lost. No event has a higher one than
+/// this, or 0 if no event is found.
 fn number_above_all_events(old: &Connection) -> rusqlite::Result<i64> {
     let mut select = old.prepare("SELECT 1 FROM events NOT INDEXED WHERE id >= ?1 LIMIT 1")?;
-    let highest = (0..63)
-        .rev()
-        .find(|power| matches!(select.exists([1i64 << power]), Ok(true)));
-    // The highest is 2^63 - 1, so don't go through 2^63.
-    Ok(highest.map_or(0, |power| ((1i64 << power) - 1) * 2 + 1))
+    let mut found = 0;
+    let mut next = Some(1i64);
+    while let Some(id) = next {
+        match select.exists([id]) {
+            Ok(true) => found = id,
+            Ok(false) => return Ok(id - 1),
+            // A damaged page, which can have more events after it.
+            Err(_) => {}
+        }
+        next = id.checked_add(id / 16 + 1);
+    }
+    // The page with the last event is damaged too. Leave room for what is around it.
+    Ok(found.saturating_mul(2))
 }
 
 fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
@@ -402,11 +409,12 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
         return Err("could not read any events".to_string());
     }
     // Numbers of lost events must not be used again.
+    // The highest possible number would leave none for new events.
     new.execute("DELETE FROM sqlite_sequence WHERE name = 'events'", [])
         .and_then(|_| {
             new.execute(
                 "INSERT INTO sqlite_sequence (name, seq) VALUES ('events', ?1)",
-                [last_id],
+                [last_id.min(i64::MAX / 2)],
             )
         })
         .map_err(text)?;

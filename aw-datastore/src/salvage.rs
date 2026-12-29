@@ -37,37 +37,40 @@ pub(crate) fn is_unreadable(path: &str) -> bool {
     read().is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt))
 }
 
-/// Two servers started at once would replace each other's files. The empty lock
-/// file stays: if it were removed, a third could lock a new one at the same time.
+/// The file a link points to, which is to be replaced and not the link.
+fn target(path: &str) -> Result<String, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(fs::canonicalize(path)
+            .map_err(|e| format!("could not follow the link: {e}"))?
+            .to_str()
+            .ok_or("the path is not valid UTF-8")?
+            .to_string()),
+        _ => Ok(path.to_string()),
+    }
+}
+
+/// Two servers started at once would replace each other's files, so wait for the
+/// other one. The empty lock file stays: if it were removed, a third could lock a
+/// new one at the same time.
 pub(crate) fn lock(path: &str) -> Result<fs::File, String> {
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(format!("{path}.salvage-lock"))
+        .open(format!("{}.salvage-lock", target(path)?))
         .map_err(|e| format!("could not create a lock: {e}"))?;
-    match lock.try_lock() {
-        Err(fs::TryLockError::WouldBlock) => {
-            Err("another process is saving its events right now".to_string())
-        }
+    if let Err(e) = lock.lock() {
         // Not every file system has locks.
-        _ => Ok(lock),
+        warn!("Could not lock {path}: {e}");
     }
+    Ok(lock)
 }
 
 /// Replace the database at `path` with a new one that has everything readable.
 ///
 /// Take the [`lock`] first. No connection to the database may be open. The damaged file is kept beside it.
 pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
-    // Replace the file a link points to, not the link.
-    let target = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)
-            .map_err(|e| format!("could not follow the link: {e}"))?
-            .to_str()
-            .ok_or("the path is not valid UTF-8")?
-            .to_string(),
-        _ => path.to_string(),
-    };
+    let target = target(path)?;
     let path = target.as_str();
     let now = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let copy = format!("{path}.corrupt-{now}");
@@ -179,6 +182,12 @@ pub(crate) fn replace(path: &str, new: &str, copy: &str) -> Result<(), String> {
         .and_then(|()| remove(&format!("{path}-shm")))
         .and_then(|()| {
             fs::rename(new, path).map_err(|e| format!("could not replace the file: {e}"))
+        })
+        .map(|()| {
+            // Before a new WAL is written for it.
+            if let Err(e) = sync_folder(path) {
+                warn!("Could not sync the folder of {path}: {e}");
+            }
         })
         .inspect_err(|_| {
             // Its events are needed again on the next start.

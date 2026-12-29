@@ -2120,7 +2120,7 @@ mod sqlite_readonly_uri_tests {
 
 #[cfg(test)]
 mod integrity_tests {
-    use super::{is_unreadable, lock, quick_check, rebuild_indexes, salvage, Datastore};
+    use super::{is_unreadable, quick_check, rebuild_indexes, salvage, Datastore};
     use crate::index_repair::replace_indexes;
     use crate::salvage::replace;
     use aw_models::Event;
@@ -2568,12 +2568,24 @@ mod integrity_tests {
     fn only_one_process_salvages() {
         let dir = tempfile::tempdir().unwrap();
         let path = full_db(&dir);
-        let first = lock(&path).unwrap();
-        assert!(lock(&path).err().unwrap().contains("another process"));
-        drop(first);
-        // The second one comes when the first is done.
-        super::salvage_or_panic(&path);
-        assert!(copies(&dir).is_empty());
+        #[cfg(unix)]
+        let path = {
+            let link = format!("{path}-link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            link
+        };
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 8192]).unwrap();
+        let salvages: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || super::salvage_or_panic(&path))
+            })
+            .collect();
+        for salvage in salvages {
+            salvage.join().unwrap();
+        }
+        assert_eq!(copies(&dir).len(), 1);
     }
 
     #[test]

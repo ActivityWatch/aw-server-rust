@@ -2806,6 +2806,77 @@ mod api_tests {
         assert_eq!(cache.stats().entries, 1);
     }
 
+    #[test]
+    fn compressed_cache_serves_the_original_query_json_with_a_small_budget() {
+        use chrono::{Duration, TimeZone, Utc};
+        use std::sync::Arc;
+
+        let mut state = endpoints::ServerState::new(
+            aw_datastore::Datastore::new_in_memory(false),
+            endpoints::AssetResolver::new(None),
+            "test_id".to_string(),
+        );
+        state.query_cache = Arc::new(endpoints::query_cache::QueryCache::with_limits(
+            100,
+            4096,
+            Duration::minutes(10),
+            100,
+        ));
+        let cache = Arc::clone(&state.query_cache);
+        let bucket: Bucket = serde_json::from_value(json!({
+            "id": "compressed", "type": "test", "client": "test", "hostname": "test"
+        }))
+        .unwrap();
+        state.datastore.create_bucket(&bucket).unwrap();
+        let start = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+        let events: Vec<_> = (0..100)
+            .map(|i| aw_models::Event {
+                timestamp: start + Duration::seconds(i * 10),
+                duration: Duration::seconds(10),
+                data: serde_json::from_value(
+                    json!({"app": "browser", "title": "Ångström 日本語 🦀"}),
+                )
+                .unwrap(),
+                ..Default::default()
+            })
+            .collect();
+        state
+            .datastore
+            .insert_events("compressed", &events)
+            .unwrap();
+        let client =
+            Client::untracked(endpoints::build_rocket(state, config::AWConfig::default())).unwrap();
+        let body = json!({
+            "timeperiods": ["2020-01-01T00:00:00Z/2020-01-02T00:00:00Z"],
+            "query": ["RETURN = query_bucket(\"compressed\");"]
+        })
+        .to_string();
+        let ask = |url| {
+            let response = client
+                .post(url)
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "127.0.0.1:5600"))
+                .body(&body)
+                .dispatch();
+            assert_eq!(response.status(), Status::Ok);
+            response.into_string().unwrap()
+        };
+        let first = ask("/api/0/query");
+        assert!(
+            first.len() > 4096,
+            "fixture must exceed the expanded budget"
+        );
+        assert_eq!(cache.stats().entries, 1);
+        assert!(cache.stats().bytes <= 4096);
+        assert_eq!(ask("/api/0/query"), first);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(ask("/api/0/query?cache=false"), first);
+        assert_eq!(cache.stats().hits, 1);
+        let parsed: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(parsed[0].as_array().unwrap().len(), 100);
+        assert_eq!(parsed[0][0]["data"]["title"], "Ångström 日本語 🦀");
+    }
+
     /// End-to-end check of the finished-period query cache: a past period is
     /// served from cache, and a write overlapping it invalidates the entry.
     #[test]

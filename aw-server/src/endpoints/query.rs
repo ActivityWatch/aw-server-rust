@@ -153,8 +153,8 @@ mod tests {
 /// an in-memory cache unless disabled per request with `?cache=false` or
 /// globally with `query_cache = false` in the config (see `query_cache`).
 ///
-/// Results are serialized once, into the same string the cache stores, so a
-/// cache miss does not pay a second full serialization for the response.
+/// Results are serialized once for the response; the cache stores a compressed
+/// copy. A cache miss does not pay a second full JSON serialization.
 #[post("/?<cache>", data = "<query_req>", format = "application/json")]
 pub fn query(
     query_req: ApiJson<Query>,

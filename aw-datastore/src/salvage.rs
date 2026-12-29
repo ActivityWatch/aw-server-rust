@@ -100,7 +100,8 @@ fn check_not_in_use(path: &str) -> Result<Exclusion, String> {
         {
             Err("another program is using it. Stop that program and start ActivityWatch again before you try anything else".to_string())
         }
-        // Other errors are from the damage.
+        // Other errors are from the damage. They stop any other connection from
+        // writing too, so there is nothing to exclude.
         Err(_) => Ok(Exclusion(None)),
     }
 }
@@ -578,7 +579,7 @@ fn number_above_all_events(old: &Connection) -> rusqlite::Result<i64> {
 /// The number of the first event, or 1 if none is lower. If the first page is
 /// damaged, no search from below gets past it, so go down from 0 until a page
 /// can't be read. Events between that one and the first page are then lost.
-fn lowest_id(old: &Connection) -> rusqlite::Result<i64> {
+pub(crate) fn lowest_id(old: &Connection) -> rusqlite::Result<i64> {
     let first = old.query_row(
         "SELECT id FROM events NOT INDEXED ORDER BY id LIMIT 1",
         [],
@@ -767,4 +768,41 @@ fn use_check_must_exclude_a_later_writer() {
     let other = Connection::open(path).unwrap();
     other.busy_timeout(std::time::Duration::ZERO).unwrap();
     assert!(other.execute("INSERT INTO test VALUES (1)", []).is_err());
+}
+
+/// SQLite doesn't give out the lock for a file that is too short. It must not
+/// let anyone else write to it either.
+#[test]
+fn nobody_can_write_to_a_cut_off_file() {
+    for (mode, with_wal) in [("DELETE", false), ("WAL", false), ("WAL", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = dir.path().join("whole.db");
+        let path = dir.path().join("cut.db");
+        let (whole, path) = (whole.to_str().unwrap(), path.to_str().unwrap());
+        let db = Connection::open(whole).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA journal_mode={mode}; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE test(value); INSERT INTO test VALUES (zeroblob(50000));
+             PRAGMA wal_checkpoint(TRUNCATE);"
+        ))
+        .unwrap();
+        if with_wal {
+            db.execute("INSERT INTO test VALUES (1)", []).unwrap();
+            fs::copy(wal(whole), wal(path)).unwrap();
+        }
+        fs::copy(whole, path).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 8192).unwrap();
+        drop(file);
+
+        let exclusion = check_not_in_use(path).unwrap();
+        let other = Connection::open(path).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let write = other.execute("INSERT INTO test VALUES (2)", []);
+        eprintln!(
+            "{mode} {with_wal}: held={} {write:?}",
+            exclusion.0.is_some()
+        );
+        assert!(write.is_err(), "{mode}, WAL: {with_wal}");
+    }
 }

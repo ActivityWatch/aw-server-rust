@@ -814,7 +814,10 @@ fn local_staging_db_path(remotedir: &Path) -> Result<PathBuf, Box<dyn Error>> {
 /// asked for.
 pub fn create_datastore(path: &Path) -> Result<Datastore, String> {
     let pathstr = utf8_db_path(path)?;
-    Ok(Datastore::new(pathstr.to_string(), false))
+    // Skip the detached background PRAGMA quick_check(20) on short-lived
+    // staging opens so every sync pass avoids a full-file scan that can race
+    // with close()'s WAL checkpoint.
+    Ok(Datastore::new_without_integrity_check(pathstr.to_string()))
 }
 
 /// Open a *peer* database for pull: read-only, no migration, no WAL sidecars.

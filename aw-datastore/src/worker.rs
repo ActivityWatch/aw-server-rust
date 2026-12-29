@@ -530,6 +530,8 @@ struct DatastoreWorker {
     /// `FileReader`: a bucket missing from the cache may have been created by
     /// the writer since we loaded it, so reload once before failing.
     reader: bool,
+    /// Whether to spawn the startup background `PRAGMA quick_check(20)` thread.
+    integrity_check: bool,
     write_protected: Arc<AtomicBool>,
     /// See [`Datastore::repairs`].
     repairs: Arc<AtomicU64>,
@@ -557,6 +559,7 @@ impl DatastoreWorker {
             failed_heartbeat: HashSet::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
             reader: false,
+            integrity_check: true,
             repairs: Arc::default(),
         }
     }
@@ -679,8 +682,10 @@ impl DatastoreWorker {
         // After the WAL switch: that needs an exclusive lock a concurrent
         // reader would hold up. Encrypted files would need the key; skipped.
         let mut damaged = Arc::new(AtomicBool::new(false));
-        if let DatastoreMethod::File(path) = &method {
-            spawn_integrity_check(path.clone(), damaged.clone());
+        if self.integrity_check {
+            if let DatastoreMethod::File(path) = &method {
+                spawn_integrity_check(path.clone(), damaged.clone());
+            }
         }
 
         let mut ds = match (DatastoreInstance::new(&conn, !read_only), &method) {
@@ -1545,7 +1550,30 @@ impl Datastore {
         Datastore::_new_internal(method, legacy_import_opts)
     }
 
+    /// Open a writable SQLite datastore without spawning the startup background
+    /// `PRAGMA quick_check(20)` thread.
+    ///
+    /// Intended for short-lived databases such as `aw-sync`'s staging copy,
+    /// where a detached full-file scan on every sync pass wastes I/O and can
+    /// race with `close()`'s WAL checkpoint. Bucket-load failure recovery still
+    /// runs if the database cannot be opened normally.
+    pub fn new_without_integrity_check(dbpath: String) -> Self {
+        Datastore::_new_internal_with_options(
+            DatastoreMethod::File(dbpath),
+            LegacyImportOptions::default(),
+            false,
+        )
+    }
+
     fn _new_internal(method: DatastoreMethod, legacy_import_opts: LegacyImportOptions) -> Self {
+        Datastore::_new_internal_with_options(method, legacy_import_opts, true)
+    }
+
+    fn _new_internal_with_options(
+        method: DatastoreMethod,
+        legacy_import_opts: LegacyImportOptions,
+        integrity_check: bool,
+    ) -> Self {
         let (requester, responder) =
             request_channel::channel::<Command, Result<Response, DatastoreError>>();
         let repairs = Arc::new(AtomicU64::new(0));
@@ -1556,6 +1584,7 @@ impl Datastore {
         let worker_writes_failing = writes_failing.clone();
         let _thread = thread::spawn(move || {
             let mut di = DatastoreWorker::new(responder, legacy_import_opts, worker_flag);
+            di.integrity_check = integrity_check;
             di.repairs = worker_repairs;
             di.writes_failing = worker_writes_failing;
             di.work_loop(method);
@@ -2178,6 +2207,35 @@ mod integrity_tests {
             let copy = copies[0].to_str().unwrap();
             assert!(!quick_check(copy).unwrap().is_empty(), "{index}");
         }
+    }
+
+    #[test]
+    fn new_without_integrity_check_skips_background_quick_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = damaged_db(&dir, "bucket_id_index");
+        assert!(!quick_check(&path).unwrap().is_empty());
+
+        let ds = Datastore::new_without_integrity_check(path.clone());
+        assert!(ds.wait_until_open());
+        let _ = ds.get_buckets().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = ds.get_buckets().unwrap();
+        assert_eq!(ds.repairs(), 0);
+        assert!(copies(&dir).is_empty());
+        ds.close();
+
+        // Confirm the default constructor still runs the background check and repairs it.
+        let ds = Datastore::new(path.clone(), false);
+        for _ in 0..600 {
+            let _ = ds.get_buckets();
+            if !copies(&dir).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(ds.repairs(), 1);
+        assert_eq!(copies(&dir).len(), 1);
+        ds.close();
     }
 
     #[test]

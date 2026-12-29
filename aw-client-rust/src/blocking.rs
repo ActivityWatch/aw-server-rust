@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::{collections::HashMap, error::Error};
 
 use chrono::{DateTime, Utc};
@@ -9,6 +8,7 @@ use super::AwClient as AsyncAwClient;
 
 pub struct AwClient {
     client: AsyncAwClient,
+    runtime: tokio::runtime::Runtime,
     pub baseurl: reqwest::Url,
     pub name: String,
     pub hostname: String,
@@ -20,19 +20,11 @@ impl std::fmt::Debug for AwClient {
     }
 }
 
-fn block_on<F: Future>(f: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build shell runtime")
-        .block_on(f)
-}
-
 macro_rules! proxy_method
 {
     ($name:tt, $ret:ty, $($v:ident: $t:ty),*) => {
         pub fn $name(&self, $($v: $t),*) -> Result<$ret, reqwest::Error>
-        { block_on(self.client.$name($($v),*)) }
+        { self.runtime.block_on(self.client.$name($($v),*)) }
     };
 }
 
@@ -66,13 +58,20 @@ impl AwClient {
         name: &str,
         api_key: Option<String>,
     ) -> Result<AwClient, Box<dyn Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         let async_client = AsyncAwClient::new_with_protocol(protocol, host, port, name, api_key)?;
+        let baseurl = async_client.baseurl.clone();
+        let name = async_client.name.clone();
+        let hostname = async_client.hostname.clone();
 
         Ok(AwClient {
-            baseurl: async_client.baseurl.clone(),
-            name: async_client.name.clone(),
-            hostname: async_client.hostname.clone(),
             client: async_client,
+            runtime,
+            baseurl,
+            name,
+            hostname,
         })
     }
 
@@ -145,11 +144,11 @@ impl AwClient {
     }
 
     pub fn get_classes(&self) -> Vec<(crate::classes::CategoryId, crate::classes::CategorySpec)> {
-        block_on(self.client.get_classes())
+        self.runtime.block_on(self.client.get_classes())
     }
 
     pub fn wait_for_start(&self) -> Result<(), Box<dyn Error>> {
-        block_on(self.client.wait_for_start())
+        self.runtime.block_on(self.client.wait_for_start())
     }
 }
 
@@ -176,5 +175,97 @@ fn test_wait_for_start_blocking_wrapper() {
         });
     let client = AwClient::new("127.0.0.1", port, "test-wait-for-start-blocking").unwrap();
     client.wait_for_start().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn test_blocking_client_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<AwClient>();
+}
+
+#[test]
+fn test_blocking_client_reuses_keep_alive_connection() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::Duration;
+
+    let body = r#"{"hostname":"host","version":"v0.0.0","testing":true,"device_id":"device"}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+        body.len(),
+        body
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for _ in 0..2 {
+            let mut line = String::new();
+            loop {
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(
+                    n > 0,
+                    "expected keep-alive connection to carry two requests"
+                );
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let client = AwClient::new("127.0.0.1", port, "test-keep-alive").unwrap();
+    assert_eq!(client.get_info().unwrap().device_id, "device");
+    assert_eq!(client.get_info().unwrap().device_id, "device");
+    server.join().unwrap();
+}
+
+#[test]
+fn test_blocking_client_concurrent_shared_calls() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let body = r#"{"hostname":"host","version":"v0.0.0","testing":true,"device_id":"device"}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let resp = response.clone();
+            workers.push(std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                stream.write_all(resp.as_bytes()).unwrap();
+            }));
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+    });
+
+    let client = AwClient::new("127.0.0.1", port, "test-concurrent-shared").unwrap();
+    std::thread::scope(|s| {
+        let a = s.spawn(|| client.get_info().unwrap().device_id);
+        let b = s.spawn(|| client.get_info().unwrap().device_id);
+        assert_eq!(a.join().unwrap(), "device");
+        assert_eq!(b.join().unwrap(), "device");
+    });
     server.join().unwrap();
 }

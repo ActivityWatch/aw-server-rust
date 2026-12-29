@@ -578,6 +578,8 @@ struct DatastoreWorker {
     /// one starts a new event, so that the time of the dropped one isn't counted
     /// for what was there before.
     dropped_heartbeat: HashSet<String>,
+    /// Whether to start with what is left of a file that is too damaged to open.
+    salvage: bool,
     /// The database is damaged and could not be repaired.
     beyond_repair: bool,
     /// Buckets whose last heartbeat failed in such a database, most likely
@@ -610,6 +612,7 @@ impl DatastoreWorker {
             writes_failing: Arc::default(),
             last_heartbeat: HashMap::new(),
             dropped_heartbeat: HashSet::new(),
+            salvage: true,
             beyond_repair: false,
             failed_heartbeat: HashSet::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
@@ -670,7 +673,7 @@ impl DatastoreWorker {
                 Connection::open_in_memory().expect("Failed to create in-memory datastore")
             }
             DatastoreMethod::File(path) => {
-                if is_unreadable(path) {
+                if self.salvage && is_unreadable(path) {
                     salvage_or_panic(path);
                 }
                 Connection::open(path).expect("Failed to create datastore")
@@ -717,7 +720,7 @@ impl DatastoreWorker {
                 if quick_check(path).is_ok_and(|problems| !problems.is_empty()) =>
             {
                 error!("Failed to load the buckets of {path}, which is damaged: {e:?}");
-                if !repair(&mut conn, path, &self.repairs) {
+                if !repair(&mut conn, path, &self.repairs) && self.salvage {
                     drop(conn);
                     salvage_or_panic(path);
                     conn = Connection::open(path).expect("Failed to open the new datastore");
@@ -1454,6 +1457,17 @@ impl Datastore {
         )
     }
 
+    /// Like [`Datastore::new`], for a file that is only a copy of another
+    /// database. If it is damaged it must be written anew: what is left of it
+    /// would pass for the whole, and nobody would fill the gaps.
+    pub fn new_without_salvage(dbpath: String) -> Self {
+        Datastore::_new_with(
+            DatastoreMethod::File(dbpath),
+            LegacyImportOptions::default(),
+            false,
+        )
+    }
+
     /// Like [`Datastore::new`], but with full control over the legacy
     /// import behavior (forcing it, overriding the lookup path). Used by
     /// `aw-server --import-legacy` / `--legacy-dbpath`.
@@ -1584,6 +1598,14 @@ impl Datastore {
     }
 
     fn _new_internal(method: DatastoreMethod, legacy_import_opts: LegacyImportOptions) -> Self {
+        Datastore::_new_with(method, legacy_import_opts, true)
+    }
+
+    fn _new_with(
+        method: DatastoreMethod,
+        legacy_import_opts: LegacyImportOptions,
+        salvage: bool,
+    ) -> Self {
         let (requester, responder) =
             request_channel::channel::<Command, Result<Response, DatastoreError>>();
         let repairs = Arc::new(AtomicU64::new(0));
@@ -1596,6 +1618,7 @@ impl Datastore {
             let mut di = DatastoreWorker::new(responder, legacy_import_opts, worker_flag);
             di.repairs = worker_repairs;
             di.writes_failing = worker_writes_failing;
+            di.salvage = salvage;
             di.work_loop(method);
         });
         Datastore {
@@ -2324,6 +2347,10 @@ mod integrity_tests {
         file.set_len(len - 3 * 4096 - 100).unwrap();
         drop(file);
         assert!(is_unreadable(&path));
+
+        let ds = Datastore::new_without_salvage(path.clone());
+        assert!(!ds.wait_until_open());
+        assert!(copies(&dir).is_empty());
 
         let ds = Datastore::new(path.clone(), false);
         let saved = ds.get_events("b", None, None, None).unwrap();

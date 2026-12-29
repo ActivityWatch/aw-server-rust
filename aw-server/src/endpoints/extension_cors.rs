@@ -11,10 +11,10 @@
 //! scoping as Firefox. Without this, every installed Chrome extension has full
 //! read/write/delete access to a testing or debug server.
 //!
-//! The official Chrome extension is exempt from the scope. Its ID
-//! ([`OFFICIAL_CHROME_EXTENSION_ORIGIN`]) is stable and only the store entry
-//! can have it, so the "any installed extension" argument does not apply to it,
-//! and its popup needs `POST /api/0/query` for the time per website.
+//! The official Chrome extension's stable origin
+//! ([`OFFICIAL_CHROME_EXTENSION_ORIGIN`]) also gets `POST /api/0/query` for
+//! its popup's time-per-website view. Other endpoints remain scoped; the
+//! extension ID is not an authentication credential.
 //!
 //! This fairing narrows that blanket trust to the endpoints `aw-watcher-web`
 //! actually uses:
@@ -80,8 +80,8 @@ static FAIRING_ROUTE_BASE: &str = "/extension_cors_fairing";
 const EXTENSION_ORIGIN_SCHEMES: &[&str] = &["moz-extension://", "chrome-extension://"];
 
 /// The origin of the official `aw-watcher-web` Chrome extension. Its popup
-/// queries the time per website (`POST /api/0/query`), which the watcher scope
-/// does not allow, so this origin is not scoped.
+/// queries the time per website (`POST /api/0/query`), which is allowed in
+/// addition to the watcher endpoints for this origin only.
 pub const OFFICIAL_CHROME_EXTENSION_ORIGIN: &str =
     "chrome-extension://nglaklhklhcoonedhgnpgddginnjdadi";
 
@@ -136,10 +136,7 @@ impl ExtensionCorsScope {
             Some(origin) => origin,
         };
 
-        if !is_extension_origin(origin)
-            || is_official_chrome_extension(origin)
-            || self.user_allowed(origin)
-        {
+        if !is_extension_origin(origin) || self.user_allowed(origin) {
             return false;
         }
 
@@ -150,7 +147,10 @@ impl ExtensionCorsScope {
             Some(method) => method,
         };
         let segments: Vec<&str> = request.uri().path().segments().collect();
-        !is_watcher_endpoint(method, &segments)
+        let popup_query = is_official_chrome_extension(origin)
+            && method == Method::Post
+            && segments == ["api", "0", "query"];
+        !(popup_query || is_watcher_endpoint(method, &segments))
     }
 }
 
@@ -435,6 +435,54 @@ mod tests {
             ))
             .dispatch();
         assert_eq!(allow_origin(&res).as_deref(), Some(official));
+    }
+
+    /// The popup needs query access, not an exemption from every endpoint scope.
+    #[test]
+    fn test_official_chrome_extension_keeps_other_endpoint_scopes() {
+        use rocket::http::Method;
+
+        for client in [client(), testing_client()] {
+            for (method, path) in [
+                (Method::Get, "/api/0/export"),
+                (Method::Post, "/api/0/import"),
+                (Method::Post, "/api/0/settings/review-test"),
+                (Method::Delete, "/api/0/buckets/aw-watcher-web-testhost"),
+                (Method::Get, "/api/0/buckets/aw-watcher-web-testhost/events"),
+                (Method::Get, "/api/0/query"),
+            ] {
+                let res = client
+                    .req(method, path)
+                    .header(ContentType::JSON)
+                    .header(Header::new("Host", "localhost:5600"))
+                    .header(Header::new(
+                        "Origin",
+                        super::OFFICIAL_CHROME_EXTENSION_ORIGIN,
+                    ))
+                    .body("{}")
+                    .dispatch();
+                assert_eq!(res.status(), Status::Forbidden, "{method} {path}");
+                assert_eq!(allow_origin(&res), None, "{method} {path}");
+
+                let res = client
+                    .options(path)
+                    .header(Header::new("Host", "localhost:5600"))
+                    .header(Header::new(
+                        "Origin",
+                        super::OFFICIAL_CHROME_EXTENSION_ORIGIN,
+                    ))
+                    .header(Header::new(
+                        "Access-Control-Request-Method",
+                        method.as_str(),
+                    ))
+                    .header(Header::new(
+                        "Access-Control-Request-Headers",
+                        "content-type",
+                    ))
+                    .dispatch();
+                assert_eq!(allow_origin(&res), None, "preflight {method} {path}");
+            }
+        }
     }
 
     /// The exemption is for the one origin, not for anything that starts with it.

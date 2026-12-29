@@ -422,18 +422,20 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
         [],
         |row| row.get(0),
     );
+    // Use the table's last ID when readable, or reserve the estimated range
+    // when its tail is damaged. A damaged low sequence must not recycle IDs
+    // from that missing tail either.
+    let table_last: i64 = old
+        .query_row("SELECT MAX(id) FROM events NOT INDEXED", [], |row| {
+            row.get(0)
+        })
+        .or_else(|_| number_above_all_events(old))
+        .map_err(text)?;
     let (last_id, sequence) = match known {
-        // A readable sequence can itself be damaged. It must not hide intact
-        // pages after it, but a larger sequence still reserves deleted IDs.
-        Ok(last_id) => (
-            last_id.max(number_above_all_events(old).map_err(text)?),
-            last_id,
-        ),
-        Err(_) => {
-            let last_id = number_above_all_events(old).map_err(text)?;
-            // The highest possible number would leave none for new events.
-            (last_id, last_id.min(i64::MAX / 2))
-        }
+        // A larger historical sequence still reserves deleted IDs.
+        Ok(sequence) => (sequence.max(table_last), sequence.max(table_last)),
+        // The highest possible number would leave none for new events.
+        Err(_) => (table_last, table_last.min(i64::MAX / 2)),
     };
     let buckets = new
         .prepare("SELECT id FROM buckets")

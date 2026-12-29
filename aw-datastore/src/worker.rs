@@ -2551,22 +2551,24 @@ mod integrity_tests {
 
     #[test]
     fn a_low_sequence_does_not_hide_readable_events() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = full_db(&dir);
-        let conn = Connection::open(&path).unwrap();
-        conn.execute(
-            "UPDATE sqlite_sequence SET seq = 100 WHERE name = 'events'",
-            [],
-        )
-        .unwrap();
-        conn.close().unwrap();
-        overwrite_page_with(&path, &format!("window {:0>100}", 2500));
-        let saved = salvage(&path).unwrap().events;
-        assert!((4900..5000).contains(&saved), "{saved}");
-        let ds = Datastore::new(path, false);
-        let inserted = ds.insert_events("b", &[event(5000 * 60)]).unwrap();
-        assert!(inserted[0].id.unwrap() > 5000);
-        ds.close();
+        for damaged_event in [2500, 4999] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq = 100 WHERE name = 'events'",
+                [],
+            )
+            .unwrap();
+            conn.close().unwrap();
+            overwrite_page_with(&path, &format!("window {:0>100}", damaged_event));
+            let saved = salvage(&path).unwrap().events;
+            assert!((4900..5000).contains(&saved), "{saved}");
+            let ds = Datastore::new(path, false);
+            let inserted = ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+            assert!(inserted[0].id.unwrap() > 5000, "{damaged_event}");
+            ds.close();
+        }
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //! filters are there to keep out. If they are not, the file stays as it was.
 use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use rusqlite::config::DbConfig;
@@ -117,19 +119,24 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
     // interrupted again and again does not fill the disk with copies.
     let partial = format!("{path}.salvaging-copy");
     let initial_exclusion = check_not_in_use(path)?;
-    if let Some(events) = unfinished_replacement(path, &done) {
+    if let Some((events, source)) = unfinished_replacement(path, &done) {
         #[cfg(windows)]
         drop(initial_exclusion);
-        replace(path, &done, &copy)?;
+        replace(path, &done, &source.copy)?;
         #[cfg(not(windows))]
         drop(initial_exclusion);
         return Ok(Salvaged {
-            copy: newest_copy(path).unwrap_or_default(),
+            copy: PathBuf::from(source.copy),
             events,
             lost: None,
         });
     }
+    let source_digest =
+        digest(path).map_err(|e| format!("could not read the salvage source: {e}"))?;
     drop(initial_exclusion);
+    if Path::new(&done).exists() {
+        return Err("the database changed or the interrupted salvage has no source receipt; leave both files for manual recovery".into());
+    }
     let read = remove(&new)
         .and_then(|()| remove(&done))
         .and_then(|()| remove(&wal(&partial)))
@@ -158,6 +165,10 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
         // inode between the check and `replace`. On Windows, open handles block
         // rename/unlink directly, so drop our own handle before replacing.
         let exclusion = check_not_in_use(path)?;
+        if digest(path).map_err(|e| e.to_string())? != source_digest {
+            return Err("the database changed while it was being salvaged".into());
+        }
+        record_source(path, &copy)?;
         name_finished(&partial, &copy, &new, &done)?;
         Ok((counts, exclusion))
     });
@@ -213,7 +224,12 @@ pub(crate) fn clean_up(path: &str, copy: &str) {
         // events. The next start tries the replacement again.
         return;
     }
-    for file in [&format!("{path}.salvaged"), copy, &wal(copy)] {
+    for file in [
+        &format!("{path}.salvaged"),
+        &format!("{path}.salvaged-source"),
+        copy,
+        &wal(copy),
+    ] {
         let _ = remove(file);
     }
 }
@@ -231,18 +247,58 @@ pub(crate) fn has_unfinished_replacement(path: &str) -> bool {
 /// How many events are in the new file at `done`, if the computer stopped after
 /// the WAL of the database at `path` was removed and before `done` took its place.
 /// Reading the database again would then miss what was only in the WAL.
-fn unfinished_replacement(path: &str, done: &str) -> Option<usize> {
-    if fs::metadata(wal(path)).is_ok_and(|meta| meta.len() > 0) {
+fn unfinished_replacement(path: &str, done: &str) -> Option<(usize, SourceReceipt)> {
+    if !Path::new(done).is_file() || fs::metadata(wal(path)).is_ok_and(|meta| meta.len() > 0) {
         return None;
     }
-    // Written to since, or replaced by hand: then `done` is out of date.
-    let modified = |path: &str| fs::metadata(path)?.modified();
-    if modified(path).ok()? > modified(done).ok()? {
+    let source: SourceReceipt =
+        serde_json::from_slice(&fs::read(format!("{path}.salvaged-source")).ok()?).ok()?;
+    // Backup tools preserve old timestamps. Only identical source bytes can
+    // authorize a resume, and their preserved damaged copy must still exist.
+    if !Path::new(&source.copy).is_file() || digest(path).ok()? != source.digest {
         return None;
     }
     let conn = Connection::open_with_flags(done, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    conn.query_row("SELECT count(*) FROM events", [], |row| row.get(0))
-        .ok()
+    let events = conn
+        .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+        .ok()?;
+    Some((events, source))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SourceReceipt {
+    digest: Vec<u8>,
+    copy: String,
+}
+
+fn digest(path: &str) -> std::io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(hash.finalize().to_vec())
+}
+
+/// Persist the source identity before publishing `.salvaged` or removing its WAL.
+pub(crate) fn record_source(path: &str, copy: &str) -> Result<(), String> {
+    let write = || -> Result<(), Box<dyn std::error::Error>> {
+        let source = SourceReceipt {
+            digest: digest(path)?,
+            copy: copy.into(),
+        };
+        let mut file = fs::File::create(format!("{path}.salvaged-source"))?;
+        file.write_all(&serde_json::to_vec(&source)?)?;
+        file.sync_all()?;
+        sync_folder(path)?;
+        Ok(())
+    };
+    write().map_err(|e| format!("could not record the salvage source: {e}"))
 }
 
 /// `.` for a path that is only a file name.
@@ -250,19 +306,6 @@ fn folder(path: &Path) -> &Path {
     path.parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
-}
-
-fn newest_copy(path: &str) -> Option<PathBuf> {
-    let path = Path::new(path);
-    let prefix = format!("{}.corrupt-", path.file_name()?.to_str()?);
-    fs::read_dir(folder(path))
-        .ok()?
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|file| {
-            let name = file.file_name().and_then(|name| name.to_str());
-            name.is_some_and(|name| name.starts_with(&prefix) && name.ends_with('Z'))
-        })
-        .max()
 }
 
 /// Put `new` in the place of the database at `path`, of which `copy` is a copy.
@@ -278,6 +321,8 @@ pub(crate) fn replace(path: &str, new: &str, copy: &str) -> Result<(), String> {
             // Before a new WAL is written for it.
             if let Err(e) = sync_folder(path) {
                 warn!("Could not sync the folder of {path}: {e}");
+            } else if let Err(e) = remove(&format!("{path}.salvaged-source")) {
+                warn!("Could not remove the salvage source receipt: {e}");
             }
         })
         .inspect_err(|_| {

@@ -2685,15 +2685,22 @@ mod integrity_tests {
         let damaged = std::fs::read(&path).unwrap();
 
         set_modified(&path, older);
-        assert_eq!(salvage(&path).unwrap().events, 5000);
+        let copy = format!("{path}.corrupt-test");
+        std::fs::copy(&path, &copy).unwrap();
+        crate::salvage::record_source(&path, &copy).unwrap();
+        let resumed = salvage(&path).unwrap();
+        assert_eq!(resumed.events, 5000);
+        assert_eq!(resumed.copy, std::path::PathBuf::from(&copy));
         assert!(!std::path::Path::new(&done).exists());
 
-        // A database that was used since is newer than that file.
+        // Source contents, not timestamps, decide whether the file is current.
         std::fs::rename(&path, &done).unwrap();
-        std::fs::write(&path, damaged).unwrap();
+        std::fs::write(&path, &damaged).unwrap();
         set_modified(&done, older);
-        assert_eq!(salvage(&path).unwrap().events, 4999);
-        assert!(!std::path::Path::new(&done).exists());
+        std::fs::write(format!("{path}.salvaged-source"), b"invalid receipt").unwrap();
+        assert!(salvage(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        assert!(std::path::Path::new(&done).exists());
     }
 
     #[test]
@@ -2712,11 +2719,45 @@ mod integrity_tests {
         file.set_modified(older).unwrap();
         drop(file);
 
+        let copy = format!("{path}.corrupt-test");
+        std::fs::copy(&path, &copy).unwrap();
+        crate::salvage::record_source(&path, &copy).unwrap();
         assert!(!is_unreadable(&path));
         let ds = Datastore::new(path.clone(), false);
         assert_eq!(ds.get_event_count("b", None, None).unwrap(), 5000);
         ds.close();
         assert!(!std::path::Path::new(&done).exists());
+    }
+
+    #[test]
+    fn startup_preserves_a_restored_backup_with_an_old_mtime() {
+        for with_receipt in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let done = format!("{path}.salvaged");
+            let stale = std::fs::read(&path).unwrap();
+            if with_receipt {
+                let copy = format!("{path}.corrupt-test");
+                std::fs::copy(&path, &copy).unwrap();
+                crate::salvage::record_source(&path, &copy).unwrap();
+            }
+            // A restored backup has data absent from the stale salvage, but cp -p
+            // and backup tools can give it a modification time older than `done`.
+            let ds = Datastore::new(path.clone(), false);
+            ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+            ds.close();
+            std::fs::write(&done, stale).unwrap();
+            let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(older).unwrap();
+            drop(file);
+            let restored = std::fs::read(&path).unwrap();
+            let ds = Datastore::new(path.clone(), false);
+            assert_eq!(ds.get_event_count("b", None, None).unwrap(), 5001);
+            ds.close();
+            assert_eq!(std::fs::read(&path).unwrap(), restored);
+            assert!(std::path::Path::new(&done).exists());
+        }
     }
 
     #[test]

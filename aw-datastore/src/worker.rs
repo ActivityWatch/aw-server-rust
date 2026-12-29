@@ -2125,7 +2125,7 @@ mod sqlite_readonly_uri_tests {
 mod integrity_tests {
     use super::{is_unreadable, quick_check, rebuild_indexes, salvage, Datastore};
     use crate::index_repair::replace_indexes;
-    use crate::salvage::{name_finished, replace};
+    use crate::salvage::{name_finished, replace, replace_with};
     use aw_models::Event;
     use rusqlite::Connection;
     use std::io::{Seek, SeekFrom, Write};
@@ -2804,6 +2804,105 @@ mod integrity_tests {
         assert_eq!(ds.get_event_count("b", None, None).unwrap(), 4999);
         ds.close();
         assert!(!std::path::Path::new(&done).exists());
+    }
+
+    /// After a power cut the old WAL must not be there beside the new file:
+    /// SQLite would apply it.
+    #[test]
+    fn removed_wal_is_synced_before_the_new_file_takes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db").to_str().unwrap().to_string();
+        let (new, copy) = (format!("{path}.salvaged"), format!("{path}.corrupt-1"));
+        let (wal, copy_wal) = (format!("{path}-wal"), format!("{copy}-wal"));
+        let read = |file: &str| std::fs::read_to_string(file).ok();
+        let fill = || {
+            for (file, text) in [
+                (&path, "old"),
+                (&wal, "wal"),
+                (&copy, "old"),
+                (&copy_wal, "wal"),
+                (&new, "new"),
+            ] {
+                std::fs::write(file, text).unwrap();
+            }
+        };
+
+        fill();
+        let synced = std::cell::RefCell::new(vec![]);
+        replace_with(&path, &new, &copy, |_| {
+            synced.borrow_mut().push((read(&wal), read(&path).unwrap()));
+            Ok(())
+        })
+        .unwrap();
+        let expected = [(None, "old".to_string()), (None, "new".to_string())];
+        assert_eq!(*synced.borrow(), expected);
+
+        // If that is not possible, everything stays as it was.
+        fill();
+        let failing = |_: &str| Err(std::io::Error::other("no sync"));
+        assert!(replace_with(&path, &new, &copy, failing).is_err());
+        assert_eq!(read(&path).unwrap(), "old");
+        assert_eq!(read(&wal).unwrap(), "wal");
+        assert_eq!(read(&new).unwrap(), "new");
+    }
+
+    /// The new file was damaged as well before it could take its place. The
+    /// events that were only in the removed WAL are still in the copy of it.
+    #[test]
+    fn damaged_new_file_does_not_replace_the_database() {
+        for wal_removed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let done = format!("{path}.salvaged");
+            let copy = format!("{path}.corrupt-test");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 INSERT INTO events (id, bucketrow, starttime, endtime, data)
+                 SELECT 6000, id, 5, 9, '{}' FROM buckets;",
+            )
+            .unwrap();
+            conn.execute("VACUUM INTO ?1", [&done]).unwrap();
+            std::fs::copy(&path, &copy).unwrap();
+            std::fs::copy(format!("{path}-wal"), format!("{copy}-wal")).unwrap();
+            crate::salvage::record_source(&path, &copy).unwrap();
+            conn.close().unwrap();
+            std::fs::copy(&copy, &path).unwrap();
+            if !wal_removed {
+                std::fs::copy(format!("{copy}-wal"), format!("{path}-wal")).unwrap();
+            }
+            overwrite_root(&done, "key_value");
+
+            let ds = Datastore::new(path.clone(), false);
+            assert_eq!(ds.get_key_value("settings.test").unwrap(), "\"kept\"");
+            let count = ds.get_event_count("b", None, None).unwrap();
+            assert_eq!(count, 5001, "WAL removed: {wal_removed}");
+            ds.close();
+            assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
+            assert!(!std::path::Path::new(&done).exists());
+        }
+    }
+
+    /// Reading from the lowest possible number ends at the first page.
+    #[test]
+    fn damaged_first_page_does_not_take_long_or_hide_negative_numbers() {
+        for lowest in [1, -2499] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let conn = Connection::open(&path).unwrap();
+            // In two steps, because the numbers must stay unique.
+            conn.execute("UPDATE events SET id = id + 100000", [])
+                .unwrap();
+            conn.execute("UPDATE events SET id = id - 100001 + ?1", [lowest])
+                .unwrap();
+            conn.execute_batch("VACUUM").unwrap();
+            conn.close().unwrap();
+            overwrite_page_with(&path, &format!("window {:0>100}", 0));
+            let start = std::time::Instant::now();
+            let saved = salvage(&path).unwrap().events;
+            assert!((4900..5000).contains(&saved), "{lowest}: {saved}");
+            assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        }
     }
 
     #[test]

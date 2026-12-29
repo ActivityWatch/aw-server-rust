@@ -118,18 +118,25 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
     // Under a name of its own until it is complete, so that a start that is
     // interrupted again and again does not fill the disk with copies.
     let partial = format!("{path}.salvaging-copy");
-    let initial_exclusion = check_not_in_use(path)?;
-    if let Some((events, source)) = unfinished_replacement(path, &done) {
-        #[cfg(windows)]
+    let mut initial_exclusion = check_not_in_use(path)?;
+    if let Some(source) = unfinished_replacement(path, &done) {
+        if let Some(events) = events_if_undamaged(&done) {
+            #[cfg(windows)]
+            drop(initial_exclusion);
+            replace(path, &done, &source.copy)?;
+            #[cfg(not(windows))]
+            drop(initial_exclusion);
+            return Ok(Salvaged {
+                copy: PathBuf::from(source.copy),
+                events,
+                lost: None,
+            });
+        }
+        warn!("The new file {done} is damaged too. Reading the database again.");
+        // Our own connection would remove the WAL when it is closed.
         drop(initial_exclusion);
-        replace(path, &done, &source.copy)?;
-        #[cfg(not(windows))]
-        drop(initial_exclusion);
-        return Ok(Salvaged {
-            copy: PathBuf::from(source.copy),
-            events,
-            lost: None,
-        });
+        put_wal_back(path, &partial, &source)?;
+        initial_exclusion = check_not_in_use(path)?;
     }
     let initial_digest =
         source_digest(path).map_err(|e| format!("could not read the salvage source: {e}"))?;
@@ -256,10 +263,10 @@ pub(crate) fn has_unfinished_replacement(path: &str) -> bool {
     unfinished_replacement(&target, &done).is_some()
 }
 
-/// How many events are in the new file at `done`, if the computer stopped after
-/// the WAL of the database at `path` was removed and before `done` took its place.
-/// Reading the database again would then miss what was only in the WAL.
-fn unfinished_replacement(path: &str, done: &str) -> Option<(usize, SourceReceipt)> {
+/// What the new file at `done` was read from, if the computer stopped before
+/// `done` took the place of the database at `path`. The WAL may be removed
+/// already; just opening the database would then miss what was only in there.
+fn unfinished_replacement(path: &str, done: &str) -> Option<SourceReceipt> {
     if !Path::new(done).is_file() {
         return None;
     }
@@ -276,11 +283,44 @@ fn unfinished_replacement(path: &str, done: &str) -> Option<(usize, SourceReceip
     if wal_digest.is_some() && wal_digest != source.wal_digest {
         return None;
     }
+    Some(source)
+}
+
+/// How many events are in the new file at `done`, if all of it can be read. It
+/// was checked when it was written, but that was before the computer stopped.
+fn events_if_undamaged(done: &str) -> Option<usize> {
     let conn = Connection::open_with_flags(done, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let events = conn
-        .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
         .ok()?;
-    Some((events, source))
+    if check != "ok" {
+        return None;
+    }
+    let count = |table| {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .ok()
+    };
+    let _: (usize, usize) = (count("buckets")?, count("key_value")?);
+    count("events")
+}
+
+/// Undo the removal of the WAL, to read the database again with all its events.
+fn put_wal_back(path: &str, partial: &str, source: &SourceReceipt) -> Result<(), String> {
+    let copy = wal(&source.copy);
+    if source.wal_digest.is_none() || fs::metadata(wal(path)).is_ok_and(|meta| meta.len() > 0) {
+        return Ok(());
+    }
+    if digest(&copy).ok() != source.wal_digest {
+        warn!("{copy} is damaged or missing, so events that were only in there are lost");
+        return Ok(());
+    }
+    // Under its own name only when it is complete.
+    copy_file(&copy, &wal(partial))?;
+    fs::rename(wal(partial), wal(path))
+        .and_then(|()| sync_folder(path))
+        .map_err(|e| format!("could not put {} back: {e}", wal(path)))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -342,9 +382,20 @@ fn folder(path: &Path) -> &Path {
 /// Put `new` in the place of the database at `path`, of which `copy` is a copy.
 /// After an error the database is as it was.
 pub(crate) fn replace(path: &str, new: &str, copy: &str) -> Result<(), String> {
-    // The WAL goes first, because SQLite would apply it to the new file.
+    replace_with(path, new, copy, sync_folder)
+}
+
+pub(crate) fn replace_with(
+    path: &str,
+    new: &str,
+    copy: &str,
+    sync_folder: impl Fn(&str) -> std::io::Result<()>,
+) -> Result<(), String> {
+    // The WAL goes first, because SQLite would apply it to the new file. Without
+    // the sync, a power cut could bring it back beside the new file.
     remove(&wal(path))
         .and_then(|()| remove(&format!("{path}-shm")))
+        .and_then(|()| sync_folder(path).map_err(|e| format!("could not sync the folder: {e}")))
         .and_then(|()| {
             fs::rename(new, path).map_err(|e| format!("could not replace the file: {e}"))
         })
@@ -359,7 +410,9 @@ pub(crate) fn replace(path: &str, new: &str, copy: &str) -> Result<(), String> {
         .inspect_err(|_| {
             // Its events are needed again on the next start.
             if Path::new(&wal(copy)).exists() && !Path::new(&wal(path)).exists() {
-                if let Err(e) = fs::rename(wal(copy), wal(path)) {
+                let put_back = fs::rename(wal(copy), wal(path));
+                let _ = sync_folder(path);
+                if let Err(e) = put_back {
                     error!("Could not put {} back: {e}", wal(path));
                 }
             }
@@ -522,6 +575,28 @@ fn number_above_all_events(old: &Connection) -> rusqlite::Result<i64> {
     Ok(found.saturating_mul(2))
 }
 
+/// The number of the first event, or 1 if none is lower. If the first page is
+/// damaged, no search from below gets past it, so go down from 0 until a page
+/// can't be read. Events between that one and the first page are then lost.
+fn lowest_id(old: &Connection) -> rusqlite::Result<i64> {
+    let first = old.query_row(
+        "SELECT id FROM events NOT INDEXED ORDER BY id LIMIT 1",
+        [],
+        |row| row.get(0),
+    );
+    if let Ok(id) = first {
+        return Ok(id);
+    }
+    let mut select =
+        old.prepare("SELECT id FROM events NOT INDEXED WHERE id < 1 ORDER BY id DESC")?;
+    let mut rows = select.query([])?;
+    let mut lowest = 1;
+    while let Ok(Some(row)) = rows.next() {
+        lowest = lowest.min(row.get(0)?);
+    }
+    Ok(lowest)
+}
+
 fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
     let text = |e: rusqlite::Error| e.to_string();
     let known: rusqlite::Result<i64> = old.query_row(
@@ -572,10 +647,10 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
     let mut failed = 0;
     let mut rejected = 0;
     // Numbers below 1 only come from a client that chose them.
-    for (first, last, attempts) in [
-        (1, last_id, MAX_FAILED_READS),
-        (i64::MIN, 0, MAX_FAILED_READS),
-    ] {
+    for (first, last) in [(1, last_id), (lowest_id(old).map_err(text)?, 0)] {
+        if first > last {
+            continue;
+        }
         // Read on until a damaged page, then read both halves of the range. That
         // reads some events again, but where to go on can't be told from the last
         // number: it may be a wrong one. The widest ranges come first, for when
@@ -619,7 +694,7 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
                     // Also after a number beyond the range, which may be wrong.
                     Err(_) => {
                         failed += 1;
-                        if first < last && failed < attempts {
+                        if first < last && failed < MAX_FAILED_READS {
                             let middle = midpoint(first, last);
                             ranges.push_back((first, middle));
                             ranges.push_back((middle + 1, last));

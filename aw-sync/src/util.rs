@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 // Only used by the binary (main.rs) and the Android entrypoint, so these are
 // dead code in the plain library build.
@@ -255,6 +256,33 @@ mod tests {
         };
         let selected = super::select_remote_dbs_by_device_id(vec![a.clone(), b.clone()]);
         assert_eq!(selected, vec![a, b]);
+    }
+
+    /// The daemon repeats the choice on every pass, so only a new one is news.
+    #[test]
+    fn an_unchanged_selection_is_not_news() {
+        let db = |path: &str, size| super::RemoteDb {
+            hostname: "host".into(),
+            device_id: "device-selection-news".into(),
+            path: path.into(),
+            size,
+        };
+        let changed = |winner: &super::RemoteDb, losers: &[super::RemoteDb]| {
+            super::selection_changed("device-selection-news", winner, losers)
+        };
+        let (a, b, c) = (
+            db("/s/a/d/sync.db", 9),
+            db("/s/b/d/sync.db", 5),
+            db("/s/c/d/sync.db", 1),
+        );
+        assert!(changed(&a, &[b.clone(), c.clone()]));
+        assert!(!changed(&a, &[c.clone(), b.clone()]), "order doesn't count");
+        assert!(
+            !changed(&db("/s/a/d/sync.db", 99), &[b.clone(), c.clone()]),
+            "nor does size"
+        );
+        assert!(changed(&b, &[a.clone(), c.clone()]));
+        assert!(changed(&b, &[a]));
     }
 
     #[test]
@@ -655,7 +683,13 @@ pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection 
                 .iter()
                 .map(|d| format!("{} ({} bytes)", d.path.display(), d.size))
                 .collect();
-            warn!(
+            let level = if selection_changed(&device_id, &winner, &losers) {
+                log::Level::Warn
+            } else {
+                log::Level::Debug
+            };
+            log!(
+                level,
                 "device_id {device_id} has {} databases; using {} ({} bytes), skipping: {:?}",
                 losers.len() + 1,
                 winner.path.display(),
@@ -680,6 +714,23 @@ pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection 
     });
     skipped.sort_by(|a, b| a.db.path.cmp(&b.db.path));
     RemoteSelection { selected, skipped }
+}
+
+/// Whether this process last chose differently among this device's databases.
+///
+/// The daemon chooses again on every pass, and saying so once is enough. Sizes
+/// don't count: the database in use grows all the time.
+fn selection_changed(device_id: &str, winner: &RemoteDb, losers: &[RemoteDb]) -> bool {
+    static LAST: Mutex<BTreeMap<String, Vec<PathBuf>>> = Mutex::new(BTreeMap::new());
+    let mut paths: Vec<PathBuf> = losers.iter().map(|d| d.path.clone()).collect();
+    paths.sort_unstable();
+    paths.insert(0, winner.path.clone());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.get(device_id) == Some(&paths) {
+        return false;
+    }
+    last.insert(device_id.to_string(), paths);
+    true
 }
 
 /// 2-level walker: `{sync_directory}/{x}/*.db`.
@@ -763,6 +814,15 @@ pub(crate) fn find_remotes_nonlocal_selection(
     device_id: &str,
     sync_db: Option<&PathBuf>,
 ) -> std::io::Result<RemoteSelection> {
+    find_remotes_nonlocal_dbs(sync_directory, device_id, sync_db).map(select_remote_dbs_detailed)
+}
+
+/// Same as [`find_remotes_nonlocal`], before choosing one database per device.
+pub(crate) fn find_remotes_nonlocal_dbs(
+    sync_directory: &Path,
+    device_id: &str,
+    sync_db: Option<&PathBuf>,
+) -> std::io::Result<Vec<RemoteDb>> {
     let remotes_all = find_remotes(sync_directory)?;
     let filtered: Vec<PathBuf> = remotes_all
         .into_iter()
@@ -777,7 +837,7 @@ pub(crate) fn find_remotes_nonlocal_selection(
             }
         })
         .collect();
-    Ok(paths_to_remote_selection(filtered))
+    Ok(paths_to_remote_dbs(filtered))
 }
 
 /// A unique suffix for test temp paths: process id, time, and a per-process counter.
@@ -801,15 +861,15 @@ pub(crate) fn unique_test_suffix() -> String {
 /// Collapse `{…}/{device_id}/*.db` paths to the largest file per device_id.
 #[cfg(test)]
 fn select_db_paths_by_device_id(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    paths_to_remote_selection(paths)
+    select_remote_dbs_detailed(paths_to_remote_dbs(paths))
         .selected
         .into_iter()
         .map(|d| d.path)
         .collect()
 }
 
-fn paths_to_remote_selection(paths: Vec<PathBuf>) -> RemoteSelection {
-    let dbs: Vec<RemoteDb> = paths
+fn paths_to_remote_dbs(paths: Vec<PathBuf>) -> Vec<RemoteDb> {
+    paths
         .into_iter()
         .filter_map(|path| {
             let device_id = path.parent()?.file_name()?.to_str()?.to_string();
@@ -828,8 +888,7 @@ fn paths_to_remote_selection(paths: Vec<PathBuf>) -> RemoteSelection {
                 size,
             })
         })
-        .collect();
-    select_remote_dbs_detailed(dbs)
+        .collect()
 }
 
 /// How a database sits in the sync folder.

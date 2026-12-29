@@ -9,6 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,21 @@ impl SyncReport {
         }
     }
 
+    /// [`Self::capture_warnings`] for what the sync folder looks like.
+    ///
+    /// That is the same on nearly every pass of the daemon, and a folder with
+    /// many skipped databases takes hundreds of lines. So only lines that the
+    /// pass before didn't have are logged; the report always keeps all.
+    pub fn capture_discovery_warnings(&mut self, warnings: Vec<String>) {
+        static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        for line in new_lines(&logged, &warnings) {
+            warn!("{line}");
+        }
+        logged.clone_from(&warnings);
+        self.warnings.extend(warnings);
+    }
+
     /// Record a push abort so the persisted report is not a silent success.
     ///
     /// The caller still returns the `Err`. Without this, `aw-sync status` shows
@@ -211,14 +227,36 @@ impl SyncReport {
             .count()
     }
 
+    /// [`Self::summary_message`] for the daemon, which has logged the warnings
+    /// already and would repeat them on every pass.
+    #[allow(dead_code)] // only the binary has a daemon
+    pub fn short_summary_message(&self) -> String {
+        let msg = self.counts_message();
+        match self.warnings.len() {
+            0 => msg,
+            n => format!("{msg}; {n} line(s) of warnings, see `aw-sync status`"),
+        }
+    }
+
     pub fn summary_message(&self) -> String {
+        let mut msg = self.counts_message();
+        // The CLI and JNI log this string. Warnings (push abort, empty-dir
+        // diagnosis) must ride along or the line looks like a no-op success.
+        if !self.warnings.is_empty() {
+            msg.push_str("; ");
+            msg.push_str(&self.warnings.join("; "));
+        }
+        msg
+    }
+
+    fn counts_message(&self) -> String {
         let pulled = self.events_pulled();
         let pushed = self.events_pushed();
         let imported = self.peers_imported();
         let skipped = self.peers_skipped();
         let failed = self.peers_failed();
         let peer_n = self.peers.len();
-        let mut msg = match self.mode {
+        match self.mode {
             SyncMode::Pull => format!(
                 "Pulled {pulled} new events from {imported}/{peer_n} peers \
                  ({skipped} skipped, {failed} failed)"
@@ -236,14 +274,7 @@ impl SyncReport {
                 "Synced {pulled} events in from {imported}/{peer_n} peers \
                  ({skipped} skipped, {failed} failed); pushed {pushed} events"
             ),
-        };
-        // Daemon and JNI log this string. Warnings (push abort, empty-dir
-        // diagnosis) must ride along or the line looks like a no-op success.
-        if !self.warnings.is_empty() {
-            msg.push_str("; ");
-            msg.push_str(&self.warnings.join("; "));
         }
-        msg
     }
 
     /// JSON `SyncInterface.performSyncAsync` already parses (`success` + `message`),
@@ -269,6 +300,11 @@ impl SyncReport {
         })
         .to_string()
     }
+}
+
+/// The lines of `now` that `before` doesn't have.
+fn new_lines<'a>(before: &[String], now: &'a [String]) -> Vec<&'a String> {
+    now.iter().filter(|line| !before.contains(line)).collect()
 }
 
 impl PeerReport {
@@ -541,6 +577,30 @@ mod tests {
     /// ActivityWatch/aw-server-rust#682 / #695: a pass that finds zero peers
     /// must still produce a report saying so — `peers: []` plus the discovery
     /// warnings. Logging them and discarding the report was the silent failure.
+    #[test]
+    fn repeated_discovery_warnings_stay_on_the_report_but_are_logged_once() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let first = lines(&["2 skipped", "a", "b"]);
+        assert_eq!(new_lines(&[], &first).len(), 3);
+        assert!(new_lines(&first, &first).is_empty());
+        assert_eq!(
+            new_lines(&first, &lines(&["1 skipped", "a"])),
+            ["1 skipped"]
+        );
+
+        for _ in 0..2 {
+            let mut report = SyncReport::new(SyncMode::Pull);
+            report.capture_discovery_warnings(first.clone());
+            assert_eq!(report.warnings, first);
+            assert!(report.summary_message().contains("2 skipped; a; b"));
+            let short = report.short_summary_message();
+            assert!(
+                short.ends_with("; 3 line(s) of warnings, see `aw-sync status`"),
+                "{short}"
+            );
+        }
+    }
+
     #[test]
     fn zero_peer_pass_reports_empty_peers_and_captures_discovery_warnings() {
         let root = std::env::temp_dir().join(format!(

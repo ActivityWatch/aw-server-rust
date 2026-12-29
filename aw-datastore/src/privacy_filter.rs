@@ -16,6 +16,17 @@ pub enum PrivacyFilterAction {
     Redact,
 }
 
+/// Compile a rule's pattern. `.` also matches a line break: a rule such as
+/// `^Private .*$` is written for the whole title, and a title that contains a
+/// line break (browser tabs, chat programs, editors) must not slip past it.
+/// `^` and `$` still anchor the whole title, and `(?-s:...)` in a pattern still
+/// switches it off, the same in both servers.
+fn compile_pattern(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(pattern)
+        .dot_matches_new_line(true)
+        .build()
+}
+
 /// A single privacy filter rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrivacyFilterRule {
@@ -76,7 +87,7 @@ impl PrivacyFilterRule {
                     // Compile the regex once and cache it for subsequent calls.
                     let re = self
                         .regex_cache
-                        .get_or_init(|| regex::Regex::new(&self.pattern).ok());
+                        .get_or_init(|| compile_pattern(&self.pattern).ok());
                     re.as_ref().map(|re| re.is_match(s)).unwrap_or(false)
                 }
                 Some(_) | None => false,
@@ -96,7 +107,7 @@ impl PrivacyFilterRule {
     fn redact_value(&self, source: &str, replacement: &str) -> String {
         let re = self
             .regex_cache
-            .get_or_init(|| regex::Regex::new(&self.pattern).ok());
+            .get_or_init(|| compile_pattern(&self.pattern).ok());
         match re.as_ref() {
             Some(re) if re.captures_len() > 1 => match capture_refs_in_template(replacement, re) {
                 Some(refs) if referenced_captures_present(re, source, &refs) => {
@@ -407,7 +418,7 @@ fn parse_rule(value: Value) -> Result<PrivacyFilterRule, String> {
             rule.pattern
         ));
     }
-    if let Err(e) = regex::Regex::new(&rule.pattern) {
+    if let Err(e) = compile_pattern(&rule.pattern) {
         return Err(format!(
             "Rule with pattern {:?} has an invalid regex: {e}",
             rule.pattern
@@ -858,5 +869,53 @@ mod tests {
             result.data.get("title").unwrap().as_str().unwrap(),
             "token$ extra"
         );
+    }
+
+    fn rule(pattern: &str) -> PrivacyFilterRule {
+        PrivacyFilterRule {
+            enabled: true,
+            bucket_prefix: None,
+            field: Some("title".to_string()),
+            pattern: pattern.to_string(),
+            action: PrivacyFilterAction::Drop,
+            replacement: None,
+            regex_cache: OnceLock::new(),
+        }
+    }
+
+    /// A rule written for the whole title must also see a title with a line
+    /// break, whichever kind: `\n`, `\r\n` and U+2028.
+    #[test]
+    fn test_rule_matches_title_with_line_break() {
+        for title in [
+            "Private notes\nsecond line",
+            "Private notes\r\nsecond line",
+            "Private notes\u{2028}second line",
+            "Private notes\n",
+        ] {
+            for pattern in [r"^Private .*$", r"^(\w+) .*$", r"^Private .*"] {
+                assert!(
+                    rule(pattern).matches("b", &test_event(title)),
+                    "{pattern:?} must match {title:?}"
+                );
+            }
+        }
+        // A rule over two lines
+        assert!(rule(r"^a.*\n.*z$").matches("b", &test_event("a1\nz")));
+        // The anchors still hold the whole title: no line of its own
+        assert!(!rule(r"^bank").matches("b", &test_event("foo\nbank account")));
+        assert!(!rule(r"^Private .*$").matches("b", &test_event("not Private x\ny")));
+        // (?-s:...) switches it off for a rule that wants the old meaning
+        assert!(!rule(r"(?-s:^Private .*$)").matches("b", &test_event("Private a\nb")));
+    }
+
+    #[test]
+    fn test_redact_whole_title_with_line_break() {
+        let mut r = rule(r"^(\w+) .*$");
+        r.action = PrivacyFilterAction::Redact;
+        r.replacement = Some("$1 [redacted]".to_string());
+        let mut event = test_event("Private notes\nsecond line");
+        r.apply(&mut event).unwrap();
+        assert_eq!(event.data["title"], "Private [redacted]");
     }
 }

@@ -1529,6 +1529,70 @@ mod api_tests {
         assert_eq!(events[0]["data"]["title"], "readme.md");
     }
 
+    /// A rule written for the whole title, `^Private .*$`, has to work on a title
+    /// that contains a line break (browser tabs, chat programs, editors).
+    #[test]
+    fn test_privacy_rules_see_past_a_line_break() {
+        let server = setup_testserver();
+        let client = Client::untracked(server).expect("valid instance");
+        let host = Header::new("Host", "127.0.0.1:5600");
+
+        let rules = json!([
+            {"enabled": true, "field": "title", "pattern": "^Private .*$", "action": "drop"},
+            {"enabled": true, "field": "title", "pattern": "^bank.*$", "action": "redact",
+             "replacement": "REDACTED"}
+        ]);
+        assert_eq!(
+            set_setting_request(&client, "privacy_filters", &rules),
+            rocket::http::Status::Created
+        );
+        let res = client
+            .post("/api/0/buckets/aw-watcher-window_lb")
+            .header(ContentType::JSON)
+            .header(host.clone())
+            .body(r#"{"client":"aw-watcher-window","type":"currentwindow","hostname":"lb"}"#)
+            .dispatch();
+        assert_eq!(res.status(), rocket::http::Status::Ok);
+
+        let titles = [
+            "Private notes\nsecond line",
+            "Private notes\r\nsecond line",
+            "bank\nstatement",
+            "bank statement",
+            "readme\nmd",
+        ];
+        for (i, title) in titles.iter().enumerate() {
+            let res = client
+                .post("/api/0/buckets/aw-watcher-window_lb/heartbeat?pulsetime=0")
+                .header(ContentType::JSON)
+                .header(host.clone())
+                .body(
+                    json!({
+                        "timestamp": format!("2001-01-01T00:00:0{i}Z"),
+                        "duration": 1.0,
+                        "data": {"title": title, "app": "Firefox"}
+                    })
+                    .to_string(),
+                )
+                .dispatch();
+            assert_eq!(res.status(), rocket::http::Status::Ok, "{title:?}");
+        }
+
+        let res = client
+            .get("/api/0/buckets/aw-watcher-window_lb/events")
+            .header(host)
+            .dispatch();
+        let events: Vec<serde_json::Value> =
+            serde_json::from_str(&res.into_string().unwrap()).unwrap();
+        let mut stored: Vec<&str> = events
+            .iter()
+            .map(|e| e["data"]["title"].as_str().unwrap())
+            .collect();
+        stored.sort();
+        // The two redacted titles are one event: same data, back to back.
+        assert_eq!(stored, vec!["REDACTED", "readme\nmd"], "{events:?}");
+    }
+
     /// Stored events are redacted, so dedup must compare the filtered form of the
     /// incoming raw event, or every re-import appends a copy (aw-server-rust#767).
     #[test]

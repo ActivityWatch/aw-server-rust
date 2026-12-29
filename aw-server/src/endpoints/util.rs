@@ -1,5 +1,9 @@
 use std::fs::File;
-use std::io::{copy, pipe, Cursor, PipeReader, PipeWriter, Seek, SeekFrom};
+use std::io::{self, copy, pipe, Cursor, PipeReader, PipeWriter, Seek};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::thread;
 
 use aw_models::Event;
@@ -11,6 +15,7 @@ use rocket::http::Status;
 use rocket::request::Request;
 use rocket::response::{self, Responder, Response};
 use rocket::serde::json::Json;
+use rocket::tokio::io::{AsyncRead, ReadBuf};
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -198,41 +203,61 @@ fn pipe_writer_to_file(writer: PipeWriter) -> File {
     }
 }
 
-/// Serialize on the datastore worker into a private tempfile, then copy to
-/// the client pipe from this thread. The worker stays disk-paced; a slow
-/// or dropped download must not stall heartbeats (see `ServerState`).
-fn spawn_export_stream(
-    datastore: aw_datastore::Datastore,
-    bucket_id: Option<String>,
-    start: Option<DateTime<Utc>>,
-    end: Option<DateTime<Utc>>,
-    writer: PipeWriter,
-) {
-    thread::spawn(move || {
-        let staging = match tempfile::tempfile() {
-            Ok(file) => file,
-            Err(err) => {
-                error!("Failed to create export staging file: {err}");
-                return;
-            }
-        };
-        let mut staging = match datastore.export_to_file(bucket_id.as_deref(), start, end, staging)
-        {
-            Ok((file, _)) => file,
-            Err(err) => {
-                error!("Export stream failed: {err:?}");
-                return;
-            }
-        };
-        if let Err(err) = staging.seek(SeekFrom::Start(0)) {
-            error!("Failed to rewind export staging file: {err}");
-            return;
-        }
+/// The body of an export, sent after the headers.
+///
+/// Another thread stages the export in a private tempfile, then copies it to the
+/// client. The datastore worker stays disk-paced; a slow or dropped download
+/// must not stall heartbeats (see `ServerState`).
+///
+/// The status is already sent when an export fails, so the body ends with an
+/// error instead: Rocket then breaks off the connection, and the client sees a
+/// failed download, not a complete one that is empty or cut short.
+struct ExportBody {
+    pipe: rocket::tokio::fs::File,
+    complete: Arc<AtomicBool>,
+}
+
+impl ExportBody {
+    fn spawn(stage: impl FnOnce() -> Result<File, String> + Send + 'static) -> io::Result<Self> {
+        let (reader, writer) = pipe()?;
         let mut writer = pipe_writer_to_file(writer);
-        if let Err(err) = copy(&mut staging, &mut writer) {
-            error!("Export stream copy failed: {err}");
+        let complete = Arc::new(AtomicBool::new(false));
+        let body = ExportBody {
+            pipe: rocket::tokio::fs::File::from_std(pipe_reader_to_file(reader)),
+            complete: complete.clone(),
+        };
+        thread::spawn(move || {
+            let sent = stage().and_then(|mut staging| {
+                staging
+                    .rewind()
+                    .and_then(|()| copy(&mut staging, &mut writer))
+                    .map_err(|err| format!("could not send it: {err}"))
+            });
+            match sent {
+                Ok(_) => complete.store(true, Ordering::Release),
+                Err(err) => error!("Export failed: {err}"),
+            }
+            // The reader looks at `complete` when the pipe ends, so end it last.
+            drop(writer);
+        });
+        Ok(body)
+    }
+}
+
+impl AsyncRead for ExportBody {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.remaining();
+        let read = Pin::new(&mut self.pipe).poll_read(cx, buf);
+        let at_end = matches!(read, Poll::Ready(Ok(()))) && before > 0 && buf.remaining() == before;
+        if at_end && !self.complete.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::Error::other("the export failed")));
         }
-    });
+        read
+    }
 }
 
 impl BucketsExportRocket {
@@ -258,57 +283,35 @@ impl BucketsExportRocket {
 
 impl<'r> Responder<'r, 'static> for BucketsExportRocket {
     fn respond_to(self, _: &Request) -> response::Result<'static> {
-        let (reader, writer) = pipe().map_err(|err| {
+        let Self {
+            datastore,
+            bucket_id,
+            start,
+            end,
+            filename,
+        } = self;
+        let body = ExportBody::spawn(move || {
+            let staging = tempfile::tempfile()
+                .map_err(|err| format!("could not create the staging file: {err}"))?;
+            datastore
+                .export_to_file(bucket_id.as_deref(), start, end, staging)
+                .map(|(file, _)| file)
+                .map_err(|err| format!("{err:?}"))
+        })
+        .map_err(|err| {
             error!("Failed to open export pipe: {err}");
             Status::InternalServerError
         })?;
-        spawn_export_stream(self.datastore, self.bucket_id, self.start, self.end, writer);
         Response::build()
             .status(Status::Ok)
-            .header(Header::new("Content-Disposition", self.filename))
+            .header(Header::new("Content-Disposition", filename))
             .header(ContentType::JSON)
-            .streamed_body(rocket::tokio::fs::File::from_std(pipe_reader_to_file(
-                reader,
-            )))
+            .streamed_body(body)
             .ok()
     }
 }
 
 // ── CSV streaming export ──────────────────────────────────────────────────────
-
-fn spawn_csv_export_stream(
-    datastore: aw_datastore::Datastore,
-    bucket_id: String,
-    start: Option<DateTime<Utc>>,
-    end: Option<DateTime<Utc>>,
-    limit: Option<u64>,
-    staging: File,
-    writer: PipeWriter,
-) {
-    thread::spawn(move || {
-        // Serialize on the datastore worker, one SQL row at a time, into the
-        // staging file (created during preflight, before the 200 was
-        // committed). The full event set is never materialized in memory, and
-        // a flush failure (e.g. full staging filesystem) surfaces as an error
-        // instead of a silently truncated CSV.
-        let mut staging = match datastore.export_csv_to_file(&bucket_id, start, end, limit, staging)
-        {
-            Ok(file) => file,
-            Err(err) => {
-                error!("CSV export serialization failed: {err:?}");
-                return;
-            }
-        };
-        if let Err(err) = staging.seek(SeekFrom::Start(0)) {
-            error!("CSV staging rewind failed: {err}");
-            return;
-        }
-        let mut writer = pipe_writer_to_file(writer);
-        if let Err(err) = copy(&mut staging, &mut writer) {
-            error!("CSV export copy failed: {err}");
-        }
-    });
-}
 
 pub struct BucketEventsCsvRocket {
     datastore: aw_datastore::Datastore,
@@ -369,18 +372,22 @@ impl<'r> Responder<'r, 'static> for BucketEventsCsvRocket {
             filename,
             staging,
         } = self;
-        let (reader, writer) = pipe().map_err(|err| {
+        // Serialized one SQL row at a time: the full event set is never
+        // materialized in memory. The staging file exists since the preflight.
+        let body = ExportBody::spawn(move || {
+            datastore
+                .export_csv_to_file(&bucket_id, start, end, limit, staging)
+                .map_err(|err| format!("{err:?}"))
+        })
+        .map_err(|err| {
             error!("Failed to open CSV export pipe: {err}");
             Status::InternalServerError
         })?;
-        spawn_csv_export_stream(datastore, bucket_id, start, end, limit, staging, writer);
         Response::build()
             .status(Status::Ok)
             .header(Header::new("Content-Disposition", filename))
             .header(ContentType::new("text", "csv"))
-            .streamed_body(rocket::tokio::fs::File::from_std(pipe_reader_to_file(
-                reader,
-            )))
+            .streamed_body(body)
             .ok()
     }
 }

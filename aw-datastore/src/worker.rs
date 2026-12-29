@@ -2423,25 +2423,30 @@ mod integrity_tests {
         assert!(copies(&dir).is_empty());
     }
 
+    /// Damage the number of event `id`, so that it reads `wrong`.
+    fn renumber(path: &str, id: u16, wrong: u16) {
+        let varint = |id: u16| [0x80 | (id >> 7) as u8, (id & 0x7f) as u8];
+        let mut file = std::fs::read(path).unwrap();
+        let marker = format!("window {:0>100}", id - 1);
+        let at = file
+            .windows(marker.len())
+            .position(|w| w == marker.as_bytes())
+            .unwrap();
+        // The number is in front of the event.
+        let start = at - 60;
+        let number = file[start..at].windows(2).position(|w| w == varint(id));
+        let number = start + number.unwrap();
+        file[number..number + 2].copy_from_slice(&varint(wrong));
+        std::fs::write(path, file).unwrap();
+    }
+
     #[test]
     fn event_with_a_wrong_number_does_not_stop_the_salvage() {
-        let varint = |id: u16| [0x80 | (id >> 7) as u8, (id & 0x7f) as u8];
         // Read before, still to come, and more than there are.
         for wrong in [100, 4500, 16383] {
             let dir = tempfile::tempdir().unwrap();
             let path = full_db(&dir);
-            let mut file = std::fs::read(&path).unwrap();
-            let marker = format!("window {:0>100}", 2500);
-            let at = file
-                .windows(marker.len())
-                .position(|w| w == marker.as_bytes())
-                .unwrap();
-            // The number is in front of the event.
-            let start = at - 60;
-            let number = file[start..at].windows(2).position(|w| w == varint(2501));
-            let number = start + number.unwrap();
-            file[number..number + 2].copy_from_slice(&varint(wrong));
-            std::fs::write(&path, file).unwrap();
+            renumber(&path, 2501, wrong);
             // The others are all there.
             let copy = format!("{path}2");
             std::fs::copy(&path, &copy).unwrap();
@@ -2451,6 +2456,22 @@ mod integrity_tests {
             overwrite_page_with(&path, &format!("window {:0>100}", 4000));
             let saved = salvage(&path).unwrap().events;
             assert!((4900..5000).contains(&saved), "{wrong}: {saved}");
+        }
+    }
+
+    /// Nothing between the two shows that the number was wrong.
+    #[test]
+    fn wrong_number_just_before_a_damaged_page_hides_no_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = full_db(&dir);
+        let path = format!("{whole}2");
+        // One of these is the last event on the page before.
+        for id in 3960..4001 {
+            std::fs::copy(&whole, &path).unwrap();
+            renumber(&path, id, 4500);
+            overwrite_page_with(&path, &format!("window {:0>100}", 4000));
+            let saved = salvage(&path).unwrap().events;
+            assert!((4900..5000).contains(&saved), "{id}: {saved}");
         }
     }
 

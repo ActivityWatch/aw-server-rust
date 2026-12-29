@@ -17,7 +17,7 @@ use rusqlite::{params, Connection, ErrorCode, OpenFlags, Row};
 
 use crate::datastore::{DatastoreInstance, MIN_READ_COMPAT_DB_VERSION, NEWEST_DB_VERSION};
 
-/// Keeps the start from taking minutes. About 160 fail for each damaged page.
+/// Keeps the start from taking minutes. About 80 fail for each damaged page.
 const MAX_FAILED_READS: usize = 1_000_000;
 
 pub(crate) struct Salvaged {
@@ -330,11 +330,12 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
     let mut failed = 0;
     // Numbers below 1 only come from a client that chose them.
     for (first, last, attempts) in [(1, last_id, MAX_FAILED_READS), (i64::MIN, 0, 0)] {
-        // Read on until a damaged page, then halve what is left around it. The
-        // widest ranges come first, for when there is too much damage to finish.
+        // Read on until a damaged page, then read both halves of the range. That
+        // reads some events again, but where to go on can't be told from the last
+        // number: it may be a wrong one. The widest ranges come first, for when
+        // there is too much damage to finish.
         let mut ranges = VecDeque::from([(first, last)]);
         while let Some((first, last)) = ranges.pop_front() {
-            let mut next = first;
             let mut beyond = 0;
             let mut rows = select.query([first]).map_err(text)?;
             loop {
@@ -352,9 +353,6 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
                             continue;
                         }
                         beyond = 0;
-                        if id >= first {
-                            next = id + 1;
-                        }
                         let Ok((id, bucket, start, end, data)) = event_row(row) else {
                             continue;
                         };
@@ -366,13 +364,12 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
                             .map_err(text)?;
                     }
                     Ok(None) => break,
-                    // The page after the end of the range.
-                    Err(_) if beyond > 0 && last < last_id => break,
+                    // Also after a number beyond the range, which may be wrong.
                     Err(_) => {
                         failed += 1;
-                        if next < last && failed < attempts {
-                            let middle = next + (last - next) / 2;
-                            ranges.push_back((next, middle));
+                        if first < last && failed < attempts {
+                            let middle = first + (last - first) / 2;
+                            ranges.push_back((first, middle));
                             ranges.push_back((middle + 1, last));
                         }
                         break;

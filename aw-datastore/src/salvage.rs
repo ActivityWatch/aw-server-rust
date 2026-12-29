@@ -330,14 +330,19 @@ fn number_above_all_events(old: &Connection) -> rusqlite::Result<i64> {
 
 fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
     let text = |e: rusqlite::Error| e.to_string();
-    let last_id: i64 = old
-        .query_row(
-            "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
-            [],
-            |row| row.get(0),
-        )
-        .or_else(|_| number_above_all_events(old))
-        .map_err(text)?;
+    let known: rusqlite::Result<i64> = old.query_row(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'events'",
+        [],
+        |row| row.get(0),
+    );
+    let (last_id, sequence) = match known {
+        Ok(last_id) => (last_id, last_id),
+        Err(_) => {
+            let last_id = number_above_all_events(old).map_err(text)?;
+            // The highest possible number would leave none for new events.
+            (last_id, last_id.min(i64::MAX / 2))
+        }
+    };
     let buckets = new
         .prepare("SELECT id FROM buckets")
         .and_then(|mut stmt| {
@@ -414,12 +419,11 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
         return Err("could not read any events".to_string());
     }
     // Numbers of lost events must not be used again.
-    // The highest possible number would leave none for new events.
     new.execute("DELETE FROM sqlite_sequence WHERE name = 'events'", [])
         .and_then(|_| {
             new.execute(
                 "INSERT INTO sqlite_sequence (name, seq) VALUES ('events', ?1)",
-                [last_id.min(i64::MAX / 2)],
+                [sequence],
             )
         })
         .map_err(text)?;

@@ -245,8 +245,7 @@ impl RuleTrait for RegexRule {
                 .iter()
                 .filter_map(|key| event.data.get(key))
                 .any(|val| self.value_matches(val)),
-            // `values` holds the same strings (in the same order) that the
-            // previous `event.data.values()` iteration produced.
+            // `values` holds the event's strings, composed as the pattern is.
             None => match self.regex.as_ref() {
                 Some(regex) => values
                     .0
@@ -1367,9 +1366,23 @@ fn test_rules_match_composed_and_decomposed_letters() {
             }
         }
     }
-    let rule = Rule::Regex(RegexRule::new("データ", false, None).unwrap());
-    assert!(!rule_matches(
-        &rule,
-        &event_with_app_title("Excel", "テータ")
-    ));
+}
+
+#[test]
+fn test_a_letter_with_a_mark_is_another_letter() {
+    // Compared as stored, these would match: "テ" and a mark starts with "テ"
+    for (pattern, titles) in [
+        ("テ", ["データ", "テ\u{3099}ータ"]),
+        ("cafe", ["café", "cafe\u{301}"]),
+    ] {
+        for title in titles {
+            for rule in [
+                Rule::Regex(RegexRule::new(pattern, false, None).unwrap()),
+                Rule::Regex(RegexRule::new(pattern, false, Some(vec!["title".into()])).unwrap()),
+                fields_rule(&[("title", pattern)], false),
+            ] {
+                assert!(!rule_matches(&rule, &event_with_app_title("Excel", title)));
+            }
+        }
+    }
 }

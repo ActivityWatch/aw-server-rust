@@ -67,11 +67,15 @@ pub(crate) fn lock(path: &str) -> Result<fs::File, String> {
     Ok(lock)
 }
 
+/// Holds SQLite's exclusive lock on the database being replaced so no other
+/// SQLite connection can begin writing between the final check and `replace`.
+struct Exclusion(#[allow(dead_code)] Option<Connection>);
+
 /// An error if another connection has the database at `path` open, such as a
 /// server that keeps running with damaged events. It would go on writing to the
 /// file that was replaced, and all of that would be lost.
-fn check_not_in_use(path: &str) -> Result<(), String> {
-    let check = || -> rusqlite::Result<()> {
+fn check_not_in_use(path: &str) -> Result<Exclusion, String> {
+    let check = || -> rusqlite::Result<Connection> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -81,9 +85,11 @@ fn check_not_in_use(path: &str) -> Result<(), String> {
         // Takes the lock on the file itself, before any page is read. Every
         // connection holds a part of that for as long as it uses a WAL.
         conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-        conn.execute_batch("BEGIN EXCLUSIVE; ROLLBACK")
+        conn.execute_batch("BEGIN EXCLUSIVE; ROLLBACK")?;
+        Ok(conn)
     };
     match check() {
+        Ok(conn) => Ok(Exclusion(Some(conn))),
         Err(e)
             if matches!(
                 e.sqlite_error_code(),
@@ -93,7 +99,7 @@ fn check_not_in_use(path: &str) -> Result<(), String> {
             Err("another program is using it. Stop that program and start ActivityWatch again before you try anything else".to_string())
         }
         // Other errors are from the damage.
-        _ => Ok(()),
+        Err(_) => Ok(Exclusion(None)),
     }
 }
 
@@ -110,15 +116,20 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
     // Under a name of its own until it is complete, so that a start that is
     // interrupted again and again does not fill the disk with copies.
     let partial = format!("{path}.salvaging-copy");
-    check_not_in_use(path)?;
+    let initial_exclusion = check_not_in_use(path)?;
     if let Some(events) = unfinished_replacement(path, &done) {
+        #[cfg(windows)]
+        drop(initial_exclusion);
         replace(path, &done, &copy)?;
+        #[cfg(not(windows))]
+        drop(initial_exclusion);
         return Ok(Salvaged {
             copy: newest_copy(path).unwrap_or_default(),
             events,
             lost: None,
         });
     }
+    drop(initial_exclusion);
     let read = remove(&new)
         .and_then(|()| remove(&done))
         .and_then(|()| remove(&wal(&partial)))
@@ -142,12 +153,22 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
         let _ = remove(&wal(&partial));
     }
     let ready = read.and_then(|counts| {
-        // Reading can take a while.
-        check_not_in_use(path)?;
+        // Reading can take a while. Hold the exclusive lock across replacement
+        // on Unix so no other SQLite connection can start writing to the old
+        // inode between the check and `replace`. On Windows, open handles block
+        // rename/unlink directly, so drop our own handle before replacing.
+        let exclusion = check_not_in_use(path)?;
         name_finished(&partial, &copy, &new, &done)?;
-        Ok(counts)
+        Ok((counts, exclusion))
     });
-    match ready.and_then(|counts| replace(path, &done, &copy).map(|()| counts)) {
+    match ready.and_then(|(counts, exclusion)| {
+        #[cfg(windows)]
+        drop(exclusion);
+        let replaced = replace(path, &done, &copy);
+        #[cfg(not(windows))]
+        drop(exclusion);
+        replaced.map(|()| counts)
+    }) {
         Ok((events, lost)) => Ok(Salvaged {
             copy: PathBuf::from(copy),
             events,
@@ -195,6 +216,16 @@ pub(crate) fn clean_up(path: &str, copy: &str) {
     for file in [&format!("{path}.salvaged"), copy, &wal(copy)] {
         let _ = remove(file);
     }
+}
+
+/// Whether a completed `.salvaged` replacement is waiting to take the place
+/// of `path` after an interrupted replacement.
+pub(crate) fn has_unfinished_replacement(path: &str) -> bool {
+    let Ok(target) = target(path) else {
+        return false;
+    };
+    let done = format!("{target}.salvaged");
+    unfinished_replacement(&target, &done).is_some()
 }
 
 /// How many events are in the new file at `done`, if the computer stopped after
@@ -432,8 +463,12 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
         .or_else(|_| number_above_all_events(old))
         .map_err(text)?;
     let (last_id, sequence) = match known {
-        // A larger historical sequence still reserves deleted IDs.
-        Ok(sequence) => (sequence.max(table_last), sequence.max(table_last)),
+        // A larger historical sequence still reserves deleted IDs, but cap it so
+        // a damaged sqlite_sequence cannot exhaust AUTOINCREMENT (SQLITE_FULL).
+        Ok(sequence) => (
+            sequence.max(table_last),
+            sequence.max(table_last).min(i64::MAX / 2),
+        ),
         // The highest possible number would leave none for new events.
         Err(_) => (table_last, table_last.min(i64::MAX / 2)),
     };
@@ -461,7 +496,10 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
     let mut failed = 0;
     let mut rejected = 0;
     // Numbers below 1 only come from a client that chose them.
-    for (first, last, attempts) in [(1, last_id, MAX_FAILED_READS), (i64::MIN, 0, 0)] {
+    for (first, last, attempts) in [
+        (1, last_id, MAX_FAILED_READS),
+        (i64::MIN, 0, MAX_FAILED_READS),
+    ] {
         // Read on until a damaged page, then read both halves of the range. That
         // reads some events again, but where to go on can't be told from the last
         // number: it may be a wrong one. The widest ranges come first, for when
@@ -506,7 +544,7 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
                     Err(_) => {
                         failed += 1;
                         if first < last && failed < attempts {
-                            let middle = first + (last - first) / 2;
+                            let middle = ((i128::from(first) + i128::from(last)) / 2) as i64;
                             ranges.push_back((first, middle));
                             ranges.push_back((middle + 1, last));
                         }
@@ -542,4 +580,19 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
 fn folder_of_a_file_name_is_the_current_one() {
     assert_eq!(folder(Path::new("a.db")), Path::new("."));
     assert_eq!(folder(Path::new("b/a.db")), Path::new("b"));
+}
+
+#[test]
+fn use_check_must_exclude_a_later_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("race.db");
+    let path = path.to_str().unwrap();
+    let db = Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE test(value INTEGER);")
+        .unwrap();
+    db.close().unwrap();
+    let _exclusion = check_not_in_use(path).unwrap();
+    let other = Connection::open(path).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    assert!(other.execute("INSERT INTO test VALUES (1)", []).is_err());
 }

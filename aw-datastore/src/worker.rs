@@ -28,7 +28,7 @@ use crate::legacy_import::{
 };
 use crate::privacy_filter::PrivacyFilterEngine;
 use crate::request_channel;
-use crate::salvage::{is_unreadable, lock, salvage};
+use crate::salvage::{has_unfinished_replacement, is_unreadable, lock, salvage};
 use crate::DatastoreError;
 use crate::DatastoreInstance;
 use crate::DatastoreMethod;
@@ -226,9 +226,12 @@ fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64, salvage_next: 
 fn salvage_or_panic(path: &str) {
     let start = std::time::Instant::now();
     let lock = lock(path);
-    let is_damaged =
-        || is_unreadable(path) || !quick_check(path).is_ok_and(|problems| problems.is_empty());
-    if lock.is_ok() && !is_damaged() {
+    let needs_salvage = || {
+        has_unfinished_replacement(path)
+            || is_unreadable(path)
+            || !quick_check(path).is_ok_and(|problems| problems.is_empty())
+    };
+    if lock.is_ok() && !needs_salvage() {
         info!("Another process has just saved the events of {path}");
         return;
     }
@@ -684,7 +687,7 @@ impl DatastoreWorker {
                 Connection::open_in_memory().expect("Failed to create in-memory datastore")
             }
             DatastoreMethod::File(path) => {
-                if self.salvage && is_unreadable(path) {
+                if self.salvage && (has_unfinished_replacement(path) || is_unreadable(path)) {
                     salvage_or_panic(path);
                 }
                 Connection::open(path).expect("Failed to create datastore")
@@ -2691,6 +2694,48 @@ mod integrity_tests {
         set_modified(&done, older);
         assert_eq!(salvage(&path).unwrap().events, 4999);
         assert!(!std::path::Path::new(&done).exists());
+    }
+
+    #[test]
+    fn startup_resumes_unfinished_replacement_even_if_checkpoint_is_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let done = format!("{path}.salvaged");
+        // `.salvaged` has all 5000 events (including those recovered from the removed WAL).
+        std::fs::copy(&path, &done).unwrap();
+        // The main database is a healthy older checkpoint with one fewer event and no WAL.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM events WHERE id = 1", []).unwrap();
+        conn.close().unwrap();
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(older).unwrap();
+        drop(file);
+
+        assert!(!is_unreadable(&path));
+        let ds = Datastore::new(path.clone(), false);
+        assert_eq!(ds.get_event_count("b", None, None).unwrap(), 5000);
+        ds.close();
+        assert!(!std::path::Path::new(&done).exists());
+    }
+
+    #[test]
+    fn damaged_max_sequence_does_not_exhaust_autoincrement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'events'",
+            [i64::MAX],
+        )
+        .unwrap();
+        conn.close().unwrap();
+
+        assert_eq!(salvage(&path).unwrap().events, 5000);
+        let ds = Datastore::new(path, false);
+        let inserted = ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+        assert!(inserted[0].id.unwrap() > 5000);
+        ds.close();
     }
 
     #[test]

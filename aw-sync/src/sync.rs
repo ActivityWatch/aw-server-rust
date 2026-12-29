@@ -73,7 +73,7 @@ pub(crate) fn discover_peers(
         .filter(|db| db.device_id != own_device_id)
         .collect();
     all_dbs.extend(find_remotes_nonlocal_dbs(sync_root, own_device_id, None)?);
-    Ok(select_remote_dbs_detailed(all_dbs))
+    Ok(select_remote_dbs_detailed(sync_root, all_dbs))
 }
 
 /// Performs a single sync pass and returns what it did.

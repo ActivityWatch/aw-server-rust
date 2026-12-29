@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -276,6 +277,9 @@ pub fn query(
     };
     let past_deadline = || deadline.is_some_and(|d| Instant::now() >= d);
 
+    // Repeated periods share the expanded response within this request, not
+    // in the long-lived cache. Avoid allocating/decompressing one copy each.
+    let mut expanded: HashMap<CacheKey, Arc<str>> = HashMap::new();
     let mut bodies: Vec<Arc<str>> = Vec::with_capacity(intervals.len());
     for (i, interval) in intervals.iter().enumerate() {
         if past_deadline() {
@@ -288,15 +292,25 @@ pub fn query(
         let period = (interval.start().to_owned(), interval.end().to_owned());
         if use_cache && state.query_cache.cacheable(period) {
             let key = CacheKey::new(&query_code, period).after_repairs(repairs);
+            if let Some(cached) = expanded.get(&key) {
+                bodies.push(Arc::clone(cached));
+                continue;
+            }
             if let Some(cached) = state.query_cache.get(&key) {
+                expanded.insert(key, Arc::clone(&cached));
                 bodies.push(cached);
                 continue;
             }
             let serialized = evaluate(interval)?;
-            if store_results {
-                state
-                    .query_cache
-                    .put(key, period, Arc::clone(&serialized), request_generation);
+            if store_results
+                && state.query_cache.put(
+                    key.clone(),
+                    period,
+                    Arc::clone(&serialized),
+                    request_generation,
+                )
+            {
+                expanded.insert(key, Arc::clone(&serialized));
             }
             bodies.push(serialized);
             continue;

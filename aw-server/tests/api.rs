@@ -2875,6 +2875,30 @@ mod api_tests {
         let parsed: Value = serde_json::from_str(&first).unwrap();
         assert_eq!(parsed[0].as_array().unwrap().len(), 100);
         assert_eq!(parsed[0][0]["data"]["title"], "Ångström 日本語 🦀");
+
+        // The API permits repeated periods. Expand the warm result once for
+        // this request, then share it rather than retaining three copies.
+        let period = "2020-01-01T00:00:00Z/2020-01-02T00:00:00Z";
+        let response = client
+            .post("/api/0/query")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "127.0.0.1:5600"))
+            .body(
+                json!({
+                    "timeperiods": [period, period, period],
+                    "query": ["RETURN = query_bucket(\"compressed\");"]
+                })
+                .to_string(),
+            )
+            .dispatch();
+        assert_eq!(response.status(), Status::Ok);
+        let repeated: Value = response.into_json().unwrap();
+        assert_eq!(repeated, json!([parsed[0], parsed[0], parsed[0]]));
+        assert_eq!(
+            cache.stats().hits,
+            2,
+            "one shared-cache expansion per request"
+        );
     }
 
     /// End-to-end check of the finished-period query cache: a past period is

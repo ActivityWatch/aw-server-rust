@@ -189,8 +189,16 @@ impl RegexRule {
 /// Can't use `RegexBuilder::case_insensitive` because it's not supported by
 /// fancy_regex, so `ignore_case` is expressed by prefixing `(?i)`. The cache key
 /// is the prepared pattern, so both cases get one entry each.
+///
+/// The pattern is composed, like the values it is matched against. If that breaks it, as
+/// in the range `[\u{f900}-\u{fa6d}]` whose ends trade places, it is used as written: one
+/// such rule must not fail the whole query.
 fn compile_pattern(pattern: &str, ignore_case: bool) -> Result<Arc<Regex>, fancy_regex::Error> {
-    let pattern = composed(pattern);
+    compile_cached(&composed(pattern), ignore_case)
+        .or_else(|_| compile_cached(pattern, ignore_case))
+}
+
+fn compile_cached(pattern: &str, ignore_case: bool) -> Result<Arc<Regex>, fancy_regex::Error> {
     let full_regex_str = if ignore_case {
         format!("(?i){pattern}")
     } else {
@@ -1385,4 +1393,22 @@ fn test_a_letter_with_a_mark_is_another_letter() {
             }
         }
     }
+}
+
+/// Composing `[豈-舘]`, which is often part of a rule for "any kanji", puts its ends in the
+/// wrong order.
+#[test]
+fn test_rule_that_composing_would_break_is_used_as_written() {
+    let pattern = "^[一-龠\u{f900}-\u{fa6d}]+$";
+    assert!(Regex::new(&composed(pattern)).is_err());
+    for rule in [
+        Rule::Regex(RegexRule::new(pattern, false, None).unwrap()),
+        Rule::Regex(RegexRule::new(pattern, true, None).unwrap()),
+        fields_rule(&[("title", pattern)], false),
+    ] {
+        let matches = |title| rule_matches(&rule, &event_with_app_title("Excel", title));
+        assert!(matches("報告書"));
+        assert!(!matches("report"));
+    }
+    assert!(RegexRule::new("[z-a]", false, None).is_err());
 }

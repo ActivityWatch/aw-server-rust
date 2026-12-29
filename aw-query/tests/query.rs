@@ -621,12 +621,17 @@ mod query_tests {
         ds.insert_events(BUCKET_ID, &events).unwrap();
         let interval =
             TimeInterval::new_from_string("1970-01-01T00:00:00Z/2200-01-01T00:00:00Z").unwrap();
-        for pattern in [composed, decomposed] {
+        for (pattern, found) in [
+            (composed, 2),
+            (decomposed, 2),
+            // Composed, this is no valid range
+            ("[ァ-ヶ\u{f900}-\u{fa6d}]+", 3),
+        ] {
             let code = format!(
                 r#"RETURN = filter_keyvals_regex(query_bucket("{BUCKET_ID}"), "title", "^{pattern}$");"#
             );
             match aw_query::query(&code, &interval, &ds).unwrap() {
-                aw_query::DataType::List(l) => assert_eq!(l.len(), 2, "{pattern:?}"),
+                aw_query::DataType::List(l) => assert_eq!(l.len(), found, "{pattern:?}"),
                 ref data => panic!("Wrong datatype, {data:?}"),
             };
         }

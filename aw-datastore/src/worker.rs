@@ -2698,9 +2698,15 @@ mod integrity_tests {
         std::fs::write(&path, &damaged).unwrap();
         set_modified(&done, older);
         std::fs::write(format!("{path}.salvaged-source"), b"invalid receipt").unwrap();
-        assert!(salvage(&path).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), damaged);
-        assert!(std::path::Path::new(&done).exists());
+        assert_eq!(salvage(&path).unwrap().events, 4999);
+        assert!(!std::path::Path::new(&done).exists());
+        assert!(std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .contains("salvaged-stale-")));
     }
 
     #[test]
@@ -2758,6 +2764,73 @@ mod integrity_tests {
             assert_eq!(std::fs::read(&path).unwrap(), restored);
             assert!(std::path::Path::new(&done).exists());
         }
+    }
+
+    #[test]
+    fn interrupted_salvage_resumes_before_the_source_wal_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let done = format!("{path}.salvaged");
+        let copy = format!("{path}.corrupt-test");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; DELETE FROM events WHERE id=1;",
+        )
+        .unwrap();
+        conn.execute("VACUUM INTO ?1", [&done]).unwrap();
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(format!("{path}-wal"), format!("{copy}-wal")).unwrap();
+        crate::salvage::record_source(&path, &copy).unwrap();
+        conn.close().unwrap();
+        // Closing the fixture checkpoints it; restore the pre-checkpoint state
+        // to model an exit between publishing `done` and unlinking the WAL.
+        std::fs::copy(&copy, &path).unwrap();
+        std::fs::copy(format!("{copy}-wal"), format!("{path}-wal")).unwrap();
+        assert!(crate::salvage::has_unfinished_replacement(&path));
+        // A later SQLite commit can change only the WAL, not the main file.
+        let conn = Connection::open(&path).unwrap();
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        conn.execute("DELETE FROM events WHERE id=2", []).unwrap();
+        conn.close().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(&copy).unwrap());
+        assert!(!crate::salvage::has_unfinished_replacement(&path));
+        std::fs::copy(format!("{copy}-wal"), format!("{path}-wal")).unwrap();
+        assert!(crate::salvage::has_unfinished_replacement(&path));
+        let ds = Datastore::new(path.clone(), false);
+        assert_eq!(ds.get_event_count("b", None, None).unwrap(), 4999);
+        ds.close();
+        assert!(!std::path::Path::new(&done).exists());
+    }
+
+    #[test]
+    fn a_stale_candidate_does_not_prevent_later_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let done = format!("{path}.salvaged");
+        std::fs::copy(&path, &done).unwrap();
+        let stale = std::fs::read(&done).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        file.set_len(len - 3 * 4096 - 100).unwrap();
+        drop(file);
+        let ds = Datastore::new(path, false);
+        assert!(ds.get_event_count("b", None, None).unwrap() >= 4900);
+        ds.close();
+        let archived = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("salvaged-stale-")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(archived.path()).unwrap(), stale);
     }
 
     #[test]

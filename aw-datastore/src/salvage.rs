@@ -131,12 +131,24 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
             lost: None,
         });
     }
-    let source_digest =
-        digest(path).map_err(|e| format!("could not read the salvage source: {e}"))?;
-    drop(initial_exclusion);
+    let initial_digest =
+        source_digest(path).map_err(|e| format!("could not read the salvage source: {e}"))?;
     if Path::new(&done).exists() {
-        return Err("the database changed or the interrupted salvage has no source receipt; leave both files for manual recovery".into());
+        // Keep the old candidate for manual recovery, without blocking recovery
+        // of a restored database that subsequently suffers its own damage.
+        let stale = format!("{path}.salvaged-stale-{now}");
+        if Path::new(&stale).exists() {
+            return Err("the stale salvage archive already exists".into());
+        }
+        fs::rename(&done, &stale)
+            .map_err(|e| format!("could not preserve the stale salvage: {e}"))?;
+        let receipt = format!("{path}.salvaged-source");
+        if Path::new(&receipt).exists() {
+            fs::rename(&receipt, format!("{stale}.source")).map_err(|e| e.to_string())?;
+        }
+        sync_folder(path).map_err(|e| e.to_string())?;
     }
+    drop(initial_exclusion);
     let read = remove(&new)
         .and_then(|()| remove(&done))
         .and_then(|()| remove(&wal(&partial)))
@@ -165,7 +177,7 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
         // inode between the check and `replace`. On Windows, open handles block
         // rename/unlink directly, so drop our own handle before replacing.
         let exclusion = check_not_in_use(path)?;
-        if digest(path).map_err(|e| e.to_string())? != source_digest {
+        if source_digest(path).map_err(|e| e.to_string())? != initial_digest {
             return Err("the database changed while it was being salvaged".into());
         }
         record_source(path, &copy)?;
@@ -248,14 +260,20 @@ pub(crate) fn has_unfinished_replacement(path: &str) -> bool {
 /// the WAL of the database at `path` was removed and before `done` took its place.
 /// Reading the database again would then miss what was only in the WAL.
 fn unfinished_replacement(path: &str, done: &str) -> Option<(usize, SourceReceipt)> {
-    if !Path::new(done).is_file() || fs::metadata(wal(path)).is_ok_and(|meta| meta.len() > 0) {
+    if !Path::new(done).is_file() {
         return None;
     }
     let source: SourceReceipt =
         serde_json::from_slice(&fs::read(format!("{path}.salvaged-source")).ok()?).ok()?;
     // Backup tools preserve old timestamps. Only identical source bytes can
     // authorize a resume, and their preserved damaged copy must still exist.
-    if !Path::new(&source.copy).is_file() || digest(path).ok()? != source.digest {
+    let (main_digest, wal_digest) = source_digest(path).ok()?;
+    if !Path::new(&source.copy).is_file() || main_digest != source.digest {
+        return None;
+    }
+    // An interruption may be before or after removing the source WAL. A
+    // still-present WAL must be exactly the one read into this candidate.
+    if wal_digest.is_some() && wal_digest != source.wal_digest {
         return None;
     }
     let conn = Connection::open_with_flags(done, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
@@ -268,7 +286,18 @@ fn unfinished_replacement(path: &str, done: &str) -> Option<(usize, SourceReceip
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SourceReceipt {
     digest: Vec<u8>,
+    wal_digest: Option<Vec<u8>>,
     copy: String,
+}
+
+fn source_digest(path: &str) -> std::io::Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let wal_digest = match fs::metadata(wal(path)) {
+        Ok(meta) if meta.len() > 0 => Some(digest(&wal(path))?),
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    Ok((digest(path)?, wal_digest))
 }
 
 fn digest(path: &str) -> std::io::Result<Vec<u8>> {
@@ -288,8 +317,10 @@ fn digest(path: &str) -> std::io::Result<Vec<u8>> {
 /// Persist the source identity before publishing `.salvaged` or removing its WAL.
 pub(crate) fn record_source(path: &str, copy: &str) -> Result<(), String> {
     let write = || -> Result<(), Box<dyn std::error::Error>> {
+        let (digest, wal_digest) = source_digest(path)?;
         let source = SourceReceipt {
-            digest: digest(path)?,
+            digest,
+            wal_digest,
             copy: copy.into(),
         };
         let mut file = fs::File::create(format!("{path}.salvaged-source"))?;
@@ -589,7 +620,7 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
                     Err(_) => {
                         failed += 1;
                         if first < last && failed < attempts {
-                            let middle = ((i128::from(first) + i128::from(last)) / 2) as i64;
+                            let middle = midpoint(first, last);
                             ranges.push_back((first, middle));
                             ranges.push_back((middle + 1, last));
                         }
@@ -619,6 +650,27 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
         })
         .map_err(text)?;
     Ok(saved)
+}
+
+fn midpoint(first: i64, last: i64) -> i64 {
+    (i128::from(first) + (i128::from(last) - i128::from(first)) / 2) as i64
+}
+
+#[test]
+fn splitting_a_damaged_range_always_makes_progress() {
+    for (first, last) in [
+        (i64::MIN, i64::MAX),
+        (i64::MIN, i64::MIN + 1),
+        (-2, -1),
+        (-1, 0),
+        (0, 1),
+    ] {
+        let middle = midpoint(first, last);
+        assert!(
+            first <= middle && middle < last,
+            "{first}..{last} split at {middle}"
+        );
+    }
 }
 
 #[test]

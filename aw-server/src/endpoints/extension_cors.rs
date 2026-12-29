@@ -11,6 +11,11 @@
 //! scoping as Firefox. Without this, every installed Chrome extension has full
 //! read/write/delete access to a testing or debug server.
 //!
+//! The official Chrome extension's stable origin
+//! ([`OFFICIAL_CHROME_EXTENSION_ORIGIN`]) also gets `POST /api/0/query` for
+//! its popup's time-per-website view. Other endpoints remain scoped; the
+//! extension ID is not an authentication credential.
+//!
 //! This fairing narrows that blanket trust to the endpoints `aw-watcher-web`
 //! actually uses:
 //!
@@ -74,6 +79,12 @@ static FAIRING_ROUTE_BASE: &str = "/extension_cors_fairing";
 /// Schemes of the origins covered by the built-in extension wildcards.
 const EXTENSION_ORIGIN_SCHEMES: &[&str] = &["moz-extension://", "chrome-extension://"];
 
+/// The origin of the official `aw-watcher-web` Chrome extension. Its popup
+/// queries the time per website (`POST /api/0/query`), which is allowed in
+/// addition to the watcher endpoints for this origin only.
+pub const OFFICIAL_CHROME_EXTENSION_ORIGIN: &str =
+    "chrome-extension://nglaklhklhcoonedhgnpgddginnjdadi";
+
 /// CORS response headers to strip when an extension origin is out of scope.
 const CORS_HEADERS: &[&str] = &[
     "Access-Control-Allow-Origin",
@@ -136,7 +147,10 @@ impl ExtensionCorsScope {
             Some(method) => method,
         };
         let segments: Vec<&str> = request.uri().path().segments().collect();
-        !is_watcher_endpoint(method, &segments)
+        let popup_query = is_official_chrome_extension(origin)
+            && method == Method::Post
+            && segments == ["api", "0", "query"];
+        !(popup_query || is_watcher_endpoint(method, &segments))
     }
 }
 
@@ -147,6 +161,12 @@ fn is_extension_origin(origin: &str) -> bool {
     EXTENSION_ORIGIN_SCHEMES
         .iter()
         .any(|scheme| origin.starts_with(scheme))
+}
+
+/// True for exactly the official Chrome extension's origin (the whole origin,
+/// not a prefix, so `...jnjdadi.example` or a longer ID does not match).
+fn is_official_chrome_extension(origin: &str) -> bool {
+    origin.eq_ignore_ascii_case(OFFICIAL_CHROME_EXTENSION_ORIGIN)
 }
 
 /// The method the browser will actually use: for a preflight that is the
@@ -341,6 +361,143 @@ mod tests {
             )
             .dispatch();
         assert_eq!(res.status(), Status::Ok, "heartbeat blocked");
+    }
+
+    const QUERY_BODY: &str = r#"{"timeperiods":["2026-07-28T00:00:00+00:00/2026-07-29T00:00:00+00:00"],"query":["RETURN = [];"]}"#;
+
+    /// The popup of the official extension shows the time per website with
+    /// `POST /api/0/query`; another Chrome extension must not get that.
+    #[test]
+    fn test_official_chrome_extension_may_query_other_may_not() {
+        let client = testing_client();
+        let official = super::OFFICIAL_CHROME_EXTENSION_ORIGIN;
+
+        let res = client
+            .post("/api/0/query")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", official))
+            .body(QUERY_BODY)
+            .dispatch();
+        assert_eq!(res.status(), Status::Ok, "popup query blocked");
+        assert_eq!(allow_origin(&res).as_deref(), Some(official));
+
+        // The browser sends a preflight first for a JSON POST.
+        let res = client
+            .options("/api/0/query")
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", official))
+            .header(Header::new("Access-Control-Request-Method", "POST"))
+            .header(Header::new(
+                "Access-Control-Request-Headers",
+                "content-type",
+            ))
+            .dispatch();
+        assert_eq!(allow_origin(&res).as_deref(), Some(official));
+
+        let res = client
+            .post("/api/0/query")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", CHROME_EXT_ORIGIN))
+            .body(QUERY_BODY)
+            .dispatch();
+        assert_eq!(res.status(), Status::Forbidden);
+        assert_eq!(allow_origin(&res), None, "query readable by any extension");
+    }
+
+    /// The testing profile admits every `chrome-extension://` origin, so the
+    /// test above cannot show it for the official one. The default profile (what
+    /// a user runs on port 5600) lists that origin explicitly.
+    #[test]
+    fn test_official_chrome_extension_may_query_in_default_profile() {
+        let client = client();
+        let official = super::OFFICIAL_CHROME_EXTENSION_ORIGIN;
+
+        let res = client
+            .post("/api/0/query")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", official))
+            .body(QUERY_BODY)
+            .dispatch();
+        assert_eq!(res.status(), Status::Ok, "popup query blocked");
+        assert_eq!(allow_origin(&res).as_deref(), Some(official));
+
+        let res = client
+            .options("/api/0/query")
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", official))
+            .header(Header::new("Access-Control-Request-Method", "POST"))
+            .header(Header::new(
+                "Access-Control-Request-Headers",
+                "content-type",
+            ))
+            .dispatch();
+        assert_eq!(allow_origin(&res).as_deref(), Some(official));
+    }
+
+    /// The popup needs query access, not an exemption from every endpoint scope.
+    #[test]
+    fn test_official_chrome_extension_keeps_other_endpoint_scopes() {
+        use rocket::http::Method;
+
+        for client in [client(), testing_client()] {
+            for (method, path) in [
+                (Method::Get, "/api/0/export"),
+                (Method::Post, "/api/0/import"),
+                (Method::Post, "/api/0/settings/review-test"),
+                (Method::Delete, "/api/0/buckets/aw-watcher-web-testhost"),
+                (Method::Get, "/api/0/buckets/aw-watcher-web-testhost/events"),
+                (Method::Get, "/api/0/query"),
+            ] {
+                let res = client
+                    .req(method, path)
+                    .header(ContentType::JSON)
+                    .header(Header::new("Host", "localhost:5600"))
+                    .header(Header::new(
+                        "Origin",
+                        super::OFFICIAL_CHROME_EXTENSION_ORIGIN,
+                    ))
+                    .body("{}")
+                    .dispatch();
+                assert_eq!(res.status(), Status::Forbidden, "{method} {path}");
+                assert_eq!(allow_origin(&res), None, "{method} {path}");
+
+                let res = client
+                    .options(path)
+                    .header(Header::new("Host", "localhost:5600"))
+                    .header(Header::new(
+                        "Origin",
+                        super::OFFICIAL_CHROME_EXTENSION_ORIGIN,
+                    ))
+                    .header(Header::new(
+                        "Access-Control-Request-Method",
+                        method.as_str(),
+                    ))
+                    .header(Header::new(
+                        "Access-Control-Request-Headers",
+                        "content-type",
+                    ))
+                    .dispatch();
+                assert_eq!(allow_origin(&res), None, "preflight {method} {path}");
+            }
+        }
+    }
+
+    /// The exemption is for the one origin, not for anything that starts with it.
+    #[test]
+    fn test_official_chrome_extension_exemption_is_exact() {
+        let client = testing_client();
+        let lookalike = format!("{}a", super::OFFICIAL_CHROME_EXTENSION_ORIGIN);
+        let res = client
+            .post("/api/0/query")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", lookalike))
+            .body(QUERY_BODY)
+            .dispatch();
+        assert_eq!(res.status(), Status::Forbidden);
     }
 
     fn allow_origin(res: &rocket::local::blocking::LocalResponse) -> Option<String> {

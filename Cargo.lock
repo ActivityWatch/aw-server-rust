@@ -333,6 +333,7 @@ dependencies = [
  "chrono",
  "criterion",
  "fancy-regex",
+ "icu_normalizer",
  "log",
  "lru",
  "serde",

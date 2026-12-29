@@ -603,6 +603,36 @@ mod query_tests {
     }
 
     #[test]
+    fn test_filter_keyvals_regex_composed_and_decomposed_letters() {
+        // macOS stores "ガ" in file names as "カ" and a mark, a keyboard types one character
+        let (composed, decomposed) = ("ガイド", "カ\u{3099}イト\u{3099}");
+        let ds = setup_datastore_with_bucket();
+        let events: Vec<Event> = [composed, decomposed, "カイト"]
+            .iter()
+            .map(|title| {
+                let data = serde_json::json!({ "title": title });
+                Event::new(
+                    chrono::Utc::now(),
+                    chrono::Duration::seconds(1),
+                    data.as_object().unwrap().clone(),
+                )
+            })
+            .collect();
+        ds.insert_events(BUCKET_ID, &events).unwrap();
+        let interval =
+            TimeInterval::new_from_string("1970-01-01T00:00:00Z/2200-01-01T00:00:00Z").unwrap();
+        for pattern in [composed, decomposed] {
+            let code = format!(
+                r#"RETURN = filter_keyvals_regex(query_bucket("{BUCKET_ID}"), "title", "^{pattern}$");"#
+            );
+            match aw_query::query(&code, &interval, &ds).unwrap() {
+                aw_query::DataType::List(l) => assert_eq!(l.len(), 2, "{pattern:?}"),
+                ref data => panic!("Wrong datatype, {data:?}"),
+            };
+        }
+    }
+
+    #[test]
     fn test_filter_keyvals_numbers() {
         // Numbers in a query are floats, while watchers usually store integers
         let ds = setup_datastore_with_bucket();

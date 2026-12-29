@@ -3,6 +3,8 @@ use serde_json::value::{Number, Value};
 
 use aw_models::Event;
 
+use crate::composed;
+
 /// Like `a == b`, but numbers are compared by value, also inside lists.
 ///
 /// serde_json treats the integer `1` and the float `1.0` as different values,
@@ -56,6 +58,8 @@ pub fn filter_keyvals(mut events: Vec<Event>, key: &str, vals: &[Value]) -> Vec<
 /// Drops events not matching the regex on the value for a specified key
 /// Will only match if the value is a string
 ///
+/// The value is composed before matching, so the pattern has to be, too: see [`composed`].
+///
 /// # Example
 /// ```ignore
 /// key: a
@@ -68,7 +72,7 @@ pub fn filter_keyvals_regex(mut events: Vec<Event>, key: &str, regex: &Regex) ->
 
     for event in events.drain(..) {
         if let Some(value) = event.data.get(key).and_then(|v| v.as_str()) {
-            match regex.is_match(value) {
+            match regex.is_match(composed(value).as_ref()) {
                 Ok(true) => filtered_events.push(event),
                 Ok(false) => (),
                 Err(err) => warn!("Failed to run regex: {}", err),

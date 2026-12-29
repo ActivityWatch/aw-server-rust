@@ -13,6 +13,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, Row};
 
 use crate::datastore::{DatastoreInstance, MIN_READ_COMPAT_DB_VERSION, NEWEST_DB_VERSION};
@@ -66,6 +67,36 @@ pub(crate) fn lock(path: &str) -> Result<fs::File, String> {
     Ok(lock)
 }
 
+/// An error if another connection has the database at `path` open, such as a
+/// server that keeps running with damaged events. It would go on writing to the
+/// file that was replaced, and all of that would be lost.
+fn check_not_in_use(path: &str) -> Result<(), String> {
+    let check = || -> rusqlite::Result<()> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Leave the WAL as it is. If there is none, closing removes the empty new one.
+        let has_wal = fs::metadata(wal(path)).is_ok_and(|meta| meta.len() > 0);
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_wal)?;
+        // Takes the lock on the file itself, before any page is read. Every
+        // connection holds a part of that for as long as it uses a WAL.
+        conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+        conn.execute_batch("BEGIN EXCLUSIVE; ROLLBACK")
+    };
+    match check() {
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            ) =>
+        {
+            Err("another program is using it. Stop that program and start ActivityWatch again before you try anything else".to_string())
+        }
+        // Other errors are from the damage.
+        _ => Ok(()),
+    }
+}
+
 /// Replace the database at `path` with a new one that has everything readable.
 ///
 /// Take the [`lock`] first. No connection to the database may be open. The damaged file is kept beside it.
@@ -76,6 +107,10 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
     let copy = format!("{path}.corrupt-{now}");
     let new = format!("{path}.salvaging");
     let done = format!("{path}.salvaged");
+    // Under a name of its own until it is complete, so that a start that is
+    // interrupted again and again does not fill the disk with copies.
+    let partial = format!("{path}.salvaging-copy");
+    check_not_in_use(path)?;
     if let Some(events) = unfinished_replacement(path, &done) {
         replace(path, &done, &copy)?;
         return Ok(Salvaged {
@@ -86,13 +121,14 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
     }
     let read = remove(&new)
         .and_then(|()| remove(&done))
-        .and_then(|()| copy_file(path, &copy))
+        .and_then(|()| remove(&wal(&partial)))
+        .and_then(|()| copy_file(path, &partial))
         .and_then(|()| match Path::new(&wal(path)).exists() {
-            true => copy_file(&wal(path), &wal(&copy)),
+            true => copy_file(&wal(path), &wal(&partial)),
             false => Ok(()),
         })
-        .and_then(|()| pad(&copy))
-        .and_then(|()| read_into(&copy, &new))
+        .and_then(|()| pad(&partial))
+        .and_then(|()| read_into(&partial, &new))
         .and_then(|counts| {
             // The history is private; keep it as private as it was.
             fs::metadata(path)
@@ -104,12 +140,22 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
                 .map_err(|e| format!("could not rename the new file: {e}"))?;
             Ok(counts)
         });
-    let _ = remove(&format!("{copy}-shm"));
+    let _ = remove(&format!("{partial}-shm"));
     // Opening the copy makes an empty one if there was none.
-    if fs::metadata(wal(&copy)).is_ok_and(|meta| meta.len() == 0) {
-        let _ = remove(&wal(&copy));
+    if fs::metadata(wal(&partial)).is_ok_and(|meta| meta.len() == 0) {
+        let _ = remove(&wal(&partial));
     }
-    match read.and_then(|counts| replace(path, &done, &copy).map(|()| counts)) {
+    let ready = read.and_then(|counts| {
+        // Reading can take a while.
+        check_not_in_use(path)?;
+        if Path::new(&wal(&partial)).exists() {
+            fs::rename(wal(&partial), wal(&copy))
+                .map_err(|e| format!("could not rename the copy: {e}"))?;
+        }
+        fs::rename(&partial, &copy).map_err(|e| format!("could not rename the copy: {e}"))?;
+        Ok(counts)
+    });
+    match ready.and_then(|counts| replace(path, &done, &copy).map(|()| counts)) {
         Ok((events, lost)) => Ok(Salvaged {
             copy: PathBuf::from(copy),
             events,
@@ -127,6 +173,9 @@ pub(crate) fn clean_up(path: &str, copy: &str) {
     let new = format!("{path}.salvaging");
     let _ = remove(&new);
     let _ = remove(&format!("{new}-journal"));
+    let partial = format!("{path}.salvaging-copy");
+    let _ = remove(&wal(&partial));
+    let _ = remove(&partial);
     if Path::new(&wal(copy)).exists() && !Path::new(&wal(path)).exists() {
         // The WAL could not be put back, so these are the only files with its
         // events. The next start tries the replacement again.

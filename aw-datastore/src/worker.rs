@@ -2686,6 +2686,40 @@ mod integrity_tests {
     }
 
     #[test]
+    fn database_in_use_is_not_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        // A server that keeps running with a damaged page of events.
+        let running = Datastore::new(path.clone(), false);
+        running.insert_events("b", &[event(5000 * 60)]).unwrap();
+        running.force_commit().unwrap();
+        let error = salvage(&path).err();
+        running.insert_events("b", &[event(5001 * 60)]).unwrap();
+        running.close();
+        let ds = Datastore::new(path.clone(), false);
+        assert_eq!(ds.get_event_count("b", None, None).unwrap(), 5002);
+        ds.close();
+        assert!(error.unwrap().contains("using it"));
+        // Nothing is left of the attempt, and it works once the server is gone.
+        assert_eq!(copies(&dir).len(), 0);
+        assert_eq!(salvage(&path).unwrap().events, 5002);
+    }
+
+    #[test]
+    fn interrupted_salvages_do_not_pile_up_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        // What is left when the computer stops while the events are read.
+        for name in ["salvaging", "salvaging-copy", "salvaging-copy-wal"] {
+            std::fs::write(format!("{path}.{name}"), "old").unwrap();
+        }
+        assert_eq!(salvage(&path).unwrap().events, 5000);
+        assert_eq!(copies(&dir).len(), 1);
+        assert!(!std::path::Path::new(&format!("{path}.salvaging-copy")).exists());
+        assert!(!std::path::Path::new(&format!("{path}.salvaging-copy-wal")).exists());
+    }
+
+    #[test]
     fn failed_replacement_puts_the_wal_back() {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();

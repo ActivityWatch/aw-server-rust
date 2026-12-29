@@ -12,6 +12,10 @@ pub struct Info {
     #[serde(default = "default_profile")]
     pub profile: String,
     pub device_id: String,
+    /// The server cannot save new events, usually because the disk is full.
+    /// Missing from older servers.
+    #[serde(default)]
+    pub writes_failing: bool,
 }
 
 fn default_profile() -> String {

@@ -134,10 +134,6 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
             fs::metadata(path)
                 .and_then(|meta| fs::set_permissions(&new, meta.permissions()))
                 .map_err(|e| format!("could not set the permissions: {e}"))?;
-            // Under this name it is complete.
-            fs::rename(&new, &done)
-                .and_then(|()| sync_folder(&done))
-                .map_err(|e| format!("could not rename the new file: {e}"))?;
             Ok(counts)
         });
     let _ = remove(&format!("{partial}-shm"));
@@ -148,11 +144,7 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
     let ready = read.and_then(|counts| {
         // Reading can take a while.
         check_not_in_use(path)?;
-        if Path::new(&wal(&partial)).exists() {
-            fs::rename(wal(&partial), wal(&copy))
-                .map_err(|e| format!("could not rename the copy: {e}"))?;
-        }
-        fs::rename(&partial, &copy).map_err(|e| format!("could not rename the copy: {e}"))?;
+        name_finished(&partial, &copy, &new, &done)?;
         Ok(counts)
     });
     match ready.and_then(|counts| replace(path, &done, &copy).map(|()| counts)) {
@@ -166,6 +158,25 @@ pub(crate) fn salvage(path: &str) -> Result<Salvaged, String> {
             Err(e)
         }
     }
+}
+
+/// Give the copy and the new file the names they have when they are complete. The
+/// new file is last: the next start puts a file at `done` in the place of the
+/// database, and then the copy has the only bytes of the damaged one.
+pub(crate) fn name_finished(
+    partial: &str,
+    copy: &str,
+    new: &str,
+    done: &str,
+) -> Result<(), String> {
+    if Path::new(&wal(partial)).exists() {
+        fs::rename(wal(partial), wal(copy))
+            .map_err(|e| format!("could not rename the copy: {e}"))?;
+    }
+    fs::rename(partial, copy).map_err(|e| format!("could not rename the copy: {e}"))?;
+    fs::rename(new, done)
+        .and_then(|()| sync_folder(done))
+        .map_err(|e| format!("could not rename the new file: {e}"))
 }
 
 /// The database at `path` is as it was, so don't leave another copy on every start.

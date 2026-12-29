@@ -2122,7 +2122,7 @@ mod sqlite_readonly_uri_tests {
 mod integrity_tests {
     use super::{is_unreadable, quick_check, rebuild_indexes, salvage, Datastore};
     use crate::index_repair::replace_indexes;
-    use crate::salvage::replace;
+    use crate::salvage::{name_finished, replace};
     use aw_models::Event;
     use rusqlite::Connection;
     use std::io::{Seek, SeekFrom, Write};
@@ -2717,6 +2717,21 @@ mod integrity_tests {
         assert_eq!(copies(&dir).len(), 1);
         assert!(!std::path::Path::new(&format!("{path}.salvaging-copy")).exists());
         assert!(!std::path::Path::new(&format!("{path}.salvaging-copy-wal")).exists());
+    }
+
+    #[test]
+    fn new_file_is_finished_only_after_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(file("new"), "new").unwrap();
+        // Without the copy, the next start must not use the new file.
+        let name = || name_finished(&file("partial"), &file("copy"), &file("new"), &file("done"));
+        assert!(name().is_err());
+        assert!(!std::path::Path::new(&file("done")).exists());
+        std::fs::write(file("partial"), "old").unwrap();
+        name().unwrap();
+        assert_eq!(std::fs::read(file("copy")).unwrap(), b"old");
+        assert_eq!(std::fs::read(file("done")).unwrap(), b"new");
     }
 
     #[test]

@@ -2170,8 +2170,12 @@ mod integrity_tests {
         let events = (0..5000).map(|i| event(i * 60)).collect::<Vec<_>>();
         ds.insert_events("b", &events).unwrap();
         ds.close();
+        overwrite_root(&path, name);
+        path
+    }
 
-        let conn = Connection::open(&path).unwrap();
+    fn overwrite_root(path: &str, name: &str) {
+        let conn = Connection::open(path).unwrap();
         let page: u64 = conn
             .query_row(
                 "SELECT rootpage FROM sqlite_master WHERE name = ?1",
@@ -2180,8 +2184,7 @@ mod integrity_tests {
             )
             .unwrap();
         drop(conn);
-        overwrite_page(&path, page);
-        path
+        overwrite_page(path, page);
     }
 
     fn overwrite_page(path: &str, page: u64) {
@@ -2521,6 +2524,14 @@ mod integrity_tests {
         conn.execute("DELETE FROM sqlite_sequence", []).unwrap();
         conn.close().unwrap();
         assert_eq!(salvage(&path).unwrap().events, 5000);
+
+        // The page it is on can't be read, and neither can the last events.
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        overwrite_root(&path, "sqlite_sequence");
+        overwrite_page_with(&path, &format!("window {:0>100}", 4999));
+        let saved = salvage(&path).unwrap().events;
+        assert!((4900..5000).contains(&saved), "{saved}");
     }
 
     #[test]

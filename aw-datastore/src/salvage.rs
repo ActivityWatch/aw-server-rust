@@ -304,6 +304,18 @@ fn event_row(row: &Row) -> rusqlite::Result<EventRow> {
     ))
 }
 
+/// For when the number of the last event is lost: one that is less than twice as
+/// high, or 0 if no event is found. The page with the last events may be damaged
+/// too, so this looks for any event above 1, 2, 4 and so on.
+fn number_above_all_events(old: &Connection) -> rusqlite::Result<i64> {
+    let mut select = old.prepare("SELECT 1 FROM events NOT INDEXED WHERE id >= ?1 LIMIT 1")?;
+    let highest = (0..63)
+        .rev()
+        .find(|power| matches!(select.exists([1i64 << power]), Ok(true)));
+    // The highest is 2^63 - 1, so don't go through 2^63.
+    Ok(highest.map_or(0, |power| ((1i64 << power) - 1) * 2 + 1))
+}
+
 fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
     let text = |e: rusqlite::Error| e.to_string();
     let last_id: i64 = old
@@ -312,16 +324,8 @@ fn copy_events(old: &Connection, new: &Connection) -> Result<usize, String> {
             [],
             |row| row.get(0),
         )
-        .or_else(|e| match e {
-            // No event was ever stored, or this row is lost.
-            rusqlite::Error::QueryReturnedNoRows => old.query_row(
-                "SELECT max(coalesce(max(id), 0), 0) FROM events NOT INDEXED",
-                [],
-                |row| row.get(0),
-            ),
-            e => Err(e),
-        })
-        .map_err(|e| format!("could not read the last event's number: {e}"))?;
+        .or_else(|_| number_above_all_events(old))
+        .map_err(text)?;
     let buckets = new
         .prepare("SELECT id FROM buckets")
         .and_then(|mut stmt| {

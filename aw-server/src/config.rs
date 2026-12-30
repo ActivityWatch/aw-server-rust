@@ -213,6 +213,17 @@ fn get_config_path(profile: &str, config_override: Option<&Path>) -> PathBuf {
     config_path
 }
 
+/// On top of a new config file. The first three lines are the same as in aw-core's
+/// `config.py`; the rest is needed because the section names are commented out here.
+const HOW_TO_CHANGE: &str = "\
+# These are the default settings, switched off by the # in front of them.
+# To change one, remove the # in front of its line, change the value,
+# save this file and restart ActivityWatch.
+# A name in [brackets] starts a section. To set something in a section,
+# remove the # in front of its name too, and write the setting below it.
+
+";
+
 pub fn create_config(profile: &str, config_override: Option<&Path>) -> AWConfig {
     set_profile(profile.to_string());
     let config_path = get_config_path(profile, config_override);
@@ -229,9 +240,12 @@ pub fn create_config(profile: &str, config_override: Option<&Path>) -> AWConfig 
         let default_config_str =
             toml::to_string(&default_config).expect("Failed to convert default config to string");
         let mut default_config_str_commented = String::new();
-        default_config_str_commented.push_str("### DEFAULT SETTINGS ###\n");
+        default_config_str_commented.push_str(HOW_TO_CHANGE);
         for line in default_config_str.lines() {
-            default_config_str_commented.push_str(&format!("#{line}\n"));
+            // Section names too: below an active one, a setting added at the end of the
+            // file would belong to that section, and a second [auth] would be an error.
+            let hash = if line.is_empty() { "" } else { "#" };
+            default_config_str_commented.push_str(&format!("{hash}{line}\n"));
         }
         wfile
             .write_all(&default_config_str_commented.into_bytes())
@@ -290,6 +304,41 @@ mod tests {
         assert_eq!(super::config_filename("default"), "config.toml");
         assert_eq!(super::config_filename("research"), "config.toml");
         assert_eq!(super::config_filename("my-profile"), "config.toml");
+    }
+
+    #[test]
+    fn new_config_file_says_how_to_change_a_setting() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let paths = TestConfigPath::new("how-to-change");
+        create_config("default", Some(paths.config_path.as_path()));
+        let text = fs::read_to_string(&paths.config_path).unwrap();
+        assert!(text.contains("remove the #"));
+
+        // Doing what it says works, also for a setting in a section
+        let text = text
+            .replace("#port = 5600", "port = 5611")
+            .replace("#[auth]", "[auth]\napi_key = \"secret\"");
+        fs::write(&paths.config_path, text).unwrap();
+        let config = create_config("default", Some(paths.config_path.as_path()));
+        assert_eq!(config.port, 5611);
+        assert_eq!(config.auth.api_key.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn settings_added_at_the_end_of_a_new_config_file_count() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let paths = TestConfigPath::new("added-at-the-end");
+        create_config("default", Some(paths.config_path.as_path()));
+        let mut text = fs::read_to_string(&paths.config_path).unwrap();
+        text.push_str("address = \"0.0.0.0\"\nport = 5611\n[auth]\napi_key = \"secret\"\n");
+        fs::write(&paths.config_path, text).unwrap();
+
+        let config = create_config("default", Some(paths.config_path.as_path()));
+
+        assert_eq!(config.address, "0.0.0.0");
+        assert_eq!(config.port, 5611);
+        assert_eq!(config.auth.api_key.as_deref(), Some("secret"));
+        assert!(config.custom_static.is_empty());
     }
 
     #[test]

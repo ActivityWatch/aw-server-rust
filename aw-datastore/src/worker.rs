@@ -147,6 +147,21 @@ fn quick_check(path: &str) -> rusqlite::Result<Vec<String>> {
     }
 }
 
+/// Count events whose bucket is missing, and how many buckets that is.
+///
+/// `sqlite3 .recover` can lose the rows of `buckets` and keep those of `events`.
+/// The new file is then sound to SQLite, but nothing can read those events.
+fn events_without_bucket(path: &str) -> rusqlite::Result<(i64, i64)> {
+    let conn = open_readonly_connection(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.query_row(
+        "SELECT COUNT(*), COUNT(DISTINCT bucketrow) FROM events
+         WHERE bucketrow NOT IN (SELECT id FROM buckets)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
 /// Check the database for corruption without delaying startup.
 ///
 /// A forced kill (e.g. Windows Update rebooting the machine) can leave a
@@ -163,10 +178,21 @@ fn spawn_integrity_check(path: String, damaged: Arc<AtomicBool>) {
         .spawn(move || {
             let start = std::time::Instant::now();
             match quick_check(&path) {
-                Ok(problems) if problems.is_empty() => info!(
-                    "Database integrity check (quick_check) passed in {:.2?}",
-                    start.elapsed()
-                ),
+                Ok(problems) if problems.is_empty() => {
+                    let elapsed = start.elapsed();
+                    match events_without_bucket(&path) {
+                        Ok((0, _)) => {}
+                        Ok((events, buckets)) => error!(
+                            "{events} events in {path} can't be shown: the {buckets} \
+                             bucket(s) they belong to are missing. This can happen when \
+                             a damaged database was recovered with sqlite3. The events \
+                             are still in the file. If you have the original database or \
+                             a backup, keep it: it may still have the buckets."
+                        ),
+                        Err(e) => warn!("Could not look for events without a bucket: {e}"),
+                    }
+                    info!("Database integrity check (quick_check) passed in {elapsed:.2?}");
+                }
                 Ok(problems) => {
                     error!(
                         "Database integrity check FAILED for {path}: {}",
@@ -207,10 +233,14 @@ fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
         Err(e) => {
             error!(
                 "Could not repair {path} by rebuilding its indexes ({e}). \
-                 ActivityWatch may be slow or lose data. Stop aw-server, back up \
-                 the file, then recover it with \
+                 ActivityWatch may be slow or lose data. Quit ActivityWatch \
+                 completely and copy the file, together with the -wal and -shm files \
+                 next to it if there are any. Then restore a backup, or recover the \
+                 file with the sqlite3 tool from https://sqlite.org/download.html: \
                  `sqlite3 <db> .recover | sqlite3 <new db>` \
-                 (https://sqlite.org/recovery.html) or restore a backup."
+                 (https://sqlite.org/recovery.html). The sqlite3 of some Linux \
+                 distributions can't do this and leaves an empty file. Recovery can be \
+                 incomplete even if it reports no error, so keep the copy of the original."
             );
             false
         }

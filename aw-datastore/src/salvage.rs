@@ -268,6 +268,15 @@ pub(crate) fn has_unfinished_replacement(path: &str) -> bool {
     unfinished_replacement(&target, &done).is_some()
 }
 
+/// The server has opened the database at `path` and will write to it, so a new
+/// file from an earlier salvage can't take its place any more. Without this,
+/// every start would read the whole database to find that out again.
+pub(crate) fn forget_source(path: &str) {
+    if let Err(e) = target(path).and_then(|path| remove(&format!("{path}.salvaged-source"))) {
+        warn!("Could not remove the salvage source receipt: {e}");
+    }
+}
+
 /// What the new file at `done` was read from, if the computer stopped before
 /// `done` took the place of the database at `path`. The WAL may be removed
 /// already; just opening the database would then miss what was only in there.
@@ -308,6 +317,7 @@ fn events_if_undamaged(done: &str) -> Option<usize> {
         .ok()
     };
     let _: (usize, usize) = (count("buckets")?, count("key_value")?);
+    check_privacy_filters(&conn).ok()?;
     count("events")
 }
 
@@ -531,7 +541,7 @@ fn read_into(copy: &str, new: &str) -> Result<(usize, Option<usize>), String> {
 }
 
 /// SQLite can return a damaged setting without an error, and the server starts
-/// without any filters if it can't parse them.
+/// without the filters it can't parse.
 fn check_privacy_filters(new: &Connection) -> Result<(), String> {
     let filters: Option<String> = new
         .query_row(
@@ -542,7 +552,8 @@ fn check_privacy_filters(new: &Connection) -> Result<(), String> {
         .optional()
         .map_err(|e| format!("could not read the privacy filters: {e}"))?;
     if let Some(filters) = filters {
-        PrivacyFilterEngine::from_json_skipping_invalid(&filters)
+        // Also when only one rule is invalid: it can be one that was damaged.
+        PrivacyFilterEngine::from_json(&filters)
             .map_err(|e| format!("the privacy filters are damaged: {e}"))?;
     }
     Ok(())

@@ -28,7 +28,7 @@ use crate::legacy_import::{
 };
 use crate::privacy_filter::PrivacyFilterEngine;
 use crate::request_channel;
-use crate::salvage::{has_unfinished_replacement, is_unreadable, lock, salvage};
+use crate::salvage::{forget_source, has_unfinished_replacement, is_unreadable, lock, salvage};
 use crate::DatastoreError;
 use crate::DatastoreInstance;
 use crate::DatastoreMethod;
@@ -750,6 +750,9 @@ impl DatastoreWorker {
         // hold up too. Encrypted files would need the key; skipped.
         let damaged = Arc::new(AtomicBool::new(false));
         if let DatastoreMethod::File(path) = &method {
+            if self.salvage && !self.write_protected.load(Ordering::SeqCst) {
+                forget_source(path);
+            }
             spawn_integrity_check(path.clone(), damaged.clone());
         }
 
@@ -2449,6 +2452,78 @@ mod integrity_tests {
         }
     }
 
+    /// Damage inside one rule leaves the rest readable, but what that rule keeps
+    /// out would be recorded.
+    #[test]
+    fn one_damaged_privacy_filter_stops_the_salvage() {
+        let good = r#"{"enabled":true,"field":"title","pattern":"secret","action":"drop"}"#;
+        let bad = good.replace("secret", "(secret");
+        let good_only = format!("[{good}]");
+        let one_bad = format!("[{good},{bad}]");
+        let set = |path: &str, filters: &str| {
+            let conn = Connection::open(path).unwrap();
+            let insert = "INSERT OR REPLACE INTO key_value (key, value, last_modified)
+                          VALUES (?1, ?2, 0)";
+            conn.execute(insert, [super::PRIVACY_FILTERS_KEY, filters])
+                .unwrap();
+            conn.close().unwrap();
+        };
+        for (filters, opens) in [(&good_only, true), (&one_bad, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            set(&path, filters);
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(file.metadata().unwrap().len() - 3 * 4096)
+                .unwrap();
+            drop(file);
+            let before = std::fs::read(&path).unwrap();
+            let ds = Datastore::new(path.clone(), false);
+            assert_eq!(ds.wait_until_open(), opens, "{filters}");
+            if !opens {
+                assert!(std::fs::read(&path).unwrap() == before);
+                assert!(copies(&dir).is_empty());
+            }
+        }
+
+        // The same for a new file that was finished before the computer stopped.
+        for (filters, opens) in [(&good_only, true), (&one_bad, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            set(&path, filters);
+            let done = format!("{path}.salvaged");
+            let copy = format!("{path}.corrupt-test");
+            let (wal, copy_wal) = (format!("{path}-wal"), format!("{copy}-wal"));
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 DELETE FROM events WHERE id = 1;",
+            )
+            .unwrap();
+            conn.execute("VACUUM INTO ?1", [&done]).unwrap();
+            std::fs::copy(&path, &copy).unwrap();
+            std::fs::copy(&wal, &copy_wal).unwrap();
+            crate::salvage::record_source(&path, &copy).unwrap();
+            conn.close().unwrap();
+            std::fs::copy(&copy, &path).unwrap();
+            std::fs::copy(&copy_wal, &wal).unwrap();
+            let before = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+            set(&done, &one_bad);
+
+            let ds = Datastore::new(path.clone(), false);
+            assert_eq!(ds.wait_until_open(), opens, "{filters}");
+            if opens {
+                // Read again from the damaged file, where the rules are whole.
+                let found = ds.get_key_value(super::PRIVACY_FILTERS_KEY).unwrap();
+                assert_eq!(&found, filters);
+                assert_eq!(ds.get_event_count("b", None, None).unwrap(), 4999);
+                ds.close();
+            } else {
+                let after = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+                assert!(after == before);
+            }
+        }
+    }
+
     /// `sqlite3 .dump` leaves the version out, so a restored file has 0.
     #[test]
     fn restored_database_without_a_version_is_salvaged() {
@@ -2802,6 +2877,8 @@ mod integrity_tests {
             ds.close();
             assert_eq!(std::fs::read(&path).unwrap(), restored);
             assert!(std::path::Path::new(&done).exists());
+            // Comparing with it reads the whole database, so not on every start.
+            assert!(!std::path::Path::new(&format!("{path}.salvaged-source")).exists());
         }
     }
 

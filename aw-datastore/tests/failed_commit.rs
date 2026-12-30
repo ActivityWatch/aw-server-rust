@@ -242,7 +242,8 @@ fn close_ends_the_worker_while_writes_still_fail() {
         ),
     );
     ds.heartbeat("watcher", event(0, "a"), 1.0).unwrap();
-    while chrono::Utc::now().timestamp() < full_at {
+    // A second more: on Windows, SQLite's clock can be a few milliseconds behind chrono's.
+    while chrono::Utc::now().timestamp() <= full_at {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(ds.insert_events("timer", &[event(10, "b")]).is_err());

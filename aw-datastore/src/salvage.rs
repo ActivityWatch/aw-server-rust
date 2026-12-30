@@ -10,7 +10,7 @@
 //! filters are there to keep out. If they are not, the file stays as it was.
 use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -352,21 +352,40 @@ fn source_digest(path: &str) -> std::io::Result<(Vec<u8>, Option<Vec<u8>>)> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    Ok((digest(path)?, wal_digest))
+    Ok((digest_database(fs::File::open(path)?)?, wal_digest))
 }
 
+/// The bytes SQLite locks. It never stores anything in the page they are in.
+const LOCK_START: u64 = 1 << 30;
+const LOCK_END: u64 = LOCK_START + 512;
+
 fn digest(path: &str) -> std::io::Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();
+    add_to_hash(&mut hash, fs::File::open(path)?)?;
+    Ok(hash.finalize().to_vec())
+}
+
+/// Hash a database from where `file` is, without the bytes of the lock. On
+/// Windows nobody can read those while SQLite has the database locked, not even
+/// this process.
+fn digest_database(mut file: fs::File) -> std::io::Result<Vec<u8>> {
+    let mut hash = Sha256::new();
+    let before_lock = LOCK_START.saturating_sub(file.stream_position()?);
+    add_to_hash(&mut hash, (&file).take(before_lock))?;
+    file.seek(SeekFrom::Start(LOCK_END))?;
+    add_to_hash(&mut hash, file)?;
+    Ok(hash.finalize().to_vec())
+}
+
+fn add_to_hash(hash: &mut Sha256, mut from: impl Read) -> std::io::Result<()> {
     let mut buffer = [0; 65536];
     loop {
-        let count = file.read(&mut buffer)?;
+        let count = from.read(&mut buffer)?;
         if count == 0 {
-            break;
+            return Ok(());
         }
         hash.update(&buffer[..count]);
     }
-    Ok(hash.finalize().to_vec())
 }
 
 /// Persist the source identity before publishing `.salvaged` or removing its WAL.
@@ -813,6 +832,41 @@ fn use_check_must_exclude_a_later_writer() {
     let other = Connection::open(path).unwrap();
     other.busy_timeout(std::time::Duration::ZERO).unwrap();
     assert!(other.execute("INSERT INTO test VALUES (1)", []).is_err());
+}
+
+/// More than 1 GiB, so that the file has the bytes SQLite locks.
+#[test]
+fn large_database_can_be_compared_while_it_is_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.db");
+    let path = path.to_str().unwrap();
+    Connection::open(path)
+        .unwrap()
+        .execute_batch("CREATE TABLE test(value)")
+        .unwrap();
+    let exclusion = check_not_in_use(path).unwrap();
+    assert!(exclusion.0.is_some());
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_len(LOCK_END + 4096).unwrap();
+
+    let open_at = |start| {
+        let mut file = fs::File::open(path).unwrap();
+        file.seek(SeekFrom::Start(start)).unwrap();
+        file
+    };
+    let read_lock = open_at(LOCK_START).read_exact(&mut [0; 512]);
+    assert_eq!(read_lock.is_err(), cfg!(windows), "{read_lock:?}");
+
+    // Not from the start, which would take long in a debug build.
+    let digest = || digest_database(open_at(LOCK_START - 4096)).unwrap();
+    let mut seen = vec![digest()];
+    for at in [LOCK_START - 1, LOCK_END, LOCK_END + 4095] {
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(b"x").unwrap();
+        let new = digest();
+        assert!(!seen.contains(&new), "a change at {at} is not seen");
+        seen.push(new);
+    }
 }
 
 /// SQLite doesn't give out the lock for a file that is too short. It must not

@@ -152,7 +152,7 @@ fn quick_check(path: &str) -> rusqlite::Result<Vec<String>> {
 /// `sqlite3 .recover` can lose the rows of `buckets` and keep those of `events`.
 /// The new file is then sound to SQLite, but nothing can read those events.
 fn events_without_bucket(path: &str) -> rusqlite::Result<(i64, i64)> {
-    let conn = open_readonly_connection(path)?;
+    let conn = open_reader_connection(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.query_row(
         "SELECT COUNT(*), COUNT(DISTINCT bucketrow) FROM events
@@ -2078,7 +2078,7 @@ mod sqlite_readonly_uri_tests {
 
 #[cfg(test)]
 mod integrity_tests {
-    use super::{quick_check, rebuild_indexes, Datastore};
+    use super::{events_without_bucket, quick_check, rebuild_indexes, Datastore};
     use crate::index_repair::replace_indexes;
     use aw_models::Event;
     use rusqlite::Connection;
@@ -2123,6 +2123,30 @@ mod integrity_tests {
 
         let problems = quick_check(path.to_str().unwrap()).unwrap();
         assert!(!problems.is_empty(), "corruption went unreported");
+    }
+
+    /// The check runs beside the worker, whose latest commits are in the WAL.
+    #[test]
+    fn events_without_bucket_reads_what_the_worker_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        let bucket = serde_json::json!({
+            "id": "b", "type": "t", "client": "c", "hostname": "h"
+        });
+        ds.create_bucket(&serde_json::from_value(bucket).unwrap())
+            .unwrap();
+        ds.insert_events("b", &[event(0), event(60)]).unwrap();
+        ds.close();
+
+        let worker = Connection::open(&path).unwrap();
+        worker
+            .execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+                 PRAGMA foreign_keys = OFF; DELETE FROM buckets;",
+            )
+            .unwrap();
+        assert_eq!(events_without_bucket(&path).unwrap(), (2, 1));
     }
 
     /// A closed database with 5000 events, one page of it overwritten: the

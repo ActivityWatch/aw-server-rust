@@ -2228,7 +2228,7 @@ mod integrity_tests {
         let ds = Datastore::new(path.clone(), false);
         for _ in 0..600 {
             let _ = ds.get_buckets();
-            if !copies(&dir).is_empty() {
+            if ds.repairs() >= 1 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));

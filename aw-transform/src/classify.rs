@@ -4,9 +4,12 @@
 use aw_models::Event;
 use fancy_regex::{Regex, RegexBuilder};
 use lru::LruCache;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::composed;
 
 const REGEX_CACHE_CAPACITY: usize = 512;
 // Limit each delegated automaton before admitting a rule to the shared cache.
@@ -53,11 +56,18 @@ impl RuleTrait for Rule {
 /// Rules without `select_keys` match against all of an event's values. Extracting
 /// them once here avoids re-iterating `event.data.values()` (and re-running
 /// `as_str()`) for each of the potentially hundreds of rules.
-struct MatchValues<'a>(Vec<&'a str>);
+struct MatchValues<'a>(Vec<Cow<'a, str>>);
 
 impl<'a> MatchValues<'a> {
     fn from_event(event: &'a Event) -> Self {
-        Self(event.data.values().filter_map(|v| v.as_str()).collect())
+        Self(
+            event
+                .data
+                .values()
+                .filter_map(|v| v.as_str())
+                .map(composed)
+                .collect(),
+        )
     }
 
     /// An empty set, for rule sets where no rule reads the shared values.
@@ -150,7 +160,7 @@ impl RegexRule {
             return false;
         };
         match value.as_str() {
-            Some(value) => regex.is_match(value).unwrap_or(false),
+            Some(value) => regex.is_match(composed(value).as_ref()).unwrap_or(false),
             None => false,
         }
     }
@@ -169,7 +179,7 @@ impl RegexRule {
                 .data
                 .get(field)
                 .and_then(|value| value.as_str())
-                .is_some_and(|value| regex.is_match(value).unwrap_or(false))
+                .is_some_and(|value| regex.is_match(composed(value).as_ref()).unwrap_or(false))
         })
     }
 }
@@ -179,7 +189,16 @@ impl RegexRule {
 /// Can't use `RegexBuilder::case_insensitive` because it's not supported by
 /// fancy_regex, so `ignore_case` is expressed by prefixing `(?i)`. The cache key
 /// is the prepared pattern, so both cases get one entry each.
+///
+/// The pattern is composed, like the values it is matched against. If that breaks it, as
+/// in the range `[\u{f900}-\u{fa6d}]` whose ends trade places, it is used as written: one
+/// such rule must not fail the whole query.
 fn compile_pattern(pattern: &str, ignore_case: bool) -> Result<Arc<Regex>, fancy_regex::Error> {
+    compile_cached(&composed(pattern), ignore_case)
+        .or_else(|_| compile_cached(pattern, ignore_case))
+}
+
+fn compile_cached(pattern: &str, ignore_case: bool) -> Result<Arc<Regex>, fancy_regex::Error> {
     let full_regex_str = if ignore_case {
         format!("(?i){pattern}")
     } else {
@@ -234,13 +253,12 @@ impl RuleTrait for RegexRule {
                 .iter()
                 .filter_map(|key| event.data.get(key))
                 .any(|val| self.value_matches(val)),
-            // `values` holds the same strings (in the same order) that the
-            // previous `event.data.values()` iteration produced.
+            // `values` holds the event's strings, composed as the pattern is.
             None => match self.regex.as_ref() {
                 Some(regex) => values
                     .0
                     .iter()
-                    .any(|value| regex.is_match(value).unwrap_or(false)),
+                    .any(|value| regex.is_match(value.as_ref()).unwrap_or(false)),
                 // A `fields` rule has no single pattern and is handled above.
                 None => false,
             },
@@ -257,7 +275,8 @@ impl From<Regex> for Rule {
     fn from(re: Regex) -> Self {
         // Mirror `RegexRule::new`: derive `never_matches` from the source
         // pattern so an empty regex passed through this public conversion
-        // cannot silently match every event.
+        // cannot silently match every event. The pattern is used as it is, so
+        // one with accented letters has to be composed, see `composed`.
         let never_matches = re.as_str().is_empty();
         Rule::Regex(RegexRule {
             regex: Some(Arc::new(re)),
@@ -1318,4 +1337,78 @@ fn test_rule_fields_do_not_need_shared_values() {
     assert!(!selected.needs_values());
 
     assert!(!Rule::None.needs_values());
+}
+
+/// macOS stores file names decomposed ("ガ" as "カ" and a mark), a keyboard types "ガ".
+/// A rule matches a title that looks the same, in whichever form either of them is.
+#[test]
+fn test_rules_match_composed_and_decomposed_letters() {
+    // The same words, composed and decomposed
+    let words = [
+        ("データ", "テ\u{3099}ータ"),
+        ("résumé", "re\u{301}sume\u{301}"),
+        ("한국", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{116e}\u{11a8}"),
+    ];
+    for (composed, decomposed) in words {
+        assert_ne!(composed, decomposed);
+        for (pattern, title) in [
+            (composed, decomposed),
+            (decomposed, composed),
+            (composed, composed),
+            (decomposed, decomposed),
+        ] {
+            let title = format!("{title} 2026.xlsx");
+            for rule in [
+                Rule::Regex(RegexRule::new(pattern, false, None).unwrap()),
+                Rule::Regex(RegexRule::new(pattern, true, None).unwrap()),
+                Rule::Regex(RegexRule::new(pattern, false, Some(vec!["title".into()])).unwrap()),
+                fields_rule(&[("app", "Excel"), ("title", pattern)], false),
+            ] {
+                let out = categorize(
+                    vec![event_with_app_title("Excel", &title)],
+                    &[CategoryRule::new(vec!["Work".into()], rule)],
+                );
+                assert_eq!(category_of(&out), &serde_json::json!(["Work"]));
+                // Recorded data stays as it is
+                assert_eq!(out[0].data["title"], serde_json::json!(title));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_a_letter_with_a_mark_is_another_letter() {
+    // Compared as stored, these would match: "テ" and a mark starts with "テ"
+    for (pattern, titles) in [
+        ("テ", ["データ", "テ\u{3099}ータ"]),
+        ("cafe", ["café", "cafe\u{301}"]),
+    ] {
+        for title in titles {
+            for rule in [
+                Rule::Regex(RegexRule::new(pattern, false, None).unwrap()),
+                Rule::Regex(RegexRule::new(pattern, false, Some(vec!["title".into()])).unwrap()),
+                fields_rule(&[("title", pattern)], false),
+            ] {
+                assert!(!rule_matches(&rule, &event_with_app_title("Excel", title)));
+            }
+        }
+    }
+}
+
+/// Composing `[豈-舘]`, which is often part of a rule for "any kanji", puts its ends in the
+/// wrong order.
+#[test]
+fn test_rule_that_composing_would_break_is_used_as_written() {
+    let pattern = "^[一-龠\u{f900}-\u{fa6d}]+$";
+    assert!(Regex::new(&composed(pattern)).is_err());
+    for rule in [
+        Rule::Regex(RegexRule::new(pattern, false, None).unwrap()),
+        Rule::Regex(RegexRule::new(pattern, true, None).unwrap()),
+        fields_rule(&[("title", pattern)], false),
+    ] {
+        let matches = |title| rule_matches(&rule, &event_with_app_title("Excel", title));
+        assert!(matches("報告書"));
+        assert!(!matches("report"));
+    }
+    assert!(RegexRule::new("[z-a]", false, None).is_err());
 }

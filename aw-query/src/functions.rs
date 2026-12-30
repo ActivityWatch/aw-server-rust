@@ -593,7 +593,11 @@ mod qfunctions {
         let events = args.next().unwrap().try_into()?;
         let key: String = args.next().unwrap().try_into()?;
         let regex_str: String = args.next().unwrap().try_into()?;
-        let regex = match RegexBuilder::new(&regex_str).build() {
+        // Composed like the values, or as written if composing breaks it (see compile_pattern)
+        let regex = match RegexBuilder::new(&aw_transform::composed(&regex_str))
+            .build()
+            .or_else(|_| RegexBuilder::new(&regex_str).build())
+        {
             Ok(regex) => regex,
             Err(e) => {
                 return Err(QueryError::RegexCompileError(format!(

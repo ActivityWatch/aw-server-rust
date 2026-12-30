@@ -13,7 +13,7 @@ serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 aw-models = { path = "../aw-models" }
 aw-transform = { path = "../aw-transform" }
-tokio = { version = "1.28.2", features = ["rt", "net", "time"] }
+tokio = { version = "1.28.2", features = ["rt", "rt-multi-thread", "net", "time"] }
 log = "0.4"
 libc = "0.2"
 thiserror = "2.0"

@@ -24,6 +24,7 @@ pub use aw_models::{Bucket, BucketMetadata, BucketsExport, Event};
 
 pub struct AwClient {
     client: reqwest::Client,
+    api_key: Option<String>,
     #[allow(dead_code)]
     single_instance: SingleInstance,
     pub baseurl: reqwest::Url,
@@ -149,12 +150,13 @@ impl AwClient {
         }
         let baseurl = reqwest::Url::parse(&format!("{}://{}:{}", protocol, host, port))?;
         let hostname = get_hostname();
-        let client = build_client(&baseurl, api_key)?;
+        let client = build_client(&baseurl, api_key.clone())?;
         let instance_name = single_instance_name(name, host, port);
         let single_instance = single_instance::SingleInstance::new(instance_name.as_str())?;
 
         Ok(AwClient {
             client,
+            api_key,
             single_instance,
             baseurl,
             name: name.to_string(),
@@ -184,9 +186,14 @@ impl AwClient {
         &self,
         path: std::path::PathBuf,
     ) -> std::io::Result<queue::RequestQueue> {
+        // Give the queue its own HTTP client and connection pool so it never
+        // borrows an idle keep-alive connection driven by `blocking::AwClient`'s
+        // paused runtime.
+        let client = build_client(&self.baseurl, self.api_key.clone())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         queue::RequestQueue::start(
             queue::Transport {
-                client: self.client.clone(),
+                client,
                 baseurl: self.baseurl.clone(),
                 name: self.name.clone(),
                 hostname: self.hostname.clone(),

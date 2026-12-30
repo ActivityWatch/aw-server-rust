@@ -106,6 +106,8 @@ impl PrivacyFilterRule {
     /// The value is searched in each of its `forms`. If the rule would leave something
     /// else in one of them than in another, the whole field is replaced, too: what only
     /// one form finds must not stay.
+    ///
+    /// What is kept stays in the form it came in, because the next rule may find only that.
     fn redact_value(&self, source: &str, replacement: &str) -> String {
         let Some(re) = self.regex() else {
             return replacement.to_owned();
@@ -116,9 +118,19 @@ impl PrivacyFilterRule {
         let Some(first) = results.next() else {
             return replacement.to_owned();
         };
-        if results.all(|other| composed(&other) == composed(&first)) {
-            first
+        if !results.all(|other| composed(&other) == composed(&first)) {
+            return replacement.to_owned();
+        }
+        if first == replacement || re.is_match(source) {
+            return first;
+        }
+        // Only another form matched, so `first` is in that form
+        if decomposed(source) == source {
+            decomposed(&first).into_owned()
+        } else if composed(source) == source {
+            composed(&first).into_owned()
         } else {
+            // Both forms in one value: which part came in which is not known here
             replacement.to_owned()
         }
     }
@@ -284,15 +296,15 @@ fn forms<'a>(re: &regex::Regex, value: &'a str) -> impl Iterator<Item = Cow<'a, 
 /// Whether a pattern contains an accent as a separate mark, or a Korean letter in parts.
 ///
 /// It doesn't matter what is before the mark: in "[ae]\u{301}" it is a "]", which has no
-/// form with an accent. The variation selectors after emoji are marks, too, but no letter
-/// has them as a part.
+/// form with an accent. The variation selectors after emoji and enclosing marks such as the
+/// keycap are marks, too, but no letter has them as a part.
 fn has_separate_marks(pattern: &str) -> bool {
     static MARKS: OnceLock<regex::Regex> = OnceLock::new();
     !pattern.is_ascii()
         && MARKS
             .get_or_init(|| {
                 regex::Regex::new(
-                    r"[[\p{M}\x{1100}-\x{1112}\x{1161}-\x{1175}\x{11a8}-\x{11c2}]--[\x{fe00}-\x{fe0f}]]",
+                    r"[[\p{M}\x{1100}-\x{1112}\x{1161}-\x{1175}\x{11a8}-\x{11c2}]--[\x{fe00}-\x{fe0f}\p{Me}]]",
                 )
                 .expect("a valid pattern")
             })
@@ -1099,6 +1111,7 @@ mod tests {
             ("^cafe\u{301}?$", "caf"),
             ("[\u{212a}-\u{212b}]", "report"),
             ("\u{2764}\u{fe0f}|^e", "\u{e9}t\u{e9}"),
+            ("1\u{fe0f}\u{20e3}|^e", "\u{e9}t\u{e9}"),
         ] {
             let kept = title_after(&engine(pattern, None), title);
             assert_eq!(kept.as_deref(), Some(title), "{pattern}");
@@ -1126,5 +1139,44 @@ mod tests {
         let rule = engine(r"^(\()\d+\) ", Some("$1"));
         let title = title_after(&rule, "(1) (2) cafe\u{301}");
         assert_eq!(title.as_deref(), Some("((2) cafe\u{301}"));
+    }
+
+    #[test]
+    fn test_a_rule_does_not_hide_the_title_from_the_next_one() {
+        let rules = |first: &str, second: &str| {
+            PrivacyFilterEngine::from_json(
+                &json!([
+                    {"enabled": true, "field": "title", "pattern": first,
+                     "action": "redact", "replacement": "$1 - "},
+                    {"enabled": true, "field": "title", "pattern": second,
+                     "action": "redact", "replacement": "REDACTED"},
+                ])
+                .to_string(),
+            )
+            .unwrap()
+        };
+        // The first rule finds only the other form, the second only the title as it came
+        for (first, second, title) in [
+            (
+                "^(Geh\u{e4}lter) - ",
+                "cafe",
+                "Geha\u{308}lter - cafe\u{301} x",
+            ),
+            (
+                "^(Geha\u{308}lter) - ",
+                "caf[\u{e9}]",
+                "Geh\u{e4}lter - caf\u{e9} x",
+            ),
+        ] {
+            let title = title_after(&rules(first, second), title);
+            assert_eq!(title.as_deref(), Some("REDACTED"), "{first}");
+        }
+        // What is kept stays as it came
+        let first = rules("^(Geh\u{e4}lter) - ", "bank");
+        let title = "Geha\u{308}lter - cafe\u{301} x";
+        assert_eq!(title_after(&first, title).as_deref(), Some(title));
+        // Both forms in one title: the whole of it is replaced
+        let title = "Geha\u{308}lter - cafe\u{301} \u{e9}";
+        assert_eq!(title_after(&first, title).as_deref(), Some("$1 - "));
     }
 }

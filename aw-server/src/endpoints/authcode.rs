@@ -3,8 +3,10 @@
 //!
 //! A launcher that holds the API key (aw-tauri in mini mode) calls
 //! `POST /api/0/auth/code` with its Bearer key and gets a short-lived,
-//! single-use code. It opens `http://localhost:5600/#code=<code>` in the
-//! browser. The page `POST`s the code to `/api/0/auth/exchange` (public, since
+//! single-use code. It appends `#code=<code>` to its existing dashboard URL,
+//! preserving the host chosen to reach its own server. In particular, aw-tauri
+//! must not replace its explicit loopback address with `localhost`.
+//! The page `POST`s the code to `/api/0/auth/exchange` (public, since
 //! the browser has no key yet) and receives the key, then drops the fragment.
 //! What stays in `/proc/<pid>/cmdline` and browser history is a code that no
 //! longer works.
@@ -200,6 +202,53 @@ mod tests {
             (Status::Ok, Some("secret123".to_string()))
         );
         assert_eq!(exchange(&client, &code), (Status::Unauthorized, None));
+    }
+
+    #[test]
+    fn exchange_rejects_a_foreign_origin_without_consuming_the_code() {
+        let client = client(Some("secret123"));
+        let code = mint(&client);
+        let res = client
+            .post("/api/0/auth/exchange")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", "https://example.invalid"))
+            .body(format!("{{\"code\":\"{code}\"}}"))
+            .dispatch();
+        assert_eq!(res.status(), Status::Forbidden);
+        assert_eq!(
+            exchange(&client, &code),
+            (Status::Ok, Some("secret123".to_string()))
+        );
+    }
+
+    #[test]
+    fn exchange_rejects_an_unrecognized_host_without_consuming_the_code() {
+        let client = client(Some("secret123"));
+        let code = mint(&client);
+        let res = client
+            .post("/api/0/auth/exchange")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "example.invalid:5600"))
+            .body(format!("{{\"code\":\"{code}\"}}"))
+            .dispatch();
+        assert_eq!(res.status(), Status::BadRequest);
+        assert_eq!(
+            exchange(&client, &code),
+            (Status::Ok, Some("secret123".to_string()))
+        );
+    }
+
+    #[test]
+    fn exchange_subpaths_still_require_the_key() {
+        let client = client(Some("secret123"));
+        let res = client
+            .post("/api/0/auth/exchange/x")
+            .header(ContentType::JSON)
+            .header(Header::new("Host", "localhost:5600"))
+            .body("{\"code\":\"synthetic-code\"}")
+            .dispatch();
+        assert_eq!(res.status(), Status::Unauthorized);
     }
 
     #[test]

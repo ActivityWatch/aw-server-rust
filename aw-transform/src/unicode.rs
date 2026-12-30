@@ -6,7 +6,8 @@ use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed}
 ///
 /// macOS stores "é" or "ガ" in file names, and so in window titles, as a letter and a
 /// separate mark, while a keyboard types one character. They look the same, so a rule has
-/// to match both: patterns and the values they are matched against are both composed.
+/// to match both. How a caller does that is its own choice: category rules compose the
+/// pattern and the value, privacy rules leave the pattern as it is.
 pub fn composed(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
         return Cow::Borrowed(text);

@@ -269,7 +269,7 @@ impl PrivacyFilterEngine {
 /// the letter, and the ends of a range like [x-y] can move. So a pattern with separate
 /// marks, such as one pasted from a file name, needs the value that way, too.
 fn forms<'a>(re: &regex::Regex, value: &'a str) -> impl Iterator<Item = Cow<'a, str>> {
-    let has_marks = composed(re.as_str()) != re.as_str();
+    let has_marks = has_separate_marks(re.as_str());
     [
         Some(Cow::Borrowed(value)),
         Some(composed(value)).filter(|form| form != value),
@@ -279,6 +279,24 @@ fn forms<'a>(re: &regex::Regex, value: &'a str) -> impl Iterator<Item = Cow<'a, 
     ]
     .into_iter()
     .flatten()
+}
+
+/// Whether a pattern contains an accent as a separate mark, or a Korean letter in parts.
+///
+/// It doesn't matter what is before the mark: in "[ae]\u{301}" it is a "]", which has no
+/// form with an accent. The variation selectors after emoji are marks, too, but no letter
+/// has them as a part.
+fn has_separate_marks(pattern: &str) -> bool {
+    static MARKS: OnceLock<regex::Regex> = OnceLock::new();
+    !pattern.is_ascii()
+        && MARKS
+            .get_or_init(|| {
+                regex::Regex::new(
+                    r"[[\p{M}\x{1100}-\x{1112}\x{1161}-\x{1175}\x{11a8}-\x{11c2}]--[\x{fe00}-\x{fe0f}]]",
+                )
+                .expect("a valid pattern")
+            })
+            .is_match(pattern)
 }
 
 /// `source`, in which `re` matches, with the match or the whole of it replaced.
@@ -1055,9 +1073,33 @@ mod tests {
     }
 
     #[test]
+    fn test_a_mark_after_a_group_or_a_dot_finds_the_typed_letter() {
+        // Nothing to compose with: the character before the mark is a "]", "." or ")"
+        for pattern in ["[ae]\u{301}", "caf.\u{301}", "(e)\u{301}"] {
+            for title in ["caf\u{e9}", "cafe\u{301}"] {
+                assert_eq!(
+                    title_after(&engine(pattern, None), title),
+                    None,
+                    "{pattern}"
+                );
+            }
+        }
+        // Korean, the vowel and the final consonant of "\u{d55c}"
+        for pattern in ["[\u{1112}]\u{1161}", "(\u{1112}\u{1161})\u{11ab}"] {
+            let title = title_after(&engine(pattern, None), "\u{d55c}");
+            assert_eq!(title, None, "{pattern}");
+        }
+    }
+
+    #[test]
     fn test_a_rule_with_separate_marks_finds_nothing_else() {
         // Composed, the first would find "caf" and the second every small letter
-        for (pattern, title) in [("^cafe\u{301}?$", "caf"), ("[\u{212a}-\u{212b}]", "report")] {
+        // An emoji is no accent: "^e" doesn't find the "\u{e9}" of "\u{e9}t\u{e9}"
+        for (pattern, title) in [
+            ("^cafe\u{301}?$", "caf"),
+            ("[\u{212a}-\u{212b}]", "report"),
+            ("\u{2764}\u{fe0f}|^e", "\u{e9}t\u{e9}"),
+        ] {
             let kept = title_after(&engine(pattern, None), title);
             assert_eq!(kept.as_deref(), Some(title), "{pattern}");
         }

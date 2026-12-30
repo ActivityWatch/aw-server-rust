@@ -154,6 +154,10 @@ fn quick_check(path: &str) -> rusqlite::Result<Vec<String>> {
 fn events_without_bucket(path: &str) -> rusqlite::Result<(i64, i64)> {
     let conn = open_reader_connection(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // A new file has no tables until the worker, which runs beside this, adds them.
+    if !conn.table_exists(None::<&str>, "buckets")? || !conn.table_exists(None::<&str>, "events")? {
+        return Ok((0, 0));
+    }
     conn.query_row(
         "SELECT COUNT(*), COUNT(DISTINCT bucketrow) FROM events
          WHERE bucketrow NOT IN (SELECT id FROM buckets)",
@@ -2123,6 +2127,15 @@ mod integrity_tests {
 
         let problems = quick_check(path.to_str().unwrap()).unwrap();
         assert!(!problems.is_empty(), "corruption went unreported");
+    }
+
+    #[test]
+    fn events_without_bucket_accepts_a_file_without_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.db").to_str().unwrap().to_string();
+        let worker = Connection::open(&path).unwrap();
+        worker.execute_batch("PRAGMA user_version = 0;").unwrap();
+        assert_eq!(events_without_bucket(&path).unwrap(), (0, 0));
     }
 
     /// The check runs beside the worker, whose latest commits are in the WAL.

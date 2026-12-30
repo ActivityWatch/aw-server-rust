@@ -33,12 +33,9 @@ fn event(second: i64) -> Event {
     }
 }
 
-/// Open and close `path`; return the errors logged until its check has passed.
-/// That line is the last one the check logs.
-fn errors_on_open(path: &str) -> Vec<String> {
-    LOGGED.lock().unwrap().clear();
-    let ds = Datastore::new(path.to_string(), false);
-    assert_eq!(ds.get_buckets().unwrap().len(), 1);
+/// Wait for the background check that opening a database starts. It logs this
+/// line last.
+fn wait_for_check() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let passed = || {
         let logged = LOGGED.lock().unwrap();
@@ -50,6 +47,14 @@ fn errors_on_open(path: &str) -> Vec<String> {
         assert!(Instant::now() < deadline, "the integrity check never ran");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Open and close `path`; return the errors its check logged.
+fn errors_on_open(path: &str) -> Vec<String> {
+    LOGGED.lock().unwrap().clear();
+    let ds = Datastore::new(path.to_string(), false);
+    assert_eq!(ds.get_buckets().unwrap().len(), 1);
+    wait_for_check();
     ds.close();
     let logged = LOGGED.lock().unwrap();
     let errors = logged.iter().filter(|(l, _)| *l == log::Level::Error);
@@ -73,6 +78,7 @@ fn opening_reports_events_whose_bucket_is_missing() {
         let events: Vec<_> = (0..count).map(|i| event(i * 60)).collect();
         ds.insert_events(id, &events).unwrap();
     }
+    wait_for_check(); // or its line could end the wait for the next one
     ds.close();
 
     // What `sqlite3 .recover` leaves when the page with the bucket row is lost.

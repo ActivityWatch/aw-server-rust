@@ -16,9 +16,13 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use rusqlite::config::DbConfig;
-use rusqlite::{params, Connection, ErrorCode, OpenFlags, Row};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row};
 
-use crate::datastore::{DatastoreInstance, MIN_READ_COMPAT_DB_VERSION, NEWEST_DB_VERSION};
+use crate::datastore::{
+    _infer_db_version, DatastoreInstance, MIN_READ_COMPAT_DB_VERSION, NEWEST_DB_VERSION,
+};
+use crate::privacy_filter::PrivacyFilterEngine;
+use crate::worker::PRIVACY_FILTERS_KEY;
 
 /// Keeps the start from taking minutes. About 80 fail for each damaged page.
 const MAX_FAILED_READS: usize = 1_000_000;
@@ -482,9 +486,13 @@ fn pad(path: &str) -> Result<(), String> {
 fn read_into(copy: &str, new: &str) -> Result<(usize, Option<usize>), String> {
     let old = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| e.to_string())?;
-    let version: i32 = old
+    let mut version: i32 = old
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|e| e.to_string())?;
+    if version == 0 {
+        // Restored with `sqlite3 .dump`, which leaves the version out.
+        version = _infer_db_version(&old);
+    }
     if version < MIN_READ_COMPAT_DB_VERSION {
         return Err(format!("database version {version} is too old for this"));
     }
@@ -498,6 +506,7 @@ fn read_into(copy: &str, new: &str) -> Result<(usize, Option<usize>), String> {
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     copy_whole_table(&old, &tx, "buckets")?;
     copy_whole_table(&old, &tx, "key_value")?;
+    check_privacy_filters(&tx)?;
     let events = copy_events(&old, &tx)?;
     // An index has every event, also those whose own page is damaged.
     let lost = old
@@ -519,6 +528,24 @@ fn read_into(copy: &str, new: &str) -> Result<(usize, Option<usize>), String> {
         .and_then(|file| file.sync_all())
         .map_err(|e| e.to_string())?;
     Ok((events, lost))
+}
+
+/// SQLite can return a damaged setting without an error, and the server starts
+/// without any filters if it can't parse them.
+fn check_privacy_filters(new: &Connection) -> Result<(), String> {
+    let filters: Option<String> = new
+        .query_row(
+            "SELECT value FROM key_value WHERE key = ?1",
+            [PRIVACY_FILTERS_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("could not read the privacy filters: {e}"))?;
+    if let Some(filters) = filters {
+        PrivacyFilterEngine::from_json_skipping_invalid(&filters)
+            .map_err(|e| format!("the privacy filters are damaged: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Nobody else may read the file while it is filled. It gets the permissions of

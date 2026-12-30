@@ -485,7 +485,7 @@ const MAX_UNCOMMITTED_EVENTS: usize = 100;
 /// The worker's in-memory PrivacyFilterEngine is the only thing that actually
 /// filters inserts/heartbeats, so every write/delete of this key (and startup)
 /// must reload the engine. RefreshPrivacyFilter exists for explicit reloads.
-const PRIVACY_FILTERS_KEY: &str = "settings.privacy_filters";
+pub(crate) const PRIVACY_FILTERS_KEY: &str = "settings.privacy_filters";
 const STOPWATCH_BUCKET_TYPE: &str = "general.stopwatch";
 
 /// Resync the bucket cache with the database after a failed commit.
@@ -2424,6 +2424,45 @@ mod integrity_tests {
             let files = std::fs::read_dir(dir.path()).unwrap().count();
             assert_eq!(files, 1, "{table}");
         }
+    }
+
+    /// SQLite returns the damaged text without an error, and the server would
+    /// start without any filters.
+    #[test]
+    fn nothing_changes_if_the_privacy_filters_are_damaged() {
+        for (filters, readable) in [("[]", true), ("[\u{1}", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let conn = Connection::open(&path).unwrap();
+            let insert = "INSERT INTO key_value (key, value, last_modified) VALUES (?1, ?2, 0)";
+            conn.execute(insert, [super::PRIVACY_FILTERS_KEY, filters])
+                .unwrap();
+            conn.close().unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let result = salvage(&path);
+            assert_eq!(result.is_ok(), readable, "{filters:?}");
+            if let Err(error) = result {
+                assert!(error.contains("privacy filters"), "{error}");
+                assert!(std::fs::read(&path).unwrap() == before);
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            }
+        }
+    }
+
+    /// `sqlite3 .dump` leaves the version out, so a restored file has 0.
+    #[test]
+    fn restored_database_without_a_version_is_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 0).unwrap();
+        conn.close().unwrap();
+        overwrite_page_with(&path, &format!("window {:0>100}", 2500));
+        let saved = salvage(&path).unwrap().events;
+        assert!((4900..5000).contains(&saved), "{saved}");
+        let ds = Datastore::new(path, false);
+        assert_eq!(ds.get_key_value("settings.test").unwrap(), "\"kept\"");
+        ds.close();
     }
 
     /// Otherwise it would be written back in the format of this version.

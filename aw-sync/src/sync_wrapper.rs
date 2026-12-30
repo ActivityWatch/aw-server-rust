@@ -451,4 +451,87 @@ mod pull_all_own_db_tests {
             "unexpected HTTP calls: {seen:?}"
         );
     }
+
+    #[test]
+    fn pull_all_server_error_reports_selected_peers_failed_and_preserves_skipped() {
+        use crate::report::PeerOutcome;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Two distinct selected peers plus a smaller duplicate candidate for dev-a.
+        write_db_file(
+            &dir.path().join("peer-a/dev-a/sync.db"),
+            b"larger-dev-a-database-payload",
+        );
+        write_db_file(&dir.path().join("peer-a-old/dev-a/sync.db"), b"small");
+        write_db_file(&dir.path().join("peer-b/dev-b/sync.db"), b"dev-b-payload");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let response =
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                            line.clear();
+                        }
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = AwClient::new("127.0.0.1", port, "test-pull-all-server-error").unwrap();
+        let (report, failure) = pull_all_partial_in(&client, dir.path()).unwrap();
+
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        let err = failure.expect("server error must fail pull_all_partial");
+        assert!(
+            err.contains("all 2 peers failed"),
+            "unexpected failure message: {err}"
+        );
+
+        let failed: Vec<_> = report
+            .peers
+            .iter()
+            .filter(|p| matches!(p.outcome, PeerOutcome::Failed { .. }))
+            .map(|p| p.device_id.as_str())
+            .collect();
+        assert_eq!(
+            failed.len(),
+            2,
+            "expected 2 failed peers: {:?}",
+            report.peers
+        );
+        assert!(failed.contains(&"dev-a"));
+        assert!(failed.contains(&"dev-b"));
+
+        let skipped: Vec<_> = report
+            .peers
+            .iter()
+            .filter(|p| matches!(p.outcome, PeerOutcome::Skipped { .. }))
+            .collect();
+        assert_eq!(
+            skipped.len(),
+            1,
+            "expected 1 skipped duplicate: {:?}",
+            report.peers
+        );
+        assert_eq!(skipped[0].device_id, "dev-a");
+        assert_eq!(skipped[0].path, dir.path().join("peer-a-old/dev-a/sync.db"));
+    }
 }

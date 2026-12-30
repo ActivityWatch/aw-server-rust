@@ -10,7 +10,7 @@ use aw_client_rust::blocking::AwClient;
 // still the library's pull-only entry point (Android `syncPull`).
 #[allow(dead_code)]
 pub fn pull_all(client: &AwClient) -> Result<SyncReport, Box<dyn Error>> {
-    let (report, failure) = pull_all_partial(client)?;
+    let (report, failure) = pull_all_partial(client, &[])?;
     match failure {
         Some(e) => {
             // Persist the aggregate (the failures) so a total abort is
@@ -29,7 +29,10 @@ pub fn pull_all(client: &AwClient) -> Result<SyncReport, Box<dyn Error>> {
 /// (ActivityWatch/aw-server-rust#875, item 8), and must keep the failed-peer
 /// rows in the report it persists. `Err` is left for setup failures before
 /// any peer was tried.
-pub fn pull_all_partial(client: &AwClient) -> Result<(SyncReport, Option<String>), Box<dyn Error>> {
+pub fn pull_all_partial(
+    client: &AwClient,
+    exclude_buckets: &[String],
+) -> Result<(SyncReport, Option<String>), Box<dyn Error>> {
     let sync_root = crate::dirs::get_sync_dir().map_err(|_| "Could not get sync dir")?;
     let dbs = crate::util::list_remote_dbs(&sync_root)?;
     let selection = crate::util::select_remote_dbs_detailed(dbs);
@@ -77,7 +80,7 @@ pub fn pull_all_partial(client: &AwClient) -> Result<(SyncReport, Option<String>
         // non-fatal in `sync_datastores`; peer-level open failures need the
         // same warn+continue so a later skip-on-mismatch (#693) has somewhere
         // to go instead of becoming "abort pass" (#688).
-        match pull_db(client, &remote.hostname, &remote.path) {
+        match pull_db(client, &remote.hostname, &remote.path, exclude_buckets) {
             Ok(one) => {
                 succeeded += 1;
                 report.merge(one);
@@ -108,7 +111,11 @@ pub fn pull_all_partial(client: &AwClient) -> Result<(SyncReport, Option<String>
     Ok((report, None))
 }
 
-pub fn pull(host: &str, client: &AwClient) -> Result<SyncReport, Box<dyn Error>> {
+pub fn pull(
+    host: &str,
+    client: &AwClient,
+    exclude_buckets: &[String],
+) -> Result<SyncReport, Box<dyn Error>> {
     // Path to the sync folder
     // Sync folder is structured ./{hostname}/{device_id}/sync.db
     let sync_root_dir = crate::dirs::get_sync_dir().map_err(|_| "Could not get sync dir")?;
@@ -148,10 +155,15 @@ pub fn pull(host: &str, client: &AwClient) -> Result<SyncReport, Box<dyn Error>>
     let winner = crate::util::select_best_candidate(&candidates)
         .ok_or_else(|| format!("No db found in sync folder {:?}", sync_dir))?;
 
-    pull_db(client, host, &candidates[winner].0)
+    pull_db(client, host, &candidates[winner].0, exclude_buckets)
 }
 
-fn pull_db(client: &AwClient, host: &str, db_path: &Path) -> Result<SyncReport, Box<dyn Error>> {
+fn pull_db(
+    client: &AwClient,
+    host: &str,
+    db_path: &Path,
+    exclude_buckets: &[String],
+) -> Result<SyncReport, Box<dyn Error>> {
     client.wait_for_start()?;
     let sync_root_dir = crate::dirs::get_sync_dir().map_err(|_| "Could not get sync dir")?;
     let sync_dir = sync_root_dir.join(host);
@@ -159,16 +171,21 @@ fn pull_db(client: &AwClient, host: &str, db_path: &Path) -> Result<SyncReport, 
         path: sync_dir,
         path_db: Some(db_path.to_path_buf()),
         buckets: None, // Sync all buckets by default
+        exclude_buckets: exclude_buckets.to_vec(),
         start: None,
     };
     sync_run(client, &sync_spec, SyncMode::Pull)
 }
 
-pub fn push(client: &AwClient) -> Result<SyncReport, Box<dyn Error>> {
-    push_with_hostname(client, &client.hostname)
+pub fn push(client: &AwClient, exclude_buckets: &[String]) -> Result<SyncReport, Box<dyn Error>> {
+    push_with_hostname(client, &client.hostname, exclude_buckets)
 }
 
-pub fn push_with_hostname(client: &AwClient, hostname: &str) -> Result<SyncReport, Box<dyn Error>> {
+pub fn push_with_hostname(
+    client: &AwClient,
+    hostname: &str,
+    exclude_buckets: &[String],
+) -> Result<SyncReport, Box<dyn Error>> {
     let sync_root = crate::dirs::get_sync_dir().map_err(|_| "Could not get sync dir")?;
     let sync_dir = sync_root.join(hostname);
 
@@ -176,6 +193,7 @@ pub fn push_with_hostname(client: &AwClient, hostname: &str) -> Result<SyncRepor
         path: sync_dir.clone(),
         path_db: None,
         buckets: None, // Sync all buckets by default
+        exclude_buckets: exclude_buckets.to_vec(),
         start: None,
     };
     let mut report = sync_run(client, &sync_spec, SyncMode::Push)?;

@@ -36,8 +36,10 @@ pub struct SyncSpec {
     /// Path of sync db
     /// If None, will use all
     pub path_db: Option<PathBuf>,
-    /// Bucket IDs to sync
+    /// Bucket IDs to sync, see `matches_bucket`. All if None or empty
     pub buckets: Option<Vec<String>>,
+    /// Bucket IDs to leave out, see `matches_bucket`. Wins over `buckets`
+    pub exclude_buckets: Vec<String>,
     /// Start of time range to sync
     pub start: Option<DateTime<Utc>>,
 }
@@ -50,8 +52,18 @@ impl Default for SyncSpec {
             path,
             path_db: None,
             buckets: None,
+            exclude_buckets: vec![],
             start: None,
         }
+    }
+}
+
+/// Whether a `--buckets` or `--exclude-buckets` entry means this bucket: the
+/// bucket's ID, or the start of it followed by `*`.
+fn matches_bucket(pattern: &str, bucket_id: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => bucket_id.starts_with(prefix),
+        None => bucket_id == pattern,
     }
 }
 
@@ -1352,9 +1364,20 @@ fn sync_buckets(
     // staging area for local buckets.
     info!("Syncing {:?} to {:?}", ds_from, ds_to);
 
-    let mut buckets_from: Vec<Bucket> = ds_from
+    let mut all_buckets = ds_from
         .get_buckets()
-        .map_err(|e| format!("Failed to list buckets in {ds_from:?}: {e}"))?
+        .map_err(|e| format!("Failed to list buckets in {ds_from:?}: {e}"))?;
+
+    // Another device's buckets are other ones, so on pull a miss is normal.
+    if is_push {
+        for pattern in &sync_spec.exclude_buckets {
+            if !all_buckets.keys().any(|id| matches_bucket(pattern, id)) {
+                warn!(" ! Nothing to exclude: no bucket here matches \"{pattern}\" (for a prefix, end it with *)");
+            }
+        }
+    }
+
+    let mut buckets_from: Vec<Bucket> = all_buckets
         .iter_mut()
         // Never sync a bucket that is itself a copy synced from another host.
         // A host must only ever offer data it collected itself. Without this,
@@ -1374,16 +1397,22 @@ fn sync_buckets(
         .filter(|tup| {
             let bucket = &tup.1;
             if let Some(buckets) = &sync_spec.buckets {
-                // If "*" is in the buckets list or no buckets specified, sync all buckets
-                if buckets.iter().any(|b_id| b_id == "*") || buckets.is_empty() {
-                    true
-                } else {
-                    buckets.iter().any(|b_id| b_id == &bucket.id)
-                }
+                // An empty list means all buckets
+                buckets.is_empty() || buckets.iter().any(|p| matches_bucket(p, &bucket.id))
             } else {
                 // By default, sync all buckets
                 true
             }
+        })
+        .filter(|tup| {
+            let excluded = sync_spec
+                .exclude_buckets
+                .iter()
+                .any(|p| matches_bucket(p, &tup.1.id));
+            if excluded {
+                debug!(" - Skipping excluded bucket '{}'", tup.1.id);
+            }
+            !excluded
         })
         .map(|tup| {
             // TODO: Refuse to sync buckets without hostname/device ID set, or if set to 'unknown'
@@ -1415,7 +1444,8 @@ fn sync_buckets(
     // Log warning for buckets requested but not found
     if let Some(buckets) = &sync_spec.buckets {
         for b_id in buckets {
-            if !buckets_from.iter().any(|b| b.id == *b_id) {
+            let found = |b: &Bucket| !is_synced_bucket(b) && matches_bucket(b_id, &b.id);
+            if !all_buckets.values().any(found) {
                 error!(" ! Bucket \"{}\" not found in source datastore", b_id);
             }
         }

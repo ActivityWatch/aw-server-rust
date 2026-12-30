@@ -19,7 +19,7 @@ macro_rules! json_map {
 pub mod classify;
 
 mod unicode;
-pub use unicode::composed;
+pub use unicode::{composed, decomposed};
 
 mod heartbeat;
 pub use heartbeat::heartbeat;

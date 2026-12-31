@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -5,6 +6,7 @@ use serde_json::map::Map;
 use serde_json::Value;
 
 use aw_models::Event;
+use aw_transform::{composed, decomposed};
 
 /// Action to take when a rule matches an event.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -83,13 +85,9 @@ impl PrivacyFilterRule {
         if let Some(ref field_path) = self.field {
             let field_value = resolve_field(&event.data, field_path);
             match field_value {
-                Some(Value::String(s)) => {
-                    // Compile the regex once and cache it for subsequent calls.
-                    let re = self
-                        .regex_cache
-                        .get_or_init(|| compile_pattern(&self.pattern).ok());
-                    re.as_ref().map(|re| re.is_match(s)).unwrap_or(false)
-                }
+                Some(Value::String(s)) => self
+                    .regex()
+                    .is_some_and(|re| forms(re, s).any(|form| re.is_match(&form))),
                 Some(_) | None => false,
             }
         } else {
@@ -104,19 +102,44 @@ impl PrivacyFilterRule {
     /// template whose every referenced group participates in every match.
     /// `$0` and unmatched alternation/optional groups stay whole-field —
     /// otherwise `replace_all` would leak unmatched sensitive text.
+    ///
+    /// The value is searched in each of its `forms`. If the rule would leave something
+    /// else in one of them than in another, the whole field is replaced, too: what only
+    /// one form finds must not stay.
+    ///
+    /// What is kept stays in the form it came in, because the next rule may find only that.
     fn redact_value(&self, source: &str, replacement: &str) -> String {
-        let re = self
-            .regex_cache
-            .get_or_init(|| compile_pattern(&self.pattern).ok());
-        match re.as_ref() {
-            Some(re) if re.captures_len() > 1 => match capture_refs_in_template(replacement, re) {
-                Some(refs) if referenced_captures_present(re, source, &refs) => {
-                    re.replace_all(source, replacement).into_owned()
-                }
-                _ => replacement.to_owned(),
-            },
-            _ => replacement.to_owned(),
+        let Some(re) = self.regex() else {
+            return replacement.to_owned();
+        };
+        let mut results = forms(re, source)
+            .filter(|form| re.is_match(form))
+            .map(|form| redact_form(re, &form, replacement));
+        let Some(first) = results.next() else {
+            return replacement.to_owned();
+        };
+        if !results.all(|other| composed(&other) == composed(&first)) {
+            return replacement.to_owned();
         }
+        if first == replacement || re.is_match(source) {
+            return first;
+        }
+        // Only another form matched, so `first` is in that form
+        if decomposed(source) == source {
+            decomposed(&first).into_owned()
+        } else if composed(source) == source {
+            composed(&first).into_owned()
+        } else {
+            // Both forms in one value: which part came in which is not known here
+            replacement.to_owned()
+        }
+    }
+
+    fn regex(&self) -> Option<&regex::Regex> {
+        // Compile the regex once and cache it for subsequent calls.
+        self.regex_cache
+            .get_or_init(|| compile_pattern(&self.pattern).ok())
+            .as_ref()
     }
 
     /// Apply this rule's action to an event.
@@ -246,6 +269,58 @@ impl PrivacyFilterEngine {
             .filter_map(|e| self.filter_event(bucket_id, e))
             .collect()
     }
+}
+
+/// The value in each form a rule is searched in, starting with the value as it came.
+///
+/// macOS stores "é" in file names, and so in titles, as a letter and a separate mark,
+/// while a keyboard types one character. The value as it came is always included: what an
+/// existing rule keeps out must stay out.
+///
+/// The pattern itself is never rewritten: composing "e\u{301}?" would make the "?" apply to
+/// the letter, and the ends of a range like [x-y] can move. So a pattern with separate
+/// marks, such as one pasted from a file name, needs the value that way, too.
+fn forms<'a>(re: &regex::Regex, value: &'a str) -> impl Iterator<Item = Cow<'a, str>> {
+    let has_marks = has_separate_marks(re.as_str());
+    [
+        Some(Cow::Borrowed(value)),
+        Some(composed(value)).filter(|form| form != value),
+        has_marks
+            .then(|| decomposed(value))
+            .filter(|form| form != value),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Whether a pattern contains an accent as a separate mark, or a Korean letter in parts.
+///
+/// It doesn't matter what is before the mark: in "[ae]\u{301}" it is a "]", which has no
+/// form with an accent. The variation selectors after emoji and enclosing marks such as the
+/// keycap are marks, too, but no letter has them as a part.
+fn has_separate_marks(pattern: &str) -> bool {
+    static MARKS: OnceLock<regex::Regex> = OnceLock::new();
+    !pattern.is_ascii()
+        && MARKS
+            .get_or_init(|| {
+                regex::Regex::new(
+                    r"[[\p{M}\x{1100}-\x{1112}\x{1161}-\x{1175}\x{11a8}-\x{11c2}]--[\x{fe00}-\x{fe0f}\p{Me}]]",
+                )
+                .expect("a valid pattern")
+            })
+            .is_match(pattern)
+}
+
+/// `source`, in which `re` matches, with the match or the whole of it replaced.
+fn redact_form(re: &regex::Regex, source: &str, replacement: &str) -> String {
+    if re.captures_len() > 1 {
+        if let Some(refs) = capture_refs_in_template(replacement, re) {
+            if referenced_captures_present(re, source, &refs) {
+                return re.replace_all(source, replacement).into_owned();
+            }
+        }
+    }
+    replacement.to_owned()
 }
 
 /// A `$` reference in a replacement template: `$1` / `${1}` or `$name` / `${name}`.
@@ -917,5 +992,191 @@ mod tests {
         let mut event = test_event("Private notes\nsecond line");
         r.apply(&mut event).unwrap();
         assert_eq!(event.data["title"], "Private [redacted]");
+    }
+
+    /// "é" can be one character (as typed) or two (file names on a Mac).
+    const FORMS: [(&str, &str); 3] = [
+        ("Geh\u{e4}lter", "Geha\u{308}lter"),
+        (
+            "\u{7d66}\u{4e0e}\u{30c7}\u{30fc}\u{30bf}",
+            "\u{7d66}\u{4e0e}\u{30c6}\u{3099}\u{30fc}\u{30bf}",
+        ),
+        (
+            "\u{bcf4}\u{ace0}\u{c11c}",
+            "\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}",
+        ),
+    ];
+
+    fn engine(pattern: &str, replacement: Option<&str>) -> PrivacyFilterEngine {
+        let mut rule =
+            json!({"enabled": true, "field": "title", "pattern": pattern, "action": "drop"});
+        if let Some(replacement) = replacement {
+            rule["action"] = json!("redact");
+            rule["replacement"] = json!(replacement);
+        }
+        PrivacyFilterEngine::from_json(&json!([rule]).to_string()).unwrap()
+    }
+
+    fn title_after(engine: &PrivacyFilterEngine, title: &str) -> Option<String> {
+        engine
+            .filter_event("aw-watcher-window_x", test_event(title))
+            .map(|e| e.data["title"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn test_rule_sees_accents_however_they_are_stored() {
+        for (typed, on_mac) in FORMS {
+            for pattern in [typed, on_mac] {
+                for word in [typed, on_mac] {
+                    let title = format!("{word} 2026.xlsx");
+                    assert_eq!(title_after(&engine(pattern, None), &title), None);
+                    let redacted = title_after(&engine(pattern, Some("REDACTED")), &title);
+                    assert_eq!(redacted.as_deref(), Some("REDACTED"));
+                    let part = engine(&format!("({pattern})( .*)"), Some("X$2"));
+                    assert_eq!(title_after(&part, &title).as_deref(), Some("X 2026.xlsx"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rule_for_the_whole_title_sees_accents_and_a_line_break() {
+        let title = "Geha\u{308}lter\n2026";
+        assert_eq!(title_after(&engine("^Geh\u{e4}lter.*$", None), title), None);
+        let part = engine("^(Geh)\u{e4}lter.*$", Some("$1"));
+        assert_eq!(title_after(&part, title).as_deref(), Some("Geh"));
+    }
+
+    #[test]
+    fn test_accents_that_no_rule_is_about_stay_as_stored() {
+        let title = "re\u{301}sume\u{301} - Excel";
+        assert_eq!(
+            title_after(&engine("bank", None), title).as_deref(),
+            Some(title)
+        );
+        // The rule finds the same text in both forms, so the rest is not touched
+        let part = engine("^(.*) - Excel$", Some("$1"));
+        assert_eq!(
+            title_after(&part, title).as_deref(),
+            Some("re\u{301}sume\u{301}")
+        );
+    }
+
+    #[test]
+    fn test_what_a_rule_keeps_out_today_stays_out() {
+        for (pattern, title) in [
+            ("cafe", "cafe\u{301}"),
+            ("\\u{301}", "cafe\u{301}"),
+            // Rules with separate marks, such as one pasted from a file name
+            ("cafe\u{301}?$", "cafe"),
+            (
+                "\u{1112}\u{1161}",
+                "\u{1112}\u{1161}\u{11ab}\u{1100}\u{116e}\u{11a8}",
+            ),
+            // The composed form of this is no valid range
+            ("[\u{f900}-\u{fa6d}]", "\u{f900}"),
+        ] {
+            assert_eq!(
+                title_after(&engine(pattern, None), title),
+                None,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_mark_after_a_group_or_a_dot_finds_the_typed_letter() {
+        // Nothing to compose with: the character before the mark is a "]", "." or ")"
+        for pattern in ["[ae]\u{301}", "caf.\u{301}", "(e)\u{301}"] {
+            for title in ["caf\u{e9}", "cafe\u{301}"] {
+                assert_eq!(
+                    title_after(&engine(pattern, None), title),
+                    None,
+                    "{pattern}"
+                );
+            }
+        }
+        // Korean, the vowel and the final consonant of "\u{d55c}"
+        for pattern in ["[\u{1112}]\u{1161}", "(\u{1112}\u{1161})\u{11ab}"] {
+            let title = title_after(&engine(pattern, None), "\u{d55c}");
+            assert_eq!(title, None, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn test_a_rule_with_separate_marks_finds_nothing_else() {
+        // Composed, the first would find "caf" and the second every small letter
+        // An emoji is no accent: "^e" doesn't find the "\u{e9}" of "\u{e9}t\u{e9}"
+        for (pattern, title) in [
+            ("^cafe\u{301}?$", "caf"),
+            ("[\u{212a}-\u{212b}]", "report"),
+            ("\u{2764}\u{fe0f}|^e", "\u{e9}t\u{e9}"),
+            ("1\u{fe0f}\u{20e3}|^e", "\u{e9}t\u{e9}"),
+        ] {
+            let kept = title_after(&engine(pattern, None), title);
+            assert_eq!(kept.as_deref(), Some(title), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn test_template_leaves_nothing_that_one_form_finds() {
+        // As it came, the title has no "- Geh\u{e4}lter", so $1 would keep it
+        for (pattern, title) in [
+            (
+                "^(.*?)( - Geh\u{e4}lter.*)? - Excel$",
+                "Numbers - Geha\u{308}lter 26 - Excel",
+            ),
+            (
+                "^(.*?)( - Geha\u{308}lter.*)? - Excel$",
+                "Numbers - Geh\u{e4}lter 26 - Excel",
+            ),
+            ("(c)afe|(G)eh\u{e4}lter", "cafe Geha\u{308}lter"),
+        ] {
+            let title = title_after(&engine(pattern, Some("$1")), title);
+            assert_eq!(title.as_deref(), Some("$1"), "{pattern}");
+        }
+        // Not applied twice
+        let rule = engine(r"^(\()\d+\) ", Some("$1"));
+        let title = title_after(&rule, "(1) (2) cafe\u{301}");
+        assert_eq!(title.as_deref(), Some("((2) cafe\u{301}"));
+    }
+
+    #[test]
+    fn test_a_rule_does_not_hide_the_title_from_the_next_one() {
+        let rules = |first: &str, second: &str| {
+            PrivacyFilterEngine::from_json(
+                &json!([
+                    {"enabled": true, "field": "title", "pattern": first,
+                     "action": "redact", "replacement": "$1 - "},
+                    {"enabled": true, "field": "title", "pattern": second,
+                     "action": "redact", "replacement": "REDACTED"},
+                ])
+                .to_string(),
+            )
+            .unwrap()
+        };
+        // The first rule finds only the other form, the second only the title as it came
+        for (first, second, title) in [
+            (
+                "^(Geh\u{e4}lter) - ",
+                "cafe",
+                "Geha\u{308}lter - cafe\u{301} x",
+            ),
+            (
+                "^(Geha\u{308}lter) - ",
+                "caf[\u{e9}]",
+                "Geh\u{e4}lter - caf\u{e9} x",
+            ),
+        ] {
+            let title = title_after(&rules(first, second), title);
+            assert_eq!(title.as_deref(), Some("REDACTED"), "{first}");
+        }
+        // What is kept stays as it came
+        let first = rules("^(Geh\u{e4}lter) - ", "bank");
+        let title = "Geha\u{308}lter - cafe\u{301} x";
+        assert_eq!(title_after(&first, title).as_deref(), Some(title));
+        // Both forms in one title: the whole of it is replaced
+        let title = "Geha\u{308}lter - cafe\u{301} \u{e9}";
+        assert_eq!(title_after(&first, title).as_deref(), Some("$1 - "));
     }
 }

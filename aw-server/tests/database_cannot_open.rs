@@ -2,7 +2,6 @@
 //! keep running: `/info` answered 200 while no event was stored.
 #![cfg(unix)]
 
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
@@ -11,16 +10,13 @@ use std::time::{Duration, Instant};
 /// Start the server with `dbpath`, wait for it to exit, and return its exit
 /// code and output.
 fn run(root: &Path, dbpath: &Path) -> (Option<i32>, String) {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let log_path = root.join("server.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_aw-server"))
         .args(["--profile", "cannot-open", "--host", "127.0.0.1"])
-        .args(["--port", &port.to_string()])
+        // The server must stop before it binds. A port picked here could be in use
+        // again when the server checks it, and the server would stop for that.
+        .args(["--port", "0"])
         .arg("--dbpath")
         .arg(dbpath)
         .arg("--config")

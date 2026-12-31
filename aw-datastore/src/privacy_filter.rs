@@ -127,6 +127,7 @@ impl PrivacyFilterRule {
         }
         if !accent_forms(re, source).any(|form| re.is_match(&form)) {
             return redact_as_typed(re, source, replacement)
+                .filter(|kept| look_the_same(kept, &first))
                 .unwrap_or_else(|| replacement.to_owned());
         }
         // Only another form matched, so `first` is in that form
@@ -362,28 +363,27 @@ fn redact_as_typed(re: &regex::Regex, source: &str, replacement: &str) -> Option
     });
     let refs = capture_refs_in_template(replacement, re)?;
 
-    let mut typed = String::new();
-    // Where each byte of `typed` came from
-    let mut origin = Vec::new();
-    for (position, c) in source.char_indices() {
-        if let Some(c) = char_as_typed(c) {
-            typed.push(c);
-            origin.resize(typed.len(), position);
-        }
-    }
-    origin.push(source.len());
-    let as_it_came = |range: Range<usize>| &source[origin[range.start]..origin[range.end]];
-
-    // If composing changes `typed`, the positions are those of another text
-    if composed(&typed) != typed || !referenced_captures_present(re, &typed, &refs) {
+    // The rule matches the typed text with its accents composed, or else as separate marks
+    let searched = as_typed(source)?;
+    let (form, searched): (fn(&str) -> Cow<'_, str>, _) = if re.is_match(&searched) {
+        (composed, searched)
+    } else {
+        (decomposed, decomposed(&searched).into_owned())
+    };
+    let (typed, origin) = typed_with_origin(source, form);
+    // If the pieces make another text than the whole, the positions are not those of `searched`
+    if typed != searched || !referenced_captures_present(re, &typed, &refs) {
         return None;
     }
+    let as_it_came = |range: Range<usize>| Some(&source[origin[range.start]?..origin[range.end]?]);
+
     // Invisible characters at the start are in no range of `typed`. The next rule may name them
-    let mut result = source[..origin[0]].to_owned();
+    let mut result = source[..origin[0]?].to_owned();
+    let mut inside_a_letter = false;
     let mut end = 0;
     for captures in re.captures_iter(&typed) {
         let whole = captures.get(0)?;
-        result += as_it_came(end..whole.start());
+        result += as_it_came(end..whole.start())?;
         result += &reference.replace_all(replacement, |r: &regex::Captures| {
             let Some(name) = r.get(1).or(r.get(2)).map(|name| name.as_str()) else {
                 return "$".to_owned();
@@ -392,12 +392,48 @@ fn redact_as_typed(re: &regex::Regex, source: &str, replacement: &str) -> Option
                 Ok(index) => captures.get(index),
                 Err(_) => captures.name(name),
             };
-            group.map_or("", |g| as_it_came(g.range())).to_owned()
+            let Some(group) = group else {
+                return String::new();
+            };
+            let kept = as_it_came(group.range());
+            inside_a_letter |= kept.is_none();
+            kept.unwrap_or_default().to_owned()
         });
         end = whole.end();
     }
-    result += as_it_came(end..typed.len());
-    Some(result)
+    result += as_it_came(end..typed.len())?;
+    (!inside_a_letter).then_some(result)
+}
+
+/// `source` as somebody would type it, in a form of its accents, and for each byte of that
+/// where it came from. `None` inside a letter that was put together or taken apart: there
+/// `source` can't be cut.
+fn typed_with_origin(source: &str, form: fn(&str) -> Cow<'_, str>) -> (String, Vec<Option<usize>>) {
+    // Characters that can't be brought into the form one by one, and where they start
+    let mut pieces: Vec<(usize, String)> = Vec::new();
+    for (position, c) in source.char_indices() {
+        let Some(c) = char_as_typed(c) else {
+            continue;
+        };
+        if let Some((_, piece)) = pieces.last_mut() {
+            let apart = format!("{}{}", form(piece), form(&c.to_string()));
+            piece.push(c);
+            if form(piece) != apart {
+                continue;
+            }
+            piece.pop();
+        }
+        pieces.push((position, c.to_string()));
+    }
+    let mut typed = String::new();
+    let mut origin = Vec::new();
+    for (position, piece) in pieces {
+        origin.push(Some(position));
+        typed += &form(&piece);
+        origin.resize(typed.len(), None);
+    }
+    origin.push(Some(source.len()));
+    (typed, origin)
 }
 
 /// A `$` reference in a replacement template: `$1` / `${1}` or `$name` / `${name}`.
@@ -1320,8 +1356,23 @@ mod tests {
             ("^(.*) - .*$", "$1", "a\u{a0}b - c\u{a0}d", "a\u{a0}b"),
             // One form would keep what the other one finds
             ("(a)( bank)?", "$1", "a\u{a0}bank", "$1"),
+            // A file name on a Mac has its accents as separate marks
+            (
+                "^(.*) - Microsoft Edge$",
+                "$1",
+                "Geha\u{308}lter.pdf - Microsoft\u{200b} Edge",
+                "Geha\u{308}lter.pdf",
+            ),
+            (
+                "^(Geha\u{308}lter).* Edge$",
+                "$1",
+                "Geha\u{308}lter.pdf - Microsoft\u{200b} Edge",
+                "Geha\u{308}lter",
+            ),
             // The accent belongs to the letter only without the character between them
-            ("(caf)\u{e9}", "$1", "x cafe\u{200b}\u{301}", "$1"),
+            ("(caf)\u{e9}", "$1", "x cafe\u{200b}\u{301}", "x caf"),
+            // The group ends inside a letter that is one character in the title
+            ("^(cafe)\u{301} x$", "$1", "caf\u{e9}\u{a0}x", "$1"),
             // The group is in no match
             ("(x)|Microsoft Edge", "$1", "Microsoft\u{200b} Edge", "$1"),
         ] {

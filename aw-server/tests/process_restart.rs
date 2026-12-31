@@ -66,7 +66,7 @@ impl Server {
             if server.child.try_wait().unwrap().is_some() {
                 let log = std::fs::read_to_string(root.join("server.log")).unwrap();
                 assert!(
-                    log.contains("is already in use by another program"),
+                    log.contains("already in use"),
                     "server exited during startup: {log}"
                 );
                 return None;

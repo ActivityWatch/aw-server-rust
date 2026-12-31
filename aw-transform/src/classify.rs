@@ -1429,6 +1429,7 @@ fn test_rules_match_other_spaces_and_invisible_characters() {
         ("Prix : 1\u{202f}000 €", "1 000 €"),
         ("Docs - Work - Microsoft\u{200b} Edge", "Microsoft Edge"),
         ("\u{200e}WhatsApp", "^WhatsApp$"),
+        ("cafe\u{200b}\u{301}", "^café$"),
         // A rule that names such a character keeps matching
         ("105\u{a0}x", r"105\xa0x"),
         ("105\u{a0}x", "105\u{a0}x"),

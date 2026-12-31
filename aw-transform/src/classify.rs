@@ -10,6 +10,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::composed;
+use crate::unicode::forms;
 
 const REGEX_CACHE_CAPACITY: usize = 512;
 // Limit each delegated automaton before admitting a rule to the shared cache.
@@ -65,7 +66,7 @@ impl<'a> MatchValues<'a> {
                 .data
                 .values()
                 .filter_map(|v| v.as_str())
-                .map(composed)
+                .flat_map(forms)
                 .collect(),
         )
     }
@@ -160,7 +161,7 @@ impl RegexRule {
             return false;
         };
         match value.as_str() {
-            Some(value) => regex.is_match(composed(value).as_ref()).unwrap_or(false),
+            Some(value) => matches_any_form(regex, value),
             None => false,
         }
     }
@@ -179,9 +180,13 @@ impl RegexRule {
                 .data
                 .get(field)
                 .and_then(|value| value.as_str())
-                .is_some_and(|value| regex.is_match(composed(value).as_ref()).unwrap_or(false))
+                .is_some_and(|value| matches_any_form(regex, value))
         })
     }
+}
+
+fn matches_any_form(regex: &Regex, value: &str) -> bool {
+    forms(value).any(|form| regex.is_match(form.as_ref()).unwrap_or(false))
 }
 
 /// Compile `pattern`, reusing the shared cache.
@@ -253,7 +258,7 @@ impl RuleTrait for RegexRule {
                 .iter()
                 .filter_map(|key| event.data.get(key))
                 .any(|val| self.value_matches(val)),
-            // `values` holds the event's strings, composed as the pattern is.
+            // `values` holds the event's strings in the forms a rule may match.
             None => match self.regex.as_ref() {
                 Some(regex) => values
                     .0
@@ -1411,4 +1416,56 @@ fn test_rule_that_composing_would_break_is_used_as_written() {
         assert!(!matches("report"));
     }
     assert!(RegexRule::new("[z-a]", false, None).is_err());
+}
+
+/// The same on the screen: (what the title has, a rule that somebody types).
+#[test]
+fn test_rules_match_other_spaces_and_invisible_characters() {
+    for (title, pattern) in [
+        (
+            "Tarjeta (105\u{a0}x\u{a0}148\u{a0}mm)",
+            r"Tarjeta \(105 x 148 mm\)",
+        ),
+        ("Prix : 1\u{202f}000 €", "1 000 €"),
+        ("Docs - Work - Microsoft\u{200b} Edge", "Microsoft Edge"),
+        ("\u{200e}WhatsApp", "^WhatsApp$"),
+        ("cafe\u{200b}\u{301}", "^café$"),
+        // A rule that names such a character keeps matching
+        ("105\u{a0}x", r"105\xa0x"),
+        ("105\u{a0}x", "105\u{a0}x"),
+        ("Microsoft\u{200b} Edge", "Microsoft. Edge"),
+        ("Microsoft\u{200b} Edge", "Microsoft\u{200b} Edge"),
+    ] {
+        assert!(
+            title_matches_every_way(title, pattern).iter().all(|m| *m),
+            "{pattern:?} should match {title:?}"
+        );
+    }
+    for (title, pattern) in [
+        ("Microsoft\u{200b}Edge", "Microsoft Edge"),
+        // Joiners change how the letters around them look
+        ("می\u{200c}خواهم", "میخواهم"),
+    ] {
+        assert!(
+            title_matches_every_way(title, pattern).iter().all(|m| !*m),
+            "{pattern:?} should not match {title:?}"
+        );
+    }
+}
+
+/// With a plain rule, one with `select_keys`, one with `fields`, and `filter_keyvals_regex`.
+#[cfg(test)]
+fn title_matches_every_way(title: &str, pattern: &str) -> Vec<bool> {
+    let event = event_with_app_title("x", title);
+    let mut matches: Vec<bool> = [
+        Rule::Regex(RegexRule::new(pattern, false, None).unwrap()),
+        Rule::Regex(RegexRule::new(pattern, false, Some(vec!["title".into()])).unwrap()),
+        fields_rule(&[("title", pattern)], false),
+    ]
+    .iter()
+    .map(|rule| rule_matches(rule, &event))
+    .collect();
+    let regex = Regex::new(pattern).unwrap();
+    matches.push(!crate::filter_keyvals_regex(vec![event], "title", &regex).is_empty());
+    matches
 }

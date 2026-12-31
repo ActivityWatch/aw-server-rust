@@ -20,6 +20,14 @@ struct Server {
 
 impl Server {
     fn start(root: &Path) -> Self {
+        // A free port can be taken again before the server starts: then try another.
+        (0..5)
+            .find_map(|_| Self::try_start(root))
+            .expect("five ports in a row were taken")
+    }
+
+    /// `None` if another program took the port.
+    fn try_start(root: &Path) -> Option<Self> {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -55,18 +63,21 @@ impl Server {
         };
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            assert!(
-                server.child.try_wait().unwrap().is_none(),
-                "server exited during startup: {}",
-                std::fs::read_to_string(root.join("server.log")).unwrap()
-            );
+            if server.child.try_wait().unwrap().is_some() {
+                let log = std::fs::read_to_string(root.join("server.log")).unwrap();
+                assert!(
+                    log.contains("is already in use by another program"),
+                    "server exited during startup: {log}"
+                );
+                return None;
+            }
             if server
                 .client
                 .get(format!("{}/info", server.url))
                 .send()
                 .is_ok_and(|r| r.status().is_success())
             {
-                return server;
+                return Some(server);
             }
             assert!(Instant::now() < deadline, "server readiness timeout");
             sleep(Duration::from_millis(20));

@@ -378,7 +378,8 @@ fn redact_as_typed(re: &regex::Regex, source: &str, replacement: &str) -> Option
     if composed(&typed) != typed || !referenced_captures_present(re, &typed, &refs) {
         return None;
     }
-    let mut result = String::new();
+    // Invisible characters at the start are in no range of `typed`. The next rule may name them
+    let mut result = source[..origin[0]].to_owned();
     let mut end = 0;
     for captures in re.captures_iter(&typed) {
         let whole = captures.get(0)?;
@@ -1302,6 +1303,19 @@ mod tests {
                 "\u{a0}105\u{a0}x\u{a0}148\u{a0}mm",
                 "\u{a0}$148-105\u{a0}mm",
             ),
+            // An invisible character at the start, before what is kept and before the match
+            (
+                "^(.*) - Microsoft Edge$",
+                "$1",
+                "\u{200e}Chat - Microsoft\u{200b} Edge",
+                "\u{200e}Chat",
+            ),
+            (
+                "(Microsoft) Edge",
+                "$1",
+                "\u{200e}Chat - Microsoft\u{200b} Edge",
+                "\u{200e}Chat - Microsoft\u{200b}",
+            ),
             // Found in the title as it came, too
             ("^(.*) - .*$", "$1", "a\u{a0}b - c\u{a0}d", "a\u{a0}b"),
             // One form would keep what the other one finds
@@ -1314,5 +1328,22 @@ mod tests {
             let title = title_after(&engine(pattern, Some(replacement)), title);
             assert_eq!(title.as_deref(), Some(expected), "{pattern}");
         }
+    }
+
+    #[test]
+    fn test_next_rule_finds_the_invisible_character_a_title_starts_with() {
+        let rule = |pattern: &str, replacement: &str| {
+            serde_json::json!({
+                "enabled": true, "field": "title", "pattern": pattern,
+                "action": "redact", "replacement": replacement,
+            })
+        };
+        let rules = serde_json::json!([
+            rule("^(.*) - Microsoft Edge$", "$1"),
+            rule("^\u{200e}Private", "REDACTED"),
+        ]);
+        let engine = PrivacyFilterEngine::from_json(&rules.to_string()).unwrap();
+        let title = "\u{200e}Private notes - Microsoft\u{200b} Edge";
+        assert_eq!(title_after(&engine, title).as_deref(), Some("REDACTED"));
     }
 }

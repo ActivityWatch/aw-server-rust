@@ -1007,12 +1007,6 @@ impl DatastoreWorker {
                     if had_writes {
                         self.set_commit_failing(true);
                     }
-                    if self.quit && !self.unsaved.is_empty() {
-                        error!(
-                            "Shutting down with {} writes that could not be saved",
-                            self.unsaved.len()
-                        );
-                    }
                     // Restore the pre-transaction engine. Reloading from the durable
                     // connection is not enough: if that read fails, keep-on-error would
                     // preserve the uncommitted engine (empty after a rolled-back delete).
@@ -1023,8 +1017,13 @@ impl DatastoreWorker {
                     // extended is not the latest one in the bucket.
                     self.last_heartbeat = last_heartbeat_at_tx_start;
                     resync_after_failed_commit(&mut ds, &conn);
+                    let saved = self.quit
+                        && !self.unsaved.is_empty()
+                        && self.save_before_quitting(&mut ds, &mut conn, &method);
                     if let Some((sender, response)) = deferred_ack.take() {
                         sender.respond(match response {
+                            // Only `Close` ends the worker, and it asks for no more.
+                            _ if saved => Ok(Response::Empty()),
                             // Refused before the commit, and for another reason.
                             Err(e) if !matches!(e, DatastoreError::InternalError(_)) => Err(e),
                             _ => commit_error(&err),
@@ -1042,6 +1041,70 @@ impl DatastoreWorker {
     fn set_commit_failing(&mut self, failing: bool) {
         self.commit_failing = failing;
         self.writes_failing.store(failing, Ordering::Release);
+    }
+
+    /// The last chance for the writes in `unsaved`: no later transaction will
+    /// write them again. Returns whether they are in the database now.
+    fn save_before_quitting(
+        &mut self,
+        ds: &mut DatastoreInstance,
+        conn: &mut Connection,
+        method: &DatastoreMethod,
+    ) -> bool {
+        // Often enough: SQLite refuses to commit a transaction that has read a
+        // damaged page, also when nothing written is on that page.
+        let mut result = self.write_unsaved_and_commit(ds, conn);
+        if let (Err(err), DatastoreMethod::File(path)) = (&result, method) {
+            // Reads the whole file, but without it the writes are lost.
+            if !self.beyond_repair && quick_check(path).is_ok_and(|p| !p.is_empty()) {
+                error!("Could not save the last writes to {path}, which is damaged: {err}");
+                if repair(conn, path, &self.repairs) {
+                    resync_after_failed_commit(ds, conn);
+                    result = self.write_unsaved_and_commit(ds, conn);
+                }
+            }
+        }
+        match result {
+            Ok(()) => {
+                info!("Saved {} writes before shutting down", self.unsaved.len());
+                self.unsaved.clear();
+                self.set_commit_failing(false);
+                checkpoint_wal(conn);
+                true
+            }
+            Err(err) => {
+                error!(
+                    "Shutting down with {} writes that could not be saved: {err}",
+                    self.unsaved.len()
+                );
+                false
+            }
+        }
+    }
+
+    /// `write_unsaved` in a transaction of its own. If that fails, everything is
+    /// as it was before.
+    fn write_unsaved_and_commit(
+        &mut self,
+        ds: &mut DatastoreInstance,
+        conn: &mut Connection,
+    ) -> Result<(), String> {
+        let dropped_heartbeat = self.dropped_heartbeat.clone();
+        let last_heartbeat = self.last_heartbeat.clone();
+        let written = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| err.to_string())
+            .and_then(|tx| {
+                // Rolls back when dropped.
+                self.write_unsaved(ds, &tx)?;
+                tx.commit().map_err(|err| err.to_string())
+            });
+        if written.is_err() {
+            self.dropped_heartbeat = dropped_heartbeat;
+            self.last_heartbeat = last_heartbeat;
+            resync_after_failed_commit(ds, conn);
+        }
+        written
     }
 
     /// Write the requests again that were answered before a commit that failed.
@@ -2342,5 +2405,105 @@ mod integrity_tests {
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].duration, chrono::Duration::seconds(50));
         ds.close();
+    }
+
+    /// Buckets "b" and "other" in a healthy database that is open and has been
+    /// checked, so damage done from here on goes unnoticed.
+    fn open_checked_db(dir: &tempfile::TempDir) -> (String, Datastore) {
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        for id in ["b", "other"] {
+            let bucket = serde_json::json!({
+                "id": id, "type": "t", "client": "c", "hostname": "h"
+            });
+            ds.create_bucket(&serde_json::from_value(bucket).unwrap())
+                .unwrap();
+            let mut events = (0..5000).map(|i| event(i * 60)).collect::<Vec<_>>();
+            events[2500]
+                .data
+                .insert("title".into(), format!("middle of {id}").into());
+            ds.insert_events(id, &events).unwrap();
+        }
+        ds.close();
+        let ds = Datastore::new(path.clone(), false);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        (path, ds)
+    }
+
+    /// The leaf pages below `page` of an index.
+    fn index_leaves(file: &[u8], page: usize, leaves: &mut Vec<u64>) {
+        let data = &file[(page - 1) * 4096..page * 4096];
+        let child = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        if data[0] == 0x0A {
+            return leaves.push(page as u64);
+        }
+        assert_eq!(data[0], 0x02, "not an index page");
+        let cells = u16::from_be_bytes([data[3], data[4]]) as usize;
+        for cell in 0..cells {
+            let at = u16::from_be_bytes([data[12 + cell * 2], data[13 + cell * 2]]);
+            index_leaves(file, child(at as usize), leaves);
+        }
+        index_leaves(file, child(8), leaves);
+    }
+
+    fn stored_after_close(path: &str, bucket: &str, second: i64) -> usize {
+        let ds = Datastore::new(path.to_string(), false);
+        let start = Some(event(second).timestamp);
+        let stored = ds.get_events(bucket, start, None, None).unwrap().len();
+        ds.close();
+        stored
+    }
+
+    /// Reading a damaged page keeps SQLite from committing that transaction, and
+    /// with it the writes that were answered before.
+    #[test]
+    fn close_saves_answered_writes_after_reading_a_damaged_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, ds) = open_checked_db(&dir);
+        let marker = b"middle of other";
+        let file = std::fs::read(&path).unwrap();
+        let at = file.windows(marker.len()).position(|w| w == marker);
+        overwrite_page(&path, at.unwrap() as u64 / 4096 + 1);
+
+        ds.insert_events("b", &[event(6000 * 60)]).unwrap();
+        ds.heartbeat("b", event(6010 * 60), 60.0).unwrap();
+        assert!(ds.get_events("other", None, None, None).is_err());
+        ds.close();
+        // A damaged table is not repaired, but it does not stop other writes.
+        assert!(copies(&dir).is_empty());
+        assert_eq!(stored_after_close(&path, "b", 6000 * 60), 2);
+    }
+
+    /// The same with damage where the new events belong: they cannot be written
+    /// again before the index is rebuilt.
+    #[test]
+    fn close_repairs_a_damaged_index_to_save_answered_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, ds) = open_checked_db(&dir);
+        let root: usize = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT rootpage FROM sqlite_master \
+                 WHERE name = 'events_bucketrow_starttime_endtime_index'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        ds.insert_events("b", &[event(6000 * 60)]).unwrap();
+        ds.heartbeat("b", event(6010 * 60), 60.0).unwrap();
+        // Those two are answered, and the pages they changed are in memory.
+        let file = std::fs::read(&path).unwrap();
+        let mut leaves = vec![];
+        index_leaves(&file, root, &mut leaves);
+        assert!(leaves.len() > 10);
+        for leaf in leaves {
+            overwrite_page(&path, leaf);
+        }
+        assert!(ds.get_events("other", None, None, None).is_err());
+        ds.close();
+        assert_eq!(copies(&dir).len(), 1);
+        assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
+        assert_eq!(stored_after_close(&path, "b", 6000 * 60), 2);
+        assert_eq!(stored_after_close(&path, "b", 0), 5002);
     }
 }

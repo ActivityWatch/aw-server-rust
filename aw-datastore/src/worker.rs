@@ -176,6 +176,8 @@ fn spawn_integrity_check(path: String, damaged: Arc<AtomicBool>) {
                 }
                 Err(e) => warn!("Could not run database integrity check on {path}: {e}"),
             }
+            #[cfg(test)]
+            integrity_tests::CHECKED.lock().unwrap().push(path);
         });
     if let Err(e) = spawned {
         warn!("Could not start database integrity check thread: {e}");
@@ -2117,6 +2119,9 @@ mod integrity_tests {
     use rusqlite::Connection;
     use std::io::{Seek, SeekFrom, Write};
 
+    /// Databases whose check in the background has ended, once for each time.
+    pub(super) static CHECKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+
     #[test]
     fn quick_check_passes_on_fresh_db() {
         let dir = tempfile::tempdir().unwrap();
@@ -2426,7 +2431,22 @@ mod integrity_tests {
         }
         ds.close();
         let ds = Datastore::new(path.clone(), false);
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        // Both the check of the first opening and that of the second.
+        let checks = || {
+            CHECKED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| **p == path)
+                .count()
+        };
+        for _ in 0..600 {
+            if checks() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(checks(), 2, "the integrity check did not end");
         (path, ds)
     }
 
@@ -2444,6 +2464,14 @@ mod integrity_tests {
             index_leaves(file, child(at as usize), leaves);
         }
         index_leaves(file, child(8), leaves);
+    }
+
+    /// The id of the newest event in the file, so not of one in an open batch.
+    fn newest_committed(path: &str) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT max(id) FROM events", [], |r| r.get(0))
+            .unwrap()
     }
 
     fn stored_after_close(path: &str, bucket: &str, second: i64) -> usize {
@@ -2468,6 +2496,7 @@ mod integrity_tests {
         ds.insert_events("b", &[event(6000 * 60)]).unwrap();
         ds.heartbeat("b", event(6010 * 60), 60.0).unwrap();
         assert!(ds.get_events("other", None, None, None).is_err());
+        assert_eq!(newest_committed(&path), 10_000);
         ds.close();
         // A damaged table is not repaired, but it does not stop other writes.
         assert!(copies(&dir).is_empty());
@@ -2500,6 +2529,7 @@ mod integrity_tests {
             overwrite_page(&path, leaf);
         }
         assert!(ds.get_events("other", None, None, None).is_err());
+        assert_eq!(newest_committed(&path), 10_000);
         ds.close();
         assert_eq!(copies(&dir).len(), 1);
         assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());

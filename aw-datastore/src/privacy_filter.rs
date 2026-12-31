@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,7 @@ use serde_json::map::Map;
 use serde_json::Value;
 
 use aw_models::Event;
-use aw_transform::{composed, decomposed};
+use aw_transform::{as_typed, char_as_typed, composed, decomposed};
 
 /// Action to take when a rule matches an event.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -118,11 +119,15 @@ impl PrivacyFilterRule {
         let Some(first) = results.next() else {
             return replacement.to_owned();
         };
-        if !results.all(|other| composed(&other) == composed(&first)) {
+        if !results.all(|other| look_the_same(&other, &first)) {
             return replacement.to_owned();
         }
         if first == replacement || re.is_match(source) {
             return first;
+        }
+        if !accent_forms(re, source).any(|form| re.is_match(&form)) {
+            return redact_as_typed(re, source, replacement)
+                .unwrap_or_else(|| replacement.to_owned());
         }
         // Only another form matched, so `first` is in that form
         if decomposed(source) == source {
@@ -277,10 +282,33 @@ impl PrivacyFilterEngine {
 /// while a keyboard types one character. The value as it came is always included: what an
 /// existing rule keeps out must stay out.
 ///
+/// Many web pages have U+00A0 for a space, and Edge puts U+200B into its own name. Such a
+/// value is searched as somebody would type it, too.
+fn forms<'a>(re: &regex::Regex, value: &'a str) -> impl Iterator<Item = Cow<'a, str>> {
+    let typed = as_typed(value);
+    let typed_forms: Vec<Cow<'a, str>> = typed
+        .iter()
+        .flat_map(|typed| accent_forms(re, typed))
+        .map(|form| Cow::Owned(form.into_owned()))
+        .collect();
+    accent_forms(re, value).chain(typed_forms)
+}
+
+/// Whether two values differ only in how accents are stored, in which spaces they have, or
+/// in invisible characters.
+fn look_the_same(a: &str, b: &str) -> bool {
+    fn normal(text: &str) -> Cow<'_, str> {
+        as_typed(text).map_or_else(|| composed(text), Cow::Owned)
+    }
+    normal(a) == normal(b)
+}
+
+/// The value as it came and with its accents stored in the other ways a rule may need.
+///
 /// The pattern itself is never rewritten: composing "e\u{301}?" would make the "?" apply to
 /// the letter, and the ends of a range like [x-y] can move. So a pattern with separate
 /// marks, such as one pasted from a file name, needs the value that way, too.
-fn forms<'a>(re: &regex::Regex, value: &'a str) -> impl Iterator<Item = Cow<'a, str>> {
+fn accent_forms<'a>(re: &regex::Regex, value: &'a str) -> impl Iterator<Item = Cow<'a, str>> {
     let has_marks = has_separate_marks(re.as_str());
     [
         Some(Cow::Borrowed(value)),
@@ -321,6 +349,54 @@ fn redact_form(re: &regex::Regex, source: &str, replacement: &str) -> String {
         }
     }
     replacement.to_owned()
+}
+
+/// Like [`redact_form`], for a rule that matches `source` only as somebody would type it.
+/// What the rule keeps is taken from `source`, so it stays as it came.
+///
+/// `None` if that is not possible and the whole field has to be replaced.
+fn redact_as_typed(re: &regex::Regex, source: &str, replacement: &str) -> Option<String> {
+    static REFERENCE: OnceLock<regex::Regex> = OnceLock::new();
+    let reference = REFERENCE.get_or_init(|| {
+        regex::Regex::new(r"\$(?:\$|\{([^}]*)\}|([0-9A-Za-z_]+))").expect("a valid pattern")
+    });
+    let refs = capture_refs_in_template(replacement, re)?;
+
+    let mut typed = String::new();
+    // Where each byte of `typed` came from
+    let mut origin = Vec::new();
+    for (position, c) in source.char_indices() {
+        if let Some(c) = char_as_typed(c) {
+            typed.push(c);
+            origin.resize(typed.len(), position);
+        }
+    }
+    origin.push(source.len());
+    let as_it_came = |range: Range<usize>| &source[origin[range.start]..origin[range.end]];
+
+    // If composing changes `typed`, the positions are those of another text
+    if composed(&typed) != typed || !referenced_captures_present(re, &typed, &refs) {
+        return None;
+    }
+    let mut result = String::new();
+    let mut end = 0;
+    for captures in re.captures_iter(&typed) {
+        let whole = captures.get(0)?;
+        result += as_it_came(end..whole.start());
+        result += &reference.replace_all(replacement, |r: &regex::Captures| {
+            let Some(name) = r.get(1).or(r.get(2)).map(|name| name.as_str()) else {
+                return "$".to_owned();
+            };
+            let group = match name.parse() {
+                Ok(index) => captures.get(index),
+                Err(_) => captures.name(name),
+            };
+            group.map_or("", |g| as_it_came(g.range())).to_owned()
+        });
+        end = whole.end();
+    }
+    result += as_it_came(end..typed.len());
+    Some(result)
 }
 
 /// A `$` reference in a replacement template: `$1` / `${1}` or `$name` / `${name}`.
@@ -1178,5 +1254,65 @@ mod tests {
         // Both forms in one title: the whole of it is replaced
         let title = "Geha\u{308}lter - cafe\u{301} \u{e9}";
         assert_eq!(title_after(&first, title).as_deref(), Some("$1 - "));
+    }
+
+    #[test]
+    fn test_rule_sees_other_spaces_and_invisible_characters() {
+        for (title, pattern) in [
+            // What the title has, and a rule that somebody types: the same on the screen
+            ("Tarjeta (105\u{a0}x\u{a0}148\u{a0}mm)", "105 x 148 mm"),
+            ("Prix : 1\u{202f}000 \u{20ac}", "1 000 \u{20ac}"),
+            ("Docs - Work - Microsoft\u{200b} Edge", "Microsoft Edge"),
+            ("\u{200e}WhatsApp", "^WhatsApp$"),
+            ("cafe\u{200b}\u{301}", "^caf\u{e9}$"),
+            ("cafe\u{200b}\u{301}", "^caf[ae]\u{301}$"),
+            // The rule itself has such a character, for example copied from the title
+            ("105\u{a0}x", "105\u{a0}x"),
+            ("105\u{a0}x", r"105\xa0x"),
+            ("Microsoft\u{200b} Edge", "Microsoft. Edge"),
+        ] {
+            let dropped = title_after(&engine(pattern, None), title);
+            assert_eq!(dropped, None, "{pattern}");
+            let redacted = title_after(&engine(pattern, Some("REDACTED")), title);
+            assert_eq!(redacted.as_deref(), Some("REDACTED"), "{pattern}");
+        }
+        for (title, pattern) in [
+            ("a\u{a0}b\u{200b}", "bank"),
+            ("Microsoft\u{200b}Edge", "Microsoft Edge"),
+            // Joiners change how the letters around them look
+            ("\u{645}\u{6cc}\u{200c}\u{62e}", "\u{645}\u{6cc}\u{62e}"),
+        ] {
+            let kept = title_after(&engine(pattern, None), title);
+            assert_eq!(kept.as_deref(), Some(title), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn test_template_keeps_the_rest_of_a_title_with_other_spaces_as_it_came() {
+        for (pattern, replacement, title, expected) in [
+            (
+                "^(.*) - Microsoft Edge$",
+                "$1",
+                "1\u{a0}000 - Microsoft\u{200b} Edge",
+                "1\u{a0}000",
+            ),
+            (
+                "(?P<a>105) x (148)",
+                "$$${2}-$a",
+                "\u{a0}105\u{a0}x\u{a0}148\u{a0}mm",
+                "\u{a0}$148-105\u{a0}mm",
+            ),
+            // Found in the title as it came, too
+            ("^(.*) - .*$", "$1", "a\u{a0}b - c\u{a0}d", "a\u{a0}b"),
+            // One form would keep what the other one finds
+            ("(a)( bank)?", "$1", "a\u{a0}bank", "$1"),
+            // The accent belongs to the letter only without the character between them
+            ("(caf)\u{e9}", "$1", "x cafe\u{200b}\u{301}", "$1"),
+            // The group is in no match
+            ("(x)|Microsoft Edge", "$1", "Microsoft\u{200b} Edge", "$1"),
+        ] {
+            let title = title_after(&engine(pattern, Some(replacement)), title);
+            assert_eq!(title.as_deref(), Some(expected), "{pattern}");
+        }
     }
 }

@@ -35,18 +35,27 @@ pub(crate) fn forms(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     std::iter::once(text).chain(typed)
 }
 
-/// `None` if that is the text itself.
-fn as_typed(text: &str) -> Option<String> {
-    if text.is_ascii() || !text.chars().any(|c| is_other_space(c) || is_invisible(c)) {
+/// The composed text with only ordinary spaces and without invisible characters, which is
+/// how somebody would type it. `None` if it has no such character.
+pub fn as_typed(text: &str) -> Option<String> {
+    if text.is_ascii() || text.chars().all(|c| char_as_typed(c) == Some(c)) {
         return None;
     }
-    let typed: String = text
-        .chars()
-        .filter(|c| !is_invisible(*c))
-        .map(|c| if is_other_space(c) { ' ' } else { c })
-        .collect();
+    let typed: String = text.chars().filter_map(char_as_typed).collect();
     // A mark can stand next to its letter only now
     Some(composed(&typed).into_owned())
+}
+
+/// What somebody would type for a character: a space for any other space, and nothing for an
+/// invisible one.
+pub fn char_as_typed(c: char) -> Option<char> {
+    if is_invisible(c) {
+        None
+    } else if is_other_space(c) {
+        Some(' ')
+    } else {
+        Some(c)
+    }
 }
 
 /// Spaces that look like the one on the keyboard: "105\u{a0}x\u{a0}148\u{a0}mm"

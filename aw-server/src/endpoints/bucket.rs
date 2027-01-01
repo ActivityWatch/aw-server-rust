@@ -20,6 +20,7 @@ use crate::endpoints::util::{
     reject_negative_durations, ApiJson, BucketEventsCsvRocket, BucketsExportRocket,
 };
 use crate::endpoints::{lock_ignoring_poison, HttpErrorJson, ServerState};
+use crate::hostname::hostname_string;
 
 #[get("/")]
 pub fn buckets_get(
@@ -77,13 +78,17 @@ pub fn bucket_new(
     // Reject client-supplied hostnames containing whitespace. Such hostnames come from
     // misconfigured clients and produce buckets that are awkward to address and query.
     //
-    // Two deliberate exemptions keep this from breaking working setups:
-    //  - The "!local" sentinel is resolved server-side below and is not validated here,
-    //    so a machine whose own hostname contains a space is unaffected.
+    // Three deliberate exemptions keep this from breaking working setups:
+    //  - The "!local" sentinel is resolved server-side below and is not validated here.
+    //  - This computer's own name may contain a space (macOS allows it). The desktop
+    //    watchers send that name instead of "!local", and would record nothing.
     //  - Buckets that already exist are not validated, so watchers that idempotently
     //    re-create a pre-existing bucket on startup keep getting the established
     //    "already exists" response instead of a new hard error.
-    if bucket.hostname != "!local" && bucket.hostname.contains(char::is_whitespace) {
+    if bucket.hostname != "!local"
+        && bucket.hostname.contains(char::is_whitespace)
+        && bucket.hostname != hostname_string()
+    {
         // Distinguish "bucket genuinely absent" from "datastore unavailable":
         // only the former should trigger the whitespace rejection (400). An
         // InternalError means the datastore worker is down and must become 500,

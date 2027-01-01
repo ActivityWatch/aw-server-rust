@@ -154,6 +154,41 @@ impl ServerState {
         self.reader.as_ref().unwrap_or(&self.datastore)
     }
 
+    /// Open a read-only WAL handle on `db_path` and attach it as the query
+    /// reader, registering it with `query_cache` so uncommitted writes trigger
+    /// a flush before overlapping reads (#805, #808).
+    ///
+    /// Waits for the writer worker to finish opening (migrations and WAL setup)
+    /// first. Returns `true` if the reader was attached; on failure logs a
+    /// warning and leaves `self.reader` as `None` (falling back to the writer).
+    pub fn attach_reader(&mut self, db_path: &str) -> bool {
+        if !self.datastore.wait_until_open() {
+            warn!("Could not confirm writer datastore opened; keeping queries on the writer");
+            return false;
+        }
+        // Register before flushing so any concurrent write arriving during or
+        // after the flush is recorded in `pending_flush`.
+        self.query_cache.register_reader();
+        if let Err(e) = self.datastore.force_commit() {
+            warn!(
+                "Could not flush writer datastore before attaching reader, using the writer: {e:?}"
+            );
+            self.query_cache.unregister_reader();
+            return false;
+        }
+        match Datastore::open_reader(db_path.to_string()) {
+            Ok(reader) => {
+                self.reader = Some(reader);
+                true
+            }
+            Err(e) => {
+                warn!("Could not open a read-only datastore for queries, using the writer: {e:?}");
+                self.query_cache.unregister_reader();
+                false
+            }
+        }
+    }
+
     /// Call after anything that creates, deletes, renames or imports buckets:
     /// drops cached query results (the bucket list changed what queries
     /// resolve to). The reader's bucket cache is refreshed lazily on the next
@@ -415,5 +450,146 @@ mod tests {
             status == rocket::http::Status::Ok,
             "has_index() must agree with what / serves"
         );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn attach_reader_opens_wal_reader_and_registers_query_cache() {
+        use super::{query_cache::event_range, AssetResolver, ServerState};
+        use aw_datastore::Datastore;
+        use aw_models::{Bucket, BucketMetadata, Event};
+        use chrono::{Duration, Utc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let writer = Datastore::new(db_path.clone(), false);
+        let mut state = ServerState::new(writer, AssetResolver::new(None), "test-device".into());
+
+        assert!(state.attach_reader(&db_path));
+        assert!(state.reader.is_some());
+
+        let bucket = Bucket {
+            bid: None,
+            id: "aw-watcher-android".into(),
+            _type: "currentwindow".into(),
+            client: "aw-android".into(),
+            hostname: "phone".into(),
+            created: Some(Utc::now()),
+            data: serde_json::Map::new(),
+            metadata: BucketMetadata::default(),
+            events: None,
+            last_updated: None,
+        };
+        state.datastore.create_bucket(&bucket).unwrap();
+        let event = Event {
+            id: None,
+            timestamp: Utc::now() - Duration::minutes(30),
+            duration: Duration::seconds(42),
+            data: serde_json::Map::new(),
+        };
+        let range = event_range(&event);
+        let merged = state.datastore.heartbeat(&bucket.id, event, 5.0).unwrap();
+        state
+            .query_cache
+            .invalidate(vec![event_range(&merged), range]);
+
+        // register_reader() must have run so uncommitted writes mark pending_flush.
+        let pending = state.query_cache.pending_overlapping(&[range]);
+        assert!(pending.is_some());
+
+        state.datastore.force_commit().unwrap();
+        state.query_cache.clear_pending_through(pending.unwrap());
+        assert!(state.query_cache.pending_overlapping(&[range]).is_none());
+
+        let events = state
+            .query_datastore()
+            .get_events(&bucket.id, None, None, None)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].duration, Duration::seconds(42));
+
+        state.reader.as_ref().unwrap().close();
+        state.datastore.close();
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn attach_reader_flushes_pre_startup_uncommitted_writes() {
+        use super::{query_cache::event_range, AssetResolver, ServerState};
+        use aw_datastore::Datastore;
+        use aw_models::{Bucket, BucketMetadata, Event};
+        use chrono::{Duration, Utc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let writer = Datastore::new(db_path.clone(), false);
+        let mut state = ServerState::new(writer, AssetResolver::new(None), "test-device".into());
+
+        let bucket = Bucket {
+            bid: None,
+            id: "aw-watcher-android".into(),
+            _type: "currentwindow".into(),
+            client: "aw-android".into(),
+            hostname: "phone".into(),
+            created: Some(Utc::now()),
+            data: serde_json::Map::new(),
+            metadata: BucketMetadata::default(),
+            events: None,
+            last_updated: None,
+        };
+        state.datastore.create_bucket(&bucket).unwrap();
+        let event = Event {
+            id: None,
+            timestamp: Utc::now() - Duration::minutes(30),
+            duration: Duration::seconds(17),
+            data: serde_json::Map::new(),
+        };
+        let range = event_range(&event);
+        let merged = state.datastore.heartbeat(&bucket.id, event, 5.0).unwrap();
+        // Before attach_reader(), has_reader is false so this invalidation does not populate pending_flush.
+        state
+            .query_cache
+            .invalidate(vec![event_range(&merged), range]);
+        assert!(state.query_cache.pending_generation().is_none());
+
+        assert!(state.attach_reader(&db_path));
+
+        // Pre-startup uncommitted heartbeat must be immediately visible through the reader without another flush.
+        let events = state
+            .query_datastore()
+            .get_events(&bucket.id, None, None, None)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].duration, Duration::seconds(17));
+
+        state.reader.as_ref().unwrap().close();
+        state.datastore.close();
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn attach_reader_returns_false_for_missing_path() {
+        use super::{query_cache::event_range, AssetResolver, ServerState};
+        use aw_datastore::Datastore;
+        use aw_models::Event;
+        use chrono::{Duration, Utc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.db");
+        let writer = Datastore::new_in_memory(false);
+        let mut state = ServerState::new(writer, AssetResolver::new(None), "test-device".into());
+
+        assert!(!state.attach_reader(missing.to_str().unwrap()));
+        assert!(state.reader.is_none());
+        let event = Event {
+            id: None,
+            timestamp: Utc::now() - Duration::minutes(30),
+            duration: Duration::seconds(5),
+            data: serde_json::Map::new(),
+        };
+        state.query_cache.invalidate(vec![event_range(&event)]);
+        assert!(state.query_cache.pending_generation().is_none());
+
+        state.datastore.close();
     }
 }

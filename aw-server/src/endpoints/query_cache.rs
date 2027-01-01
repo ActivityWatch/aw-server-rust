@@ -233,6 +233,16 @@ impl QueryCache {
         self.inner.lock().unwrap().has_reader = true;
     }
 
+    /// Clear reader registration and any buffered pending-flush state when
+    /// attaching a reader fails and queries fall back to the writer.
+    pub fn unregister_reader(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.has_reader = false;
+        inner.pending_flush.clear();
+        inner.pending_flush_overflow = false;
+        inner.pending_flush_overflow_gen = 0;
+    }
+
     /// Return the cached result, serialized. It is shared, not copied.
     pub fn get(&self, key: &CacheKey) -> Option<Arc<str>> {
         let mut inner = self.inner.lock().unwrap();

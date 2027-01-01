@@ -162,8 +162,10 @@ fn mark_expr_last_uses(expr: &mut Expr, live: &mut HashSet<String>) {
             }
         }
         Expr_::Dict(map) => {
-            // HashMap iteration order is unspecified, so never move a variable
-            // that is also referenced by any sibling entry in the same dict.
+            // HashMap iteration order is unspecified, so an entry may move a
+            // variable that a sibling also reads only if it is evaluated after
+            // that sibling. The interpreter evaluates plain `MoveVar` entries
+            // last for this: one plain entry per variable can take it.
             if map.values().any(contains_assignment) {
                 for val in map.values() {
                     collect_reads(val, live);
@@ -184,7 +186,17 @@ fn mark_expr_last_uses(expr: &mut Expr, live: &mut HashSet<String>) {
             // all entries: take those names out, mark the entry, put them back.
             let live_after = live.clone();
             live.extend(counts.keys().cloned());
+            let mut taken: HashSet<String> = HashSet::new();
             for (val, reads) in per_entry {
+                if let Expr_::Var(name) = &mut val.node {
+                    if name != "TIMEINTERVAL"
+                        && !live_after.contains(name)
+                        && taken.insert(name.clone())
+                    {
+                        val.node = Expr_::MoveVar(std::mem::take(name));
+                    }
+                    continue;
+                }
                 let sole_reads: Vec<String> = reads
                     .into_iter()
                     .filter(|name| counts[name] == 1 && !live_after.contains(name))
@@ -508,7 +520,15 @@ fn interpret_expr(
         }
         Dict(d) => {
             let mut dict = HashMap::new();
-            for (key, val_uninterpreted) in d {
+            // Plain variables go last, moved ones after all others: see
+            // `mark_expr_last_uses`.
+            let mut entries: Vec<_> = d.into_iter().collect();
+            entries.sort_by_key(|(_, val)| match val.node {
+                Expr_::MoveVar(_) => 2,
+                Expr_::Var(_) => 1,
+                _ => 0,
+            });
+            for (key, val_uninterpreted) in entries {
                 let val = interpret_expr(env, ds, val_uninterpreted, deadline)?;
                 dict.insert(key, val);
             }
@@ -807,6 +827,36 @@ mod tests {
                 other => panic!("unexpected rhs: {other:?}"),
             },
             other => panic!("unexpected stmt: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_dict_moves_a_list_that_another_entry_also_reads() {
+        let ds = Datastore::new_in_memory(false);
+        let ti =
+            TimeInterval::new_from_string("2000-01-01T00:00:00Z/2000-01-02T00:00:00Z").unwrap();
+        // The entries of a dict have no order, so run it more than once.
+        for _ in 0..20 {
+            let code = r#"RETURN = {"events": e, "again": e, "sum": sum_durations(e),
+                "apps": merge_events_by_keys(e, ["app"])};"#;
+            let mut program = crate::parser::parse(crate::lexer::Lexer::new(code)).unwrap();
+            mark_last_uses(&mut program);
+            let mut env = init_env(&ti);
+            env.insert("e".into(), DataType::List(vec![app_event(4), app_event(6)]));
+            let original = first_app_ptr(&env["e"]);
+            for stmt in program.stmts {
+                interpret_expr(&mut env, &ds, stmt, None).unwrap();
+            }
+            let Some(DataType::Dict(result)) = env.remove("RETURN") else {
+                panic!("expected a dict");
+            };
+            let moved = ["events", "again"]
+                .iter()
+                .filter(|key| first_app_ptr(&result[**key]) == original)
+                .count();
+            assert_eq!(moved, 1, "one entry takes the list, the other copies it");
+            assert_eq!(result["events"], result["again"]);
+            assert_eq!(result["sum"], DataType::Number(10.0));
         }
     }
 

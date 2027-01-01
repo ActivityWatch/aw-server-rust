@@ -51,7 +51,12 @@ For more options, see `aw-sync --help`. Some notable options:
 - `--config`: Read the local server port and API key from a custom aw-server config file. Pass the same path to both aw-server and aw-sync when using aw-server's `--config` override.
 - `--buckets`: Specify which buckets to sync (comma-separated). By default, all buckets are synced.
   - Use `--buckets "bucket1,bucket2"` to sync specific buckets
+  - End an entry with `*` for all buckets that start with it: `--buckets "aw-watcher-window_*,aw-watcher-afk_*"`
   - Not specifying this option syncs all buckets by default
+- `--exclude-buckets`: Leave buckets out, on push and on pull: `aw-sync sync --exclude-buckets "aw-notify_*,aw-watcher-utilization_*"`
+  - Entries are written as for `--buckets`, and win over it
+  - Unlike `--buckets`, it does not change which folder layout `aw-sync sync` uses (see `--mode`)
+  - What was synced before stays in the sync folder and on the other devices
 - `--start-date`: Only sync events after this date (YYYY-MM-DD)
 - `--sync-db`: Specify a specific database file in the sync directory
 - `--mode`: Choose sync mode: "push", "pull", or "both" (default: "both")

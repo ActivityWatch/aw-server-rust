@@ -299,8 +299,8 @@ pub extern "C" fn Java_net_activitywatch_android_SyncInterface_syncPull(
                 .map_err(|e| format!("Failed to get hostname string: {}", e))?
                 .into();
 
-            let report =
-                pull(&hostname_str, &client).map_err(|e| format!("Sync pull failed: {}", e))?;
+            let report = pull(&hostname_str, &client, &[])
+                .map_err(|e| format!("Sync pull failed: {}", e))?;
             crate::report::persist_last_report_warn(&report);
             Ok(report.to_jni_json())
         })();
@@ -323,7 +323,7 @@ pub extern "C" fn Java_net_activitywatch_android_SyncInterface_syncPush(
                 .map_err(|e| format!("Failed to get hostname: {}", e))?
                 .into();
             let client = get_client(port)?;
-            let report = push_with_hostname(&client, &hostname_str)
+            let report = push_with_hostname(&client, &hostname_str, &[])
                 .map_err(|e| format!("Sync push failed: {}", e))?;
             crate::report::persist_last_report_warn(&report);
             Ok(report.to_jni_json())
@@ -352,11 +352,11 @@ pub extern "C" fn Java_net_activitywatch_android_SyncInterface_syncBoth(
             // (ActivityWatch/aw-server-rust#875, item 8): record it, push,
             // then report the pull error.
             let (mut report, pull_failure) =
-                crate::sync_wrapper::full_sync_pull_result(pull_all_partial(&client));
+                crate::sync_wrapper::full_sync_pull_result(pull_all_partial(&client, &[]));
 
             // Persist the pull result even if push fails, so the report on
             // disk reflects the work the pass actually did.
-            match push_with_hostname(&client, &hostname_str) {
+            match push_with_hostname(&client, &hostname_str, &[]) {
                 Ok(push_report) => report.merge(push_report),
                 Err(e) => {
                     report.record_push_failure(&e);

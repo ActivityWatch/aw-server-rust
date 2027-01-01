@@ -164,3 +164,66 @@ fn test_synced_from_is_a_reserved_id_token() {
         "the reserved token marks a bucket as synced; unmarked buckets still export"
     );
 }
+
+/// ActivityWatch/aw-server-rust#1057: leave out some buckets without listing all others.
+#[test]
+fn excluded_buckets_are_neither_pushed_nor_pulled() {
+    let local = datastore("exclude-local");
+    for id in [
+        "aw-notify_HOSTA",
+        "aw-notify",
+        "aw-watcher-window_HOSTA",
+        "aw-watcher-web-firefox",
+    ] {
+        local.create_bucket(&bucket(id, "HOSTA")).unwrap();
+    }
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let pushed = |buckets: Option<&[&str]>, exclude: &[&str]| {
+        let export = datastore("exclude-export");
+        let spec = SyncSpec {
+            buckets: buckets.map(names),
+            exclude_buckets: names(exclude),
+            ..SyncSpec::default()
+        };
+        sync_datastores(&local, &export, true, Some("device-A"), &spec).unwrap();
+        bucket_ids(&export)
+    };
+
+    // A prefix needs its `*`; without one it is a whole ID.
+    assert_eq!(
+        pushed(None, &["aw-notify_*"]),
+        [
+            "aw-notify",
+            "aw-watcher-web-firefox",
+            "aw-watcher-window_HOSTA"
+        ]
+    );
+    assert_eq!(
+        pushed(None, &["aw-notify"]),
+        [
+            "aw-notify_HOSTA",
+            "aw-watcher-web-firefox",
+            "aw-watcher-window_HOSTA"
+        ]
+    );
+    // `--buckets` takes prefixes too, and an exclusion wins over it.
+    assert_eq!(
+        pushed(Some(&["aw-watcher-*"]), &["aw-watcher-web-firefox"]),
+        ["aw-watcher-window_HOSTA"]
+    );
+    assert_eq!(pushed(Some(&["*"]), &[]).len(), 4);
+    assert_eq!(pushed(Some(&[]), &[]).len(), 4);
+    assert!(pushed(None, &["*"]).is_empty());
+
+    // A device that pulls can leave out what the other one has pushed.
+    let puller = datastore("exclude-puller");
+    let spec = SyncSpec {
+        exclude_buckets: names(&["aw-notify*", "aw-watcher-web-*"]),
+        ..SyncSpec::default()
+    };
+    sync_datastores(&local, &puller, false, None, &spec).unwrap();
+    assert_eq!(
+        bucket_ids(&puller),
+        ["aw-watcher-window_HOSTA-synced-from-hosta"]
+    );
+}

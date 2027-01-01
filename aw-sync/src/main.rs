@@ -87,9 +87,16 @@ enum Commands {
         start_date: Option<DateTime<Utc>>,
 
         /// Specify buckets to sync using a comma-separated list.
+        /// End an entry with `*` for all buckets that start with it.
         /// By default, all buckets are synced.
-        #[clap(long, value_parser=parse_list)]
+        #[clap(long, value_parser=parse_bucket_patterns)]
         buckets: Option<::std::vec::Vec<String>>,
+
+        /// Specify buckets to leave out using a comma-separated list, such as
+        /// "aw-notify_*,aw-watcher-utilization_*". Applies to push and pull, and
+        /// wins over --buckets. What was synced before stays where it is.
+        #[clap(long, value_parser=parse_bucket_patterns)]
+        exclude_buckets: Option<::std::vec::Vec<String>>,
 
         /// Mode to sync in. Can be "push", "pull", or "both".
         /// If not given, follows aw-sync's own config.toml: push-only unless
@@ -121,9 +128,16 @@ enum Commands {
         start_date: Option<DateTime<Utc>>,
 
         /// Specify buckets to sync using a comma-separated list.
+        /// End an entry with `*` for all buckets that start with it.
         /// By default, all buckets are synced.
-        #[clap(long, value_parser=parse_list)]
+        #[clap(long, value_parser=parse_bucket_patterns)]
         buckets: Option<::std::vec::Vec<String>>,
+
+        /// Specify buckets to leave out using a comma-separated list, such as
+        /// "aw-notify_*,aw-watcher-utilization_*". Applies to push and pull, and
+        /// wins over --buckets. What was synced before stays where it is.
+        #[clap(long, value_parser=parse_bucket_patterns)]
+        exclude_buckets: Option<::std::vec::Vec<String>>,
 
         /// Mode to sync in. Can be "push", "pull", or "both".
         /// Defaults to "both". Implies advanced sync mode (see below),
@@ -220,6 +234,19 @@ fn parse_list(arg: &str) -> Result<Vec<String>, clap::Error> {
         .collect())
 }
 
+/// `parse_list` for bucket IDs that may end with `*`. A `*` elsewhere would match
+/// nothing, and a bucket meant to be left out would be synced: refuse it.
+fn parse_bucket_patterns(arg: &str) -> Result<Vec<String>, String> {
+    let patterns = parse_list(arg).map_err(|e| e.to_string())?;
+    match patterns
+        .iter()
+        .find(|p| p.strip_suffix('*').unwrap_or(p).contains('*'))
+    {
+        Some(p) => Err(format!("\"{p}\": * is only allowed at the end")),
+        None => Ok(patterns),
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let opts: Opts = Opts::parse();
     let verbose = opts.verbose;
@@ -300,6 +327,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     match opts.command.unwrap_or(Commands::Daemon {
         start_date: None,
         buckets: None,
+        exclude_buckets: None,
         mode: None,
         sync_db: None,
     }) {
@@ -307,6 +335,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Commands::Daemon {
             start_date,
             buckets,
+            exclude_buckets,
             mode,
             sync_db,
         } => {
@@ -341,6 +370,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &client,
                 start_date,
                 effective_buckets,
+                exclude_buckets.unwrap_or_default(),
                 sync_db,
                 effective_mode,
             )?;
@@ -350,10 +380,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             host,
             start_date,
             buckets,
+            exclude_buckets,
             mode,
             sync_db,
         } => {
             let effective_buckets = buckets;
+
+            // Not one of the advanced options: those sync to another place in the
+            // sync folder, so leaving a bucket out would write all others again.
+            let exclude_buckets = exclude_buckets.unwrap_or_default();
 
             // If advanced options are provided, use advanced sync mode
             if start_date.is_some()
@@ -377,6 +412,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     path: sync_dir,
                     path_db: sync_db,
                     buckets: effective_buckets,
+                    exclude_buckets,
                     start: start_date,
                 };
 
@@ -399,7 +435,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                             .filter(|host| !host.is_empty())
                         {
                             info!("Pulling from host: {}", host);
-                            match sync_wrapper::pull(host, &client) {
+                            match sync_wrapper::pull(host, &client, &exclude_buckets) {
                                 Ok(one) => report.merge(one),
                                 Err(e) => {
                                     warn!("Pull from {} failed, continuing: {}", host, e);
@@ -411,7 +447,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                     None => {
                         info!("Pulling from all hosts");
-                        match sync_wrapper::pull_all_partial(&client) {
+                        match sync_wrapper::pull_all_partial(&client, &exclude_buckets) {
                             Ok((one, failure)) => {
                                 report.merge(one);
                                 if let Some(e) = failure {
@@ -431,7 +467,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 // persist what was pulled before propagating, so
                 // `aw-sync status` shows the pull, not just the push.
                 info!("Pushing local data");
-                match sync_wrapper::push(&client) {
+                match sync_wrapper::push(&client, &exclude_buckets) {
                     Ok(push_report) => report.merge(push_report),
                     Err(e) => {
                         report.record_push_failure(&e);
@@ -479,6 +515,7 @@ fn daemon(
     client: &AwClient,
     start_date: Option<DateTime<Utc>>,
     buckets: Option<Vec<String>>,
+    exclude_buckets: Vec<String>,
     sync_db: Option<PathBuf>,
     mode: sync::SyncMode,
 ) -> Result<(), Box<dyn Error>> {
@@ -503,6 +540,7 @@ fn daemon(
     let sync_spec = sync::SyncSpec {
         path: sync_dir,
         buckets,
+        exclude_buckets,
         path_db: sync_db,
         start: start_date,
     };
@@ -575,6 +613,32 @@ mod tests {
                 assert_eq!(bucket, Some(vec!["y".to_string(), "z".to_string()]))
             }
             _ => panic!("expected dedupe"),
+        }
+    }
+
+    #[test]
+    fn exclude_buckets_parses_and_refuses_a_star_in_the_middle() {
+        for command in ["sync", "daemon"] {
+            let parse = |flag, value| Opts::try_parse_from(["aw-sync", command, flag, value]);
+            match parse("--exclude-buckets", "aw-notify_*, x")
+                .unwrap()
+                .command
+            {
+                Some(Commands::Sync {
+                    exclude_buckets, ..
+                })
+                | Some(Commands::Daemon {
+                    exclude_buckets, ..
+                }) => assert_eq!(
+                    exclude_buckets,
+                    Some(vec!["aw-notify_*".to_string(), "x".to_string()])
+                ),
+                _ => panic!("expected {command}"),
+            }
+            for flag in ["--buckets", "--exclude-buckets"] {
+                assert!(parse(flag, "*").is_ok());
+                assert!(parse(flag, "a,*_host").is_err());
+            }
         }
     }
 }

@@ -33,7 +33,7 @@ To build only the server, use `cargo`. Without a built web UI in `aw-webui/dist`
 cargo build --release
 ```
 
-The server only listens on `127.0.0.1`, so a browser on another computer, or outside the container it runs in, can't reach it. For another computer use an SSH tunnel, see [remote servers](https://docs.activitywatch.net/en/latest/remote-server.html); for a container see [Docker](#docker) below.
+By default the server only listens on `127.0.0.1`, so a browser on another computer, or outside the container it runs in, can't reach it. For another computer use an SSH tunnel, see [remote servers](https://docs.activitywatch.net/en/latest/remote-server.html); for a container see [Docker](#docker) below.
 
 If you want to use the server with a development version of `aw-qt` you'll want to copy this binary into your `venv`:
 

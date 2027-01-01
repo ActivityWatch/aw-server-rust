@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use rocket::fs::FileServer;
+use rocket::http::uri::Origin;
 use rocket::http::{ContentType, Status};
 use rocket::request::Request;
 use rocket::serde::json::Json;
@@ -336,11 +337,19 @@ pub fn build_rocket(server_state: ServerState, config: AWConfig) -> rocket::Rock
 
     // for each custom static directory, mount it at the given name
     for (name, dir) in custom_static {
-        info!(
-            "Serving /pages/{} custom static directory from {}",
-            name, dir
-        );
-        rocket = rocket.mount(&format!("/pages/{name}"), FileServer::from(dir));
+        let base = format!("/pages/{name}");
+        // Rocket panics on both, and a page that can't be shown must not
+        // keep the server from recording.
+        if !Path::new(&dir).is_dir() {
+            error!("Not serving {base}: the custom_static folder {dir} doesn't exist");
+            continue;
+        }
+        if Origin::parse(&base).is_err() {
+            error!("Not serving {base}: the custom_static name can't be used in an address");
+            continue;
+        }
+        info!("Serving {base} custom static directory from {dir}");
+        rocket = rocket.mount(base, FileServer::from(dir));
     }
     rocket
 }

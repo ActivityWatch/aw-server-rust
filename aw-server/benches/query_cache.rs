@@ -76,8 +76,7 @@ fn bench_query_cache(c: &mut Criterion) {
         b.iter(|| aw_query::query(code, &interval, &datastore).unwrap())
     });
     group.bench_function("cache_hit", |b| b.iter(|| cache.get(&key)));
-    // Miss path: evaluate, serialize once (the same string is stored and
-    // returned), and store.
+    // Miss path: evaluate, serialize once for the response, and compress/store.
     group.bench_function("miss_evaluate_and_store", |b| {
         b.iter(|| {
             let result = aw_query::query(code, &interval, &datastore).unwrap();

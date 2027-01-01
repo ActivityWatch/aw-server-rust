@@ -51,6 +51,7 @@ aw-models = { path = "../aw-models" }
 aw-transform = { path = "../aw-transform" }
 aw-query = { path = "../aw-query" }
 sha2 = "0.11"
+zstd = "0.14"
 # Same version as aw-datastore; dirs.rs reads databases for content-based selection.
 rusqlite = "0.37"
 

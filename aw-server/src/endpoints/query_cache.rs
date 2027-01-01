@@ -88,7 +88,7 @@ pub fn coalesce(mut ranges: Vec<TimeRange>, max_ranges: usize) -> Vec<TimeRange>
 /// identity uses the full text — hashed to a 32-byte SHA-256. The hash is
 /// collision-resistant, so equality on it stands in for equality on the text
 /// while the key never owns the ~38 KB query the webui sends (3,417 daily
-/// entries of owned text would blow the 128 MB budget before a single
+/// entries of owned text would blow the cache budget before a single
 /// All-time load completes).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct CacheKey {
@@ -118,9 +118,9 @@ impl CacheKey {
 
     /// Fixed overhead of the key (identity + timestamps). The query text is
     /// not charged: the same ~38 KB webui query repeats for every day in long
-    /// views and would exhaust the 128 MB budget before a single All-time
-    /// load completes. This matches `aw_server/query_cache.py`, which counts
-    /// only `len(json.dumps(result))`.
+    /// views and would exhaust the budget before a single All-time load
+    /// completes. Account compressed payload bytes plus this fixed key
+    /// footprint; HashMap/Entry/allocator overhead is bounded by max_entries.
     fn weight(&self) -> usize {
         std::mem::size_of::<[u8; 32]>() + 2 * std::mem::size_of::<DateTime<Utc>>()
     }
@@ -128,9 +128,10 @@ impl CacheKey {
 
 struct Entry {
     period: TimeRange,
-    /// The result, already serialized to JSON: it is produced once and reused
-    /// for both the size accounting and the response body.
-    body: Arc<str>,
+    /// Only compressed JSON stays resident. Expanded JSON belongs to the
+    /// current response, never to the cache.
+    body: Arc<[u8]>,
+    decoded_len: usize,
     size: usize,
     last_used: u64,
 }
@@ -193,7 +194,7 @@ impl Default for QueryCache {
 
 impl QueryCache {
     pub fn new() -> Self {
-        Self::with_limits(10_000, 128 * 1024 * 1024, Duration::minutes(10), 10_000)
+        Self::with_limits(10_000, 32 * 1024 * 1024, Duration::minutes(10), 10_000)
     }
 
     pub fn with_limits(
@@ -233,18 +234,28 @@ impl QueryCache {
         self.inner.lock().unwrap().has_reader = true;
     }
 
-    /// Return the cached result, serialized. It is shared, not copied.
+    /// Expand a cached result for this response, outside the cache lock.
     pub fn get(&self, key: &CacheKey) -> Option<Arc<str>> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.clock += 1;
-        let clock = inner.clock;
-        let body = match inner.entries.get_mut(key) {
-            Some(entry) => {
+        let compressed = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.clock += 1;
+            let clock = inner.clock;
+            inner.entries.get_mut(key).map(|entry| {
                 entry.last_used = clock;
-                Some(Arc::clone(&entry.body))
-            }
-            None => None,
+                (Arc::clone(&entry.body), entry.decoded_len)
+            })
         };
+        let body = compressed.and_then(|(bytes, decoded_len)| {
+            // The bound comes from our own serialization, not a frame header.
+            let decoded = zstd::bulk::decompress(&bytes, decoded_len)
+                .map_err(|error| log::warn!("Query cache decompression failed: {error}"))
+                .ok()?;
+            String::from_utf8(decoded)
+                .map(Arc::<str>::from)
+                .map_err(|error| log::warn!("Query cache JSON is not UTF-8: {error}"))
+                .ok()
+        });
+        let mut inner = self.inner.lock().unwrap();
         if body.is_some() {
             inner.hits += 1;
         } else {
@@ -262,7 +273,16 @@ impl QueryCache {
         serialized: Arc<str>,
         started_generation: u64,
     ) -> bool {
-        let size = serialized.len().saturating_add(key.weight());
+        // Compression can be slow for a large result. Do it without holding
+        // the mutex; the generation check below still catches racing writes.
+        let compressed = match zstd::bulk::compress(serialized.as_bytes(), 1) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log::warn!("Query cache compression failed: {error}");
+                return false;
+            }
+        };
+        let size = compressed.len().saturating_add(key.weight());
         if size > self.max_bytes {
             return false;
         }
@@ -293,7 +313,8 @@ impl QueryCache {
             key,
             Entry {
                 period,
-                body: serialized,
+                body: Arc::from(compressed),
+                decoded_len: serialized.len(),
                 size,
                 last_used: clock,
             },
@@ -472,6 +493,45 @@ mod tests {
     }
 
     #[test]
+    fn compressed_daily_results_fit_a_smaller_budget_and_roundtrip() {
+        // Daily query_bucket responses repeat event field names and data. A
+        // 32 KiB cache must retain all 150 days, not evict each expanded result.
+        let cache = QueryCache::with_limits(1000, 32 * 1024, Duration::minutes(10), 100);
+        let body: Arc<str> = Arc::from(
+            serde_json::to_string(&vec![
+                serde_json::json!({
+                    "timestamp": "2026-09-01T10:00:00Z", "duration": 10.0,
+                    "data": {"app": "browser", "title": "Ångström 日本語 🦀"}
+                });
+                100
+            ])
+            .unwrap(),
+        );
+        let base = dt(1, 0, 0);
+        let mut keys = Vec::new();
+        for day in 0..150 {
+            let start = base + Duration::days(day);
+            let period = (start, start + Duration::days(1));
+            let key = CacheKey::new("RETURN = query_bucket(\"bench\");", period);
+            assert!(cache.put(key.clone(), period, body.clone(), cache.generation()));
+            keys.push(key);
+        }
+        assert_eq!(cache.stats().entries, 150);
+        assert!(cache.stats().bytes <= 32 * 1024);
+        for _ in 0..3 {
+            for key in &keys {
+                assert_eq!(cache.get(key).as_deref(), Some(body.as_ref()));
+            }
+        }
+        assert_eq!(cache.stats().hits, 450);
+    }
+
+    #[test]
+    fn default_cache_budget_is_32_mib() {
+        assert_eq!(QueryCache::new().max_bytes, 32 * 1024 * 1024);
+    }
+
+    #[test]
     fn overlapping_write_invalidates_entry() {
         let cache = QueryCache::new();
         let key = CacheKey::new("RETURN = 1;", period(1));
@@ -535,12 +595,12 @@ mod tests {
 
     #[test]
     fn byte_limit_is_enforced_by_result_size_not_query_text() {
-        // Room for entries of a couple of bytes plus the ~32-byte key timestamp overhead.
-        let cache = QueryCache::with_limits(100, 64, Duration::minutes(10), 100);
+        // Room for a compressed frame plus the fixed key footprint.
+        let cache = QueryCache::with_limits(100, 128, Duration::minutes(10), 100);
         let gen = cache.generation();
         cache.put(CacheKey::new("a", period(1)), period(1), result(1.0), gen);
         cache.put(CacheKey::new("b", period(1)), period(1), result(2.0), gen);
-        assert!(cache.stats().bytes <= 64);
+        assert!(cache.stats().bytes <= 128);
 
         // A large query text does NOT count against the budget; only result size does.
         // This is the fix for the All-time view getting 0% cache hits: the 38 KB webui
@@ -548,8 +608,16 @@ mod tests {
         let large_query = CacheKey::new(&"x".repeat(4096), period(3));
         assert!(cache.put(large_query, period(3), result(1.0), gen));
 
-        // But a large *result* that exceeds max_bytes on its own is still rejected.
-        let large_result: Arc<str> = Arc::from("x".repeat(65).as_str());
+        // An entry whose compressed payload exceeds the budget is rejected.
+        let large_result: Arc<str> = serde_json::to_string(&(0..256).collect::<Vec<_>>())
+            .unwrap()
+            .into();
+        assert!(
+            zstd::bulk::compress(large_result.as_bytes(), 1)
+                .unwrap()
+                .len()
+                > 128
+        );
         let big = CacheKey::new("q", period(4));
         assert!(!cache.put(big, period(4), large_result, gen));
     }
@@ -558,7 +626,7 @@ mod tests {
     fn all_time_view_fits_budget_with_large_query_text() {
         // Regression for #784: 3,417 daily entries × 38 KB query > 128 MB key budget → 0% hits.
         // After the fix, key weight charges only timestamps (~32 B), so 3,417 small results fit.
-        let cache = QueryCache::new(); // 128 MB budget
+        let cache = QueryCache::new(); // 32 MiB compressed budget
         let base = dt(1, 0, 0);
         let query = "x".repeat(38 * 1024); // ~38 KB webui fullDesktopQuery
         let gen = cache.generation();
@@ -574,7 +642,7 @@ mod tests {
         }
         assert_eq!(
             stored, 3417,
-            "All 3,417 daily entries must fit the 128 MB budget"
+            "All 3,417 daily entries must fit the 32 MiB compressed budget"
         );
         assert_eq!(cache.stats().entries, 3417);
     }
@@ -583,7 +651,7 @@ mod tests {
     fn key_footprint_is_fixed_size_and_accounted() {
         // The key must never own the query text: a 1 MB query's stored
         // footprint equals a tiny query's (32-byte identity + 2 timestamps),
-        // and put() accounts for exactly the result body plus that footprint.
+        // and put() accounts for the compressed body plus that footprint.
         let tiny = CacheKey::new("a", period(1));
         let huge = CacheKey::new(&"x".repeat(1024 * 1024), period(1));
         assert_eq!(tiny.weight(), huge.weight());
@@ -599,7 +667,7 @@ mod tests {
         );
         assert_eq!(
             stats.bytes,
-            body.len() + tiny.weight(),
+            zstd::bulk::compress(body.as_bytes(), 1).unwrap().len() + tiny.weight(),
             "accounted bytes must track the stored key footprint"
         );
     }

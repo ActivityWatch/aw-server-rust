@@ -22,11 +22,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    // Rebuild if the webui directory changes
+    // Rebuild if the webui directory changes, also the default one: otherwise a
+    // server first built without the webui stays without it after it was built.
     println!("cargo:rerun-if-env-changed=AW_WEBUI_DIR");
-    if let Ok(dir) = webui_var {
-        println!("cargo:rerun-if-changed={dir}");
-    }
+    println!("cargo:rerun-if-changed={}", path.display());
 
     embed_windows_version_resource("aw-server", "ActivityWatch server");
 

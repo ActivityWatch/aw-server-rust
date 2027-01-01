@@ -439,6 +439,7 @@ async fn main() -> Result<(), rocket::Error> {
     // set host if overridden
     if let Some(host) = opts.host {
         config.address = host;
+        config.check_address();
     }
 
     // set port if overridden

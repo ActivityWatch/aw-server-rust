@@ -38,11 +38,11 @@
 //! of the problem — app names, window titles, tab URLs, AFK data — without any
 //! client change.
 //!
-//! Origins the *user* allowed explicitly via `cors_regex` in `config.toml`
-//! are exempt: an explicit allowlist entry is a deliberate opt-in, unlike the
-//! built-in wildcard. (The exact `cors` list cannot express an extension
-//! origin — rocket_cors rejects `moz-extension://` there as an opaque origin —
-//! so `cors_regex` is the only opt-in path for these.)
+//! Origins the *user* allowed explicitly in `config.toml` are exempt: an
+//! explicit allowlist entry is a deliberate opt-in, unlike the built-in
+//! wildcard. (An extension listed in `cors` arrives here in `cors_regex`:
+//! [`crate::endpoints::cors::check_origins`] moves it, because rocket_cors
+//! rejects extension origins in the exact list.)
 //!
 //! # Enforcement
 //!
@@ -97,8 +97,7 @@ const CORS_HEADERS: &[&str] = &[
 
 pub struct ExtensionCorsScope {
     /// Regexes from `[server] cors_regex`, matched unanchored like rocket_cors.
-    /// The exact `cors` list is not consulted: rocket_cors cannot hold an
-    /// extension origin there, so it can never allow one.
+    /// Extensions the user listed in `cors` are in here too, see `check_origins`.
     user_regex_origins: Option<RegexSet>,
 }
 
@@ -735,6 +734,36 @@ mod tests {
             ))
             .dispatch();
         assert_eq!(res.status(), Status::Forbidden);
+    }
+
+    /// An extension listed in `cors` used to stop the server from starting. It gets
+    /// the same access as one in `cors_regex`, and no other extension does.
+    #[test]
+    fn test_extension_in_cors_is_allowed() {
+        let state = endpoints::ServerState::new(
+            aw_datastore::Datastore::new_in_memory(false),
+            endpoints::AssetResolver::new(None),
+            "test_id".to_string(),
+        );
+        let aw_config = AWConfig {
+            port: 5600,
+            cors: vec![CHROME_EXT_ORIGIN.to_string()],
+            ..Default::default()
+        };
+        let client =
+            Client::tracked(endpoints::build_rocket(state, aw_config)).expect("valid instance");
+        for (origin, status) in [
+            (CHROME_EXT_ORIGIN.to_string(), Status::Ok),
+            (format!("{CHROME_EXT_ORIGIN}x"), Status::Forbidden),
+            (EXT_ORIGIN.to_string(), Status::Forbidden),
+        ] {
+            let res = client
+                .get("/api/0/export")
+                .header(Header::new("Host", "localhost:5600"))
+                .header(Header::new("Origin", origin))
+                .dispatch();
+            assert_eq!(res.status(), status);
+        }
     }
 
     /// A preflight that hides its real method must not pass.

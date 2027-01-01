@@ -143,6 +143,23 @@ impl Default for AWConfig {
 }
 
 impl AWConfig {
+    /// Makes `address` something the server can listen on, so that a hostname there
+    /// doesn't stop it from starting. `localhost` means 127.0.0.1. Any other name
+    /// also becomes 127.0.0.1, with an error in the log: that never opens the server
+    /// to more of the network than was asked for.
+    pub fn check_address(&mut self) {
+        if self.address.parse::<std::net::IpAddr>().is_ok() {
+            return;
+        }
+        if !self.address.eq_ignore_ascii_case("localhost") {
+            error!(
+                "Can't listen on address {:?}: not an IP address. Listening on 127.0.0.1, which only this computer can reach. For every network of this computer use \"0.0.0.0\".",
+                self.address
+            );
+        }
+        self.address = default_address();
+    }
+
     pub fn to_rocket_config(&self) -> rocket::Config {
         let mut config;
         if self.testing {
@@ -259,7 +276,8 @@ pub fn create_config(profile: &str, config_override: Option<&Path>) -> AWConfig 
     rfile
         .read_to_string(&mut content)
         .expect("Failed to read config as a string");
-    let aw_config: AWConfig = toml::from_str(&content).expect("Failed to parse config file");
+    let mut aw_config: AWConfig = toml::from_str(&content).expect("Failed to parse config file");
+    aw_config.check_address();
 
     aw_config
 }
@@ -353,6 +371,30 @@ mod tests {
 
         assert_eq!(config.address, "0.0.0.0");
         assert_eq!(config.port, 5611);
+    }
+
+    /// A hostname as `address` used to stop the server from starting.
+    #[test]
+    fn create_config_replaces_an_address_that_is_no_ip() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        for (written, used) in [
+            ("localhost", "127.0.0.1"),
+            ("LocalHost", "127.0.0.1"),
+            ("my-nas", "127.0.0.1"),
+            ("", "127.0.0.1"),
+            ("::1", "::1"),
+            ("192.168.1.10", "192.168.1.10"),
+        ] {
+            let paths = TestConfigPath::new("address");
+            fs::create_dir_all(paths.config_path.parent().unwrap()).unwrap();
+            fs::write(&paths.config_path, format!("address = {written:?}\n")).unwrap();
+
+            let config = create_config("default", Some(paths.config_path.as_path()));
+
+            assert_eq!(config.address, used, "address = {written:?}");
+            // Panics if the address can't be listened on.
+            config.to_rocket_config();
+        }
     }
 
     #[test]

@@ -254,11 +254,15 @@ fn get_file(file: PathBuf, state: &State<ServerState>) -> Option<(ContentType, V
     Some((content_type, asset))
 }
 
-pub fn build_rocket(server_state: ServerState, config: AWConfig) -> rocket::Rocket<rocket::Build> {
+pub fn build_rocket(
+    server_state: ServerState,
+    mut config: AWConfig,
+) -> rocket::Rocket<rocket::Build> {
     info!(
         "Starting aw-server-rust at {}:{}",
         config.address, config.port
     );
+    cors::check_origins(&mut config);
     let cors = cors::cors(&config);
     let extension_cors = extension_cors::ExtensionCorsScope::new(&config);
     let hostcheck = hostcheck::HostCheck::new(&config);

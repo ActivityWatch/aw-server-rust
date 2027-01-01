@@ -94,7 +94,7 @@ The server reads its configuration from `~/.config/activitywatch/aw-server-rust/
 Available options:
 
 ```toml
-# Address to listen on
+# IP address to listen on ("0.0.0.0" for every network of this computer)
 #address = "127.0.0.1"
 
 # Port to listen on (default: 5600, testing: 5666)

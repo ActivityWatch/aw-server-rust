@@ -21,6 +21,8 @@ pub fn cors(config: &AWConfig) -> rocket_cors::Cors {
         // aw-watcher-web needs by the ExtensionCorsScope fairing — see
         // endpoints/extension_cors.rs.
         "moz-extension://.*".to_string(),
+        // Safari's extension origins are random too.
+        "safari-web-extension://.*".to_string(),
     ];
     allowed_regex_origins.extend(config.cors_regex.clone());
     if config.testing {

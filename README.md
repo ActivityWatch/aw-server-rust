@@ -119,14 +119,17 @@ By default, the server allows requests from:
 - The server's own origin (`http://127.0.0.1:<port>`, `http://localhost:<port>`)
 - The official Chrome extension (`chrome-extension://nglaklhklhcoonedhgnpgddginnjdadi`)
 - All Firefox extensions (`moz-extension://.*`)
+- All Safari extensions (`safari-web-extension://.*`)
 
 Extension origins are scoped to the endpoints `aw-watcher-web` uses (info,
 its own bucket, heartbeats). The official Chrome extension may additionally
 call `POST /api/0/query` for its popup's time-per-website view; this does not
-grant access to other endpoints such as export, import or settings.
+grant access to other endpoints such as export, import or settings. Once Safari has
+given an extension access to the server's address, its `GET` requests carry no
+`Origin`, so those are not scoped.
 
-Firefox extension origins are random per install, so the server cannot identify
-the official Firefox extension by a fixed origin. Its popup's time-per-website
+Firefox and Safari extension origins are random, so the server cannot identify
+the official extension by a fixed origin. In Firefox, its popup's time-per-website
 view still requires an explicit `cors_regex` entry for that installation's
 origin. This is unchanged by the Chrome popup fix. An explicit `cors_regex`
 entry exempts the matched origin from endpoint scoping, including for exports

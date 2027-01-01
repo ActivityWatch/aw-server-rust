@@ -1588,9 +1588,10 @@ impl DatastoreInstance {
         conn: &Connection,
         bucket: &mut Bucket,
     ) -> Result<(), DatastoreError> {
-        let mut stmt = match conn
-            .prepare_cached("SELECT min(starttime), max(endtime) FROM events WHERE bucketrow = ?1")
-        {
+        let sql = "SELECT
+            (SELECT min(starttime) FROM events WHERE bucketrow = ?1),
+            (SELECT max(endtime) FROM events WHERE bucketrow = ?1)";
+        let mut stmt = match conn.prepare_cached(sql) {
             Ok(stmt) => stmt,
             Err(err) => {
                 return Err(DatastoreError::InternalError(format!(
@@ -3218,6 +3219,50 @@ mod interval_bound_tests {
         let found = ds.get_events(&conn, "b", s, e, None).unwrap();
         conn.execute_batch("COMMIT").unwrap();
         assert_eq!(found.len(), 1, "long event restored by rollback was hidden");
+    }
+
+    #[test]
+    fn delete_events_refreshes_bucket_bounds() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ds = DatastoreInstance::new(&conn, true).unwrap();
+        ds.create_bucket(&conn, make_bucket("a")).unwrap();
+        ds.create_bucket(&conn, make_bucket("b")).unwrap();
+
+        let t = |s: i64| DateTime::from_timestamp(s, 0).unwrap();
+        let inserted_a = ds
+            .insert_events(
+                &conn,
+                "a",
+                vec![ev0(100, 10), ev0(200, 10), ev0(300, 150), ev0(400, 10)],
+            )
+            .unwrap();
+        let id_for = |start: i64| -> i64 {
+            inserted_a
+                .iter()
+                .find(|e| e.timestamp.timestamp() == start)
+                .unwrap()
+                .id
+                .unwrap()
+        };
+        ds.insert_events(&conn, "b", vec![ev0(50, 5), ev0(500, 5)])
+            .unwrap();
+
+        for (deleted, start, end) in [
+            (200, Some(t(100)), Some(t(450))),
+            (100, Some(t(300)), Some(t(450))),
+            (300, Some(t(400)), Some(t(410))),
+            (400, None, None),
+        ] {
+            ds.delete_events_by_id(&conn, "a", vec![id_for(deleted)])
+                .unwrap();
+            let a = ds.get_bucket("a").unwrap();
+            assert_eq!(a.metadata.start, start, "start after deleting {deleted}");
+            assert_eq!(a.metadata.end, end, "end after deleting {deleted}");
+        }
+
+        let b = ds.get_bucket("b").unwrap();
+        assert_eq!(b.metadata.start, Some(t(50)));
+        assert_eq!(b.metadata.end, Some(t(505)));
     }
 
     #[test]

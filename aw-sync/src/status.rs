@@ -3,7 +3,7 @@
 //! Read-only: never creates staging databases. 3-level peers are the
 //! `RemoteDb` list `pull_all` uses; classification of leftovers sits on top.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::io::{self, Write};
 
@@ -11,6 +11,7 @@ use aw_client_rust::blocking::AwClient;
 use aw_models::Bucket;
 use chrono::{DateTime, Duration, Utc};
 
+use crate::staging::damaged_copies;
 use crate::sync::{is_synced_bucket, sanitize_hostname};
 use crate::util::{
     inspect_sync_db, scan_sync_dir, DbInspect, SyncDirEntry, SyncEntryKind, SyncLayout,
@@ -184,7 +185,7 @@ pub fn collect_status(
         }
     }
 
-    let warnings = collect_warnings(
+    let mut warnings = collect_warnings(
         &inspected,
         local_newest.as_ref(),
         &imported_origins,
@@ -192,6 +193,9 @@ pub fn collect_status(
         &config_label,
         device_id.as_deref(),
     );
+    if let Some(id) = &device_id {
+        warnings.extend(own_damage_warnings(&inspected, id));
+    }
     out.push('\n');
     if warnings.is_empty() && pass_warnings > 0 {
         // A bare "none" under a pass that warned reads as all clear.
@@ -229,6 +233,55 @@ fn format_inspect(info: &DbInspect, imported_origins: &HashSet<String>) -> Strin
         ));
     }
     s
+}
+
+/// This device's own file is damaged, or was: nothing else tells the user why
+/// the other devices don't get anything new, or what the extra file is.
+fn own_damage_warnings(
+    inspected: &[(SyncDirEntry, Option<Result<DbInspect, String>>)],
+    own_device_id: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut own_dirs = BTreeSet::new();
+    for (entry, peek) in inspected {
+        if entry.device_id.as_deref() != Some(own_device_id) {
+            continue;
+        }
+        let Some(db) = &entry.db_path else {
+            own_dirs.insert(entry.path.as_path());
+            continue;
+        };
+        own_dirs.extend(db.parent());
+        let damage = match (peek, db.to_str()) {
+            (Some(Err(_)), Some(path)) => aw_datastore::find_damage(path, true).ok().flatten(),
+            _ => None,
+        };
+        if let Some(damage) = damage {
+            // The check here reads the whole file; a push only reads the schema
+            // before it writes, so damage deep in pages the push never touches
+            // does not fail it and no pass moves the file aside. Say what the
+            // user can do instead of promising a repair that may never come.
+            warnings.push(format!(
+                "this device's own sync file {} is damaged ({damage}). A pass that fails to \
+                 write it moves it aside and starts a new one; to repair it now, stop aw-sync \
+                 and delete the file, and the next push writes a new one from the local \
+                 database",
+                db.display()
+            ));
+        }
+    }
+    for copy in own_dirs.into_iter().flat_map(damaged_copies) {
+        if !copy.to_string_lossy().ends_with("-wal") {
+            // Name the file: a copy of `test.db` next to a repaired `sync.db` is
+            // not the current staging file, and neither is the one just moved.
+            warnings.push(format!(
+                "a damaged copy of this device's own sync file was kept as {}; you can delete \
+                 it when you no longer need it",
+                copy.display()
+            ));
+        }
+    }
+    warnings
 }
 
 fn collect_warnings(
@@ -723,6 +776,49 @@ mod tests {
         let warnings = warnings_for(Utc::now() + Duration::days(365));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("in the future"), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn own_damaged_file_is_named_before_and_after_it_is_moved_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for db in ["me/dev-me", "peer/dev-peer"] {
+            std::fs::create_dir_all(root.join(db)).unwrap();
+            std::fs::write(root.join(db).join("sync.db"), [7; 9000]).unwrap();
+        }
+        let warnings = || {
+            let inspected: Vec<_> = scan_sync_dir(root, Some("dev-me"))
+                .unwrap()
+                .into_iter()
+                .map(|entry| {
+                    // 9000 bytes of 7 is no database, so reading either file fails.
+                    let unreadable = || Err("file is not a database".to_string());
+                    let peek = entry.db_path.as_ref().map(|_| unreadable());
+                    (entry, peek)
+                })
+                .collect();
+            own_damage_warnings(&inspected, "dev-me")
+        };
+
+        // Only our own file: the damaged one of the peer is not ours to report as such.
+        let before = warnings();
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert!(before[0].contains("is damaged"), "{before:?}");
+        assert!(before[0].contains("dev-me"), "{before:?}");
+        // A push only reads the schema, so damage deep in pages it never reads
+        // does not fail it. The warning must not promise a repair that only an
+        // incomplete push triggers; it must tell the user what they can do.
+        assert!(before[0].contains("delete the file"), "{before:?}");
+        assert!(!before[0].contains("next pass that writes"), "{before:?}");
+
+        let own_dir = root.join("me/dev-me");
+        crate::staging::set_aside_damaged(&own_dir, false).unwrap();
+        let after = warnings();
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert!(after[0].contains("sync.db.damaged-"), "{after:?}");
+
+        std::fs::remove_file(&damaged_copies(&own_dir)[0]).unwrap();
+        assert!(warnings().is_empty());
     }
 
     #[test]

@@ -73,6 +73,8 @@ Working paths (bare `aw-sync sync`, Android) write:
 
 The default daemon and advanced `sync_run` path write `~/ActivityWatchSync/{device_id}/sync.db` (two levels). Existing `test.db` staging databases and their SQLite sidecars are renamed to `sync.db` before opening — this applies to both the two-level layout (`{device_id}/test.db`) and the three-level layout (`{hostname}/{device_id}/test.db`) used by bare `aw-sync sync` and Android. If both names exist in the same folder, `sync.db` wins and `test.db` and its SQLite sidecars are left untouched for manual inspection.
 
+A device's own `sync.db` is only a copy of its local database. If it gets damaged (cut short by a crash or a full disk, say), the next push moves it aside as `sync.db.damaged-{time}` and writes a new one. `aw-sync status` names the damaged file, and you can delete it. Files of other devices are never touched; each device replaces its own.
+
 #### Experimental v2 folder format (`sync-v2` feature)
 
 Building with `--features sync-v2` compiles a writer and read-only reader (`SegmentWriter` / `SegmentReader`) for the immutable-segment format (`devices/{device_id}/manifest.json` plus `{slug}.{generation}.jsonl.zst` segments). They are not wired into any command yet.

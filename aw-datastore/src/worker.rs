@@ -135,16 +135,46 @@ fn quick_check(path: &str) -> rusqlite::Result<Vec<String>> {
     match run() {
         Ok(rows) if rows == ["ok"] => Ok(vec![]),
         Ok(rows) => Ok(rows),
-        Err(rusqlite::Error::SqliteFailure(e, msg))
+        Err(e) => damage_in(e).map(|problem| vec![problem]),
+    }
+}
+
+/// The damage an SQLite error reports. Every other error is returned as it
+/// is: a file that is locked, missing or not readable for us is not damaged.
+fn damage_in(e: rusqlite::Error) -> rusqlite::Result<String> {
+    match e {
+        rusqlite::Error::SqliteFailure(e, msg)
             if matches!(
                 e.code,
                 rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
             ) =>
         {
-            Ok(vec![msg.unwrap_or_else(|| e.to_string())])
+            Ok(msg.unwrap_or_else(|| e.to_string()))
         }
-        Err(e) => Err(e),
+        e => Err(e),
     }
+}
+
+/// The first damage found in the database file at `path`, `None` if there is none.
+///
+/// Reads the header and the schema, which fails for a file that was cut
+/// short or overwritten at its start. `thorough` reads the whole file.
+/// An error means that the file could not be checked, not that it is damaged.
+pub fn find_damage(path: &str, thorough: bool) -> Result<Option<String>, DatastoreError> {
+    let found = if thorough {
+        quick_check(path).map(|problems| problems.into_iter().next())
+    } else {
+        let read_schema = || -> rusqlite::Result<i64> {
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+        };
+        match read_schema() {
+            Ok(_) => Ok(None),
+            Err(e) => damage_in(e).map(Some),
+        }
+    };
+    found.map_err(|e| DatastoreError::InternalError(format!("could not check {path}: {e}")))
 }
 
 /// Check the database for corruption without delaying startup.

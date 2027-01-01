@@ -31,6 +31,7 @@ mod dedupe;
 mod dirs;
 mod legacy_clean;
 mod report;
+mod staging;
 mod status;
 mod sync;
 mod sync_wrapper;

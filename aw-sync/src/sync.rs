@@ -101,17 +101,18 @@ pub fn sync_run(
     // creating `{peer_host}/{our_device_id}/sync.db` there breaks the
     // "each device only writes files it owns" invariant (see
     // ActivityWatch/aw-server-rust#682).
-    let ds_localremote = match maybe_setup_local_remote(sync_spec.path.as_path(), device_id, mode) {
-        Ok(ds) => ds,
-        Err(e) => {
-            // Without this, `aw-sync status` keeps showing the last good pass.
-            let e = sync_dir_error(sync_spec.path.as_path(), e.as_ref());
-            report.capture_warnings([e.clone()]);
-            report.finish();
-            crate::report::persist_last_report_warn(&report);
-            return Err(e.into());
-        }
-    };
+    let ds_localremote =
+        match maybe_setup_local_remote(sync_spec.path.as_path(), device_id, mode, &mut report) {
+            Ok(ds) => ds,
+            Err(e) => {
+                // Without this, `aw-sync status` keeps showing the last good pass.
+                let e = sync_dir_error(sync_spec.path.as_path(), e.as_ref());
+                report.capture_warnings([e.clone()]);
+                report.finish();
+                crate::report::persist_last_report_warn(&report);
+                return Err(e.into());
+            }
+        };
 
     // Peer discovery: union 3-level (Android / new desktop layout) and
     // 2-level (legacy desktop) walkers so the daemon finds the same peers
@@ -200,9 +201,10 @@ pub fn sync_run(
     });
     let staging = ds_localremote.as_ref().map(|ds| ds as &dyn AccessMethod);
     if let Err(e) = pull_then_push(peers, client, staging, device_id, sync_spec, &mut report) {
+        close_opened_datastores(&ds_remotes, &ds_localremote);
+        set_aside_after_push(&sync_spec.path.join(device_id), &mut report);
         report.finish();
         crate::report::persist_last_report_warn(&report);
-        close_opened_datastores(&ds_remotes, &ds_localremote);
         return Err(e.into());
     }
 
@@ -230,8 +232,17 @@ pub fn sync_run(
     // NOTE: Will fail if db connections not closed (as it will open them again)
     //list_buckets(&client, sync_spec.path.as_path());
 
+    set_aside_after_push(&sync_spec.path.join(device_id), &mut report);
     report.finish();
     Ok(report)
+}
+
+/// Look for damage that opening the own file didn't show, once a push failed or
+/// left out a bucket. The next pass writes a new file.
+fn set_aside_after_push(own_dir: &Path, report: &mut SyncReport) {
+    if report.push_incomplete() {
+        report.capture_warnings(crate::staging::set_aside_damaged(own_dir, true));
+    }
 }
 
 /// Peers opened for a pull, or why none could be opened.
@@ -654,8 +665,13 @@ fn maybe_setup_local_remote(
     path: &Path,
     device_id: &str,
     mode: SyncMode,
+    report: &mut SyncReport,
 ) -> Result<Option<Datastore>, Box<dyn Error>> {
     if mode == SyncMode::Push || mode == SyncMode::Both {
+        report.capture_warnings(crate::staging::set_aside_damaged(
+            &path.join(device_id),
+            false,
+        ));
         Ok(Some(setup_local_remote(path, device_id)?))
     } else {
         // `get_sync_dir()` is path construction only. Push/Both used to create
@@ -2276,10 +2292,14 @@ mod pull_only_staging_tests {
         p
     }
 
+    fn setup(dir: &Path, mode: SyncMode) -> Option<Datastore> {
+        maybe_setup_local_remote(dir, "device-local", mode, &mut SyncReport::new(mode)).unwrap()
+    }
+
     #[test]
     fn pull_does_not_create_local_staging_db() {
         let dir = temp_dir();
-        let staged = maybe_setup_local_remote(&dir, "device-local", SyncMode::Pull).unwrap();
+        let staged = setup(&dir, SyncMode::Pull);
         assert!(staged.is_none());
         assert!(
             !dir.join("device-local").exists(),
@@ -2295,9 +2315,14 @@ mod pull_only_staging_tests {
         let link = dir.join("ActivityWatchSync");
         let target = dir.join("Dropbox");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let err = maybe_setup_local_remote(&link, "device-local", SyncMode::Push)
-            .err()
-            .unwrap();
+        let err = maybe_setup_local_remote(
+            &link,
+            "device-local",
+            SyncMode::Push,
+            &mut SyncReport::new(SyncMode::Push),
+        )
+        .err()
+        .unwrap();
         let msg = sync_dir_error(&link, err.as_ref());
         assert!(msg.contains(link.to_str().unwrap()), "{msg}");
         assert!(
@@ -2309,9 +2334,14 @@ mod pull_only_staging_tests {
         );
         // What a push passes: a host folder below the broken link.
         let host = link.join("host");
-        let err = maybe_setup_local_remote(&host, "device-local", SyncMode::Push)
-            .err()
-            .unwrap();
+        let err = maybe_setup_local_remote(
+            &host,
+            "device-local",
+            SyncMode::Push,
+            &mut SyncReport::new(SyncMode::Push),
+        )
+        .err()
+        .unwrap();
         let msg = sync_dir_error(&host, err.as_ref());
         assert!(
             msg.contains(&format!(
@@ -2329,7 +2359,7 @@ mod pull_only_staging_tests {
         let dir = temp_dir();
         fs::remove_dir_all(&dir).unwrap();
         assert!(!dir.exists());
-        let staged = maybe_setup_local_remote(&dir, "device-local", SyncMode::Pull).unwrap();
+        let staged = setup(&dir, SyncMode::Pull);
         assert!(staged.is_none());
         assert!(
             dir.is_dir(),
@@ -2347,7 +2377,7 @@ mod pull_only_staging_tests {
     #[test]
     fn push_creates_local_staging_dir() {
         let dir = temp_dir();
-        let staged = maybe_setup_local_remote(&dir, "device-local", SyncMode::Push).unwrap();
+        let staged = setup(&dir, SyncMode::Push);
         assert!(staged.is_some());
         // Datastore::new opens sqlite on a worker thread, so sync.db may not
         // exist yet; the directory is created synchronously and is the leak
@@ -2355,6 +2385,112 @@ mod pull_only_staging_tests {
         assert!(dir.join("device-local").is_dir());
         if let Some(ds) = staged {
             ds.close();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A crash, a full disk or a file syncer cut this device's own file short:
+    /// the next pass writes it anew, and a peer that had imported the old one
+    /// gets what is new and nothing twice.
+    #[test]
+    fn a_damaged_own_file_is_written_anew_and_imported_without_doubles() {
+        const BUCKET: &str = "aw-watcher-window_host-a";
+        let dir = temp_dir();
+        let local = Datastore::new_in_memory(false);
+        let bucket = serde_json::json!({
+            "id": BUCKET, "type": "test", "hostname": "host-a", "client": "test"
+        });
+        local
+            .create_bucket(&serde_json::from_value(bucket).unwrap())
+            .unwrap();
+        let record = |minutes: std::ops::Range<i64>| {
+            let start = Utc::now() - Duration::hours(2);
+            let events: Vec<Event> = minutes
+                .map(|m| {
+                    let data = serde_json::json!({"title": m.to_string()});
+                    Event {
+                        id: None,
+                        timestamp: start + Duration::minutes(m),
+                        duration: Duration::seconds(50),
+                        data: data.as_object().unwrap().clone(),
+                    }
+                })
+                .collect();
+            local.insert_events(BUCKET, &events).unwrap();
+        };
+        let peer = Datastore::new_in_memory(false);
+        let spec = SyncSpec::default();
+        let pass = || {
+            let mut report = SyncReport::new(SyncMode::Push);
+            let staging =
+                maybe_setup_local_remote(&dir, "device-local", SyncMode::Push, &mut report)
+                    .unwrap()
+                    .unwrap();
+            sync_datastores(&local, &staging, true, Some("device-local"), &spec).unwrap();
+            sync_datastores(&staging, &peer, false, None, &spec).unwrap();
+            staging.close();
+            report.warnings
+        };
+        let titles = |ds: &Datastore, id: &str| {
+            let mut titles: Vec<i64> = ds
+                .get_events(id, None, None, None)
+                .unwrap()
+                .iter()
+                .map(|e| e.data["title"].as_str().unwrap().parse().unwrap())
+                .collect();
+            titles.sort();
+            titles
+        };
+
+        record(0..40);
+        assert!(pass().is_empty());
+        let db = dir.join("device-local").join("sync.db");
+        // Once the datastore's worker has let go of the file.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(fs::metadata(&db).unwrap().len() > 9000);
+        let file = fs::OpenOptions::new().write(true).open(&db).unwrap();
+        file.set_len(9000).unwrap();
+        drop(file);
+
+        record(40..60);
+        let warnings = pass();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("was damaged"), "{warnings:?}");
+        assert!(pass().is_empty());
+
+        let all: Vec<i64> = (0..60).collect();
+        assert_eq!(titles(&local, BUCKET), all);
+        assert_eq!(titles(&peer, &format!("{BUCKET}-synced-from-host-a")), all);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The whole own file is read only after a push that failed or left out a
+    /// bucket: not on every pass while some other device's file is broken.
+    #[test]
+    fn own_file_is_checked_thoroughly_after_an_incomplete_push() {
+        let dir = temp_dir();
+        let db = dir.join("sync.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (data TEXT);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+             INSERT INTO events SELECT printf('%0100d', i) FROM n;",
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let mut content = fs::read(&db).unwrap();
+        content[8192..16384].fill(7);
+
+        for (case, moved) in [("pull", false), ("push", true), ("one bucket", true)] {
+            fs::write(&db, &content).unwrap();
+            let mut report = SyncReport::new(SyncMode::Both);
+            match case {
+                "pull" => report.record_pull_phase_failure("peer"),
+                "push" => report.record_push_failure("own file"),
+                _ => report.pushed = vec![BucketReport::failed("a".into(), "malformed".into())],
+            }
+            set_aside_after_push(&dir, &mut report);
+            assert_eq!(!db.exists(), moved, "{case}: {:?}", report.warnings);
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3299,6 +3435,7 @@ mod peer_isolation_tests {
         );
         assert_eq!(report.pushed.len(), 1);
         assert_eq!(report.pushed[0].events_new, 1);
+        assert!(!report.push_incomplete(), "only the pull failed");
         let copied = staging
             .get_events("aw-watcher-window_own-host", None, None, None)
             .unwrap();

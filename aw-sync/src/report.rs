@@ -49,6 +49,9 @@ pub struct SyncReport {
     /// still leave a record (ActivityWatch/aw-server-rust#682 / #695).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// The push phase was aborted. Only for the pass itself, not stored.
+    #[serde(skip)]
+    pub(crate) push_failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,7 +103,14 @@ impl SyncReport {
             peers: vec![],
             pushed: vec![],
             warnings: vec![],
+            push_failed: false,
         }
+    }
+
+    /// Whether the push was aborted or left out a bucket. A failed pull is not
+    /// about this device's own file.
+    pub(crate) fn push_incomplete(&self) -> bool {
+        self.push_failed || self.pushed.iter().any(|b| b.error.is_some())
     }
 
     pub fn finish(&mut self) {
@@ -117,6 +127,7 @@ impl SyncReport {
         self.peers.extend(other.peers);
         self.pushed.extend(other.pushed);
         self.warnings.extend(other.warnings);
+        self.push_failed |= other.push_failed;
     }
 
     /// Log and keep discovery warnings on the report so a later `status` can
@@ -134,6 +145,7 @@ impl SyncReport {
     /// an empty pass (no peers, no pushed buckets, no warnings) and looks like
     /// a no-op rather than a failure.
     pub fn record_push_failure(&mut self, err: impl fmt::Display) {
+        self.push_failed = true;
         self.warnings.push(format!("push failed: {err}"));
     }
 

@@ -147,6 +147,25 @@ fn quick_check(path: &str) -> rusqlite::Result<Vec<String>> {
     }
 }
 
+/// Count events whose bucket is missing, and how many buckets that is.
+///
+/// `sqlite3 .recover` can lose the rows of `buckets` and keep those of `events`.
+/// The new file is then sound to SQLite, but nothing can read those events.
+fn events_without_bucket(path: &str) -> rusqlite::Result<(i64, i64)> {
+    let conn = open_reader_connection(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // A new file has no tables until the worker, which runs beside this, adds them.
+    if !conn.table_exists(None::<&str>, "buckets")? || !conn.table_exists(None::<&str>, "events")? {
+        return Ok((0, 0));
+    }
+    conn.query_row(
+        "SELECT COUNT(*), COUNT(DISTINCT bucketrow) FROM events
+         WHERE bucketrow NOT IN (SELECT id FROM buckets)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
 /// Check the database for corruption without delaying startup.
 ///
 /// A forced kill (e.g. Windows Update rebooting the machine) can leave a
@@ -163,10 +182,21 @@ fn spawn_integrity_check(path: String, damaged: Arc<AtomicBool>) {
         .spawn(move || {
             let start = std::time::Instant::now();
             match quick_check(&path) {
-                Ok(problems) if problems.is_empty() => info!(
-                    "Database integrity check (quick_check) passed in {:.2?}",
-                    start.elapsed()
-                ),
+                Ok(problems) if problems.is_empty() => {
+                    let elapsed = start.elapsed();
+                    match events_without_bucket(&path) {
+                        Ok((0, _)) => {}
+                        Ok((events, buckets)) => error!(
+                            "{events} events in {path} can't be shown: the {buckets} \
+                             bucket(s) they belong to are missing. This can happen when \
+                             a damaged database was recovered with sqlite3. The events \
+                             are still in the file. If you have the original database or \
+                             a backup, keep it: it may still have the buckets."
+                        ),
+                        Err(e) => warn!("Could not look for events without a bucket: {e}"),
+                    }
+                    info!("Database integrity check (quick_check) passed in {elapsed:.2?}");
+                }
                 Ok(problems) => {
                     error!(
                         "Database integrity check FAILED for {path}: {}",
@@ -207,10 +237,14 @@ fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
         Err(e) => {
             error!(
                 "Could not repair {path} by rebuilding its indexes ({e}). \
-                 ActivityWatch may be slow or lose data. Stop aw-server, back up \
-                 the file, then recover it with \
+                 ActivityWatch may be slow or lose data. Quit ActivityWatch \
+                 completely and copy the file, together with the -wal and -shm files \
+                 next to it if there are any. Then restore a backup, or recover the \
+                 file with the sqlite3 tool from https://sqlite.org/download.html: \
                  `sqlite3 <db> .recover | sqlite3 <new db>` \
-                 (https://sqlite.org/recovery.html) or restore a backup."
+                 (https://sqlite.org/recovery.html). The sqlite3 of some Linux \
+                 distributions can't do this and leaves an empty file. Recovery can be \
+                 incomplete even if it reports no error, so keep the copy of the original."
             );
             false
         }
@@ -2048,7 +2082,7 @@ mod sqlite_readonly_uri_tests {
 
 #[cfg(test)]
 mod integrity_tests {
-    use super::{quick_check, rebuild_indexes, Datastore};
+    use super::{events_without_bucket, quick_check, rebuild_indexes, Datastore};
     use crate::index_repair::replace_indexes;
     use aw_models::Event;
     use rusqlite::Connection;
@@ -2093,6 +2127,39 @@ mod integrity_tests {
 
         let problems = quick_check(path.to_str().unwrap()).unwrap();
         assert!(!problems.is_empty(), "corruption went unreported");
+    }
+
+    #[test]
+    fn events_without_bucket_accepts_a_file_without_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.db").to_str().unwrap().to_string();
+        let worker = Connection::open(&path).unwrap();
+        worker.execute_batch("PRAGMA user_version = 0;").unwrap();
+        assert_eq!(events_without_bucket(&path).unwrap(), (0, 0));
+    }
+
+    /// The check runs beside the worker, whose latest commits are in the WAL.
+    #[test]
+    fn events_without_bucket_reads_what_the_worker_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        let bucket = serde_json::json!({
+            "id": "b", "type": "t", "client": "c", "hostname": "h"
+        });
+        ds.create_bucket(&serde_json::from_value(bucket).unwrap())
+            .unwrap();
+        ds.insert_events("b", &[event(0), event(60)]).unwrap();
+        ds.close();
+
+        let worker = Connection::open(&path).unwrap();
+        worker
+            .execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+                 PRAGMA foreign_keys = OFF; DELETE FROM buckets;",
+            )
+            .unwrap();
+        assert_eq!(events_without_bucket(&path).unwrap(), (2, 1));
     }
 
     /// A closed database with 5000 events, one page of it overwritten: the

@@ -2865,6 +2865,26 @@ mod interrupted_sync_tests {
     }
 
     #[test]
+    fn a_checkpoint_of_another_version_is_ignored_even_if_it_can_be_read() {
+        let (src, _) = source();
+        let dest = Datastore::new_in_memory(false);
+        sync_datastores(&src, &dest, false, None, &SyncSpec::default()).unwrap();
+        let from = AccessMethod::get_bucket(&src, "bucket-0").unwrap();
+        let to = AccessMethod::get_bucket(&dest, SYNCED).unwrap();
+        let key = checkpoint::key(&to);
+        let state = checkpoint::Checkpoint::new(&from, &to, Some(Utc::now()), true);
+        let mut value = serde_json::to_value(state).unwrap();
+        let load = |value: &serde_json::Value| {
+            AccessMethod::set_sync_state(&dest, &key, value).unwrap();
+            checkpoint::Checkpoint::load(&dest, &key, &from, &to).unwrap()
+        };
+
+        assert!(load(&value).is_some());
+        value["version"] = (value["version"].as_u64().unwrap() + 1).into();
+        assert!(load(&value).is_none());
+    }
+
+    #[test]
     fn later_passes_write_nothing_to_a_destination_that_floors_starts() {
         // Python stores `.345ms` starts as `.000ms`. A row stored that way is the
         // source row, so an idle pass has nothing to rewrite.

@@ -11,6 +11,8 @@ pub use report::{
 };
 
 mod checkpoint;
+#[cfg(test)]
+mod random_sync_test;
 mod sync;
 pub use sync::create_datastore;
 pub use sync::sanitize_hostname;

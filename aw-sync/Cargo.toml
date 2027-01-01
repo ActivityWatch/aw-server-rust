@@ -25,7 +25,7 @@ serde_json = "1.0"
 # No OpenSSL here: aw-sync has to start on systems that don't have the version it was built with (#478).
 reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls-native-roots"] }
 dirs = "6"
-gethostname = "0.4.3"
+gethostname = "1.1.0"
 uuid = { version = "1", features = ["v4"] }
 
 # CLI-only dependencies (optional)

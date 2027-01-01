@@ -13,19 +13,29 @@ Features missing compared to the Python implementation of aw-server:
 
 ### How to compile
 
-Build with `cargo`:
+Building the web UI needs Node.js 20 or newer, and the `aw-webui` submodule:
+
+```sh
+git submodule update --init --recursive
+```
+
+Build the web UI and the server with make:
+
+```sh
+make build
+```
+
+Your built executable is `./target/release/aw-server`, with the web UI inside it. Start it and open <http://localhost:5600>.
+
+To build only the server, use `cargo`. Without a built web UI in `aw-webui/dist` you get the API, and a page that says that the web UI is missing:
 
 ```sh
 cargo build --release
 ```
 
-You can also build with make, which will build the web assets as well:
+By default the server only listens on `127.0.0.1`, so a browser on another computer, or outside the container it runs in, can't reach it. For another computer use an SSH tunnel, see [remote servers](https://docs.activitywatch.net/en/latest/remote-server.html); for a container see [Docker](#docker) below.
 
-```
-make build
-```
-
-Your built executable will be located in `./target/release/aw-server-rust`. If you want to use it with a development version of `aw-qt` you'll want to copy this binary into your `venv`:
+If you want to use the server with a development version of `aw-qt` you'll want to copy this binary into your `venv`:
 
 ```shell
 cp target/release/aw-server ../venv/bin/aw-server-rust

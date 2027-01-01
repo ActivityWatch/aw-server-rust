@@ -167,7 +167,7 @@ fn serialize_classes(classes: &[ClassRule]) -> String {
                     format!(
                         "\"{}\": \"{}\"",
                         escape_doublequote(field),
-                        escape_doublequote(pattern)
+                        escape_regex(pattern)
                     )
                 })
                 .collect();
@@ -178,7 +178,7 @@ fn serialize_classes(classes: &[ClassRule]) -> String {
         } else if category_spec.spec_type != "none" {
             spec_parts.push(format!(
                 "\"regex\": \"{}\"",
-                escape_doublequote(&category_spec.regex)
+                escape_regex(&category_spec.regex)
             ));
         }
 
@@ -218,8 +218,8 @@ not_treat_as_afk = filter_keyvals_regex(events, \"app\", \"{}\");
 not_afk = period_union(not_afk, not_treat_as_afk);
 not_treat_as_afk = filter_keyvals_regex(events, \"title\", \"{}\");
 not_afk = period_union(not_afk, not_treat_as_afk)",
-            escape_doublequote(pattern),
-            escape_doublequote(pattern)
+            escape_regex(pattern),
+            escape_regex(pattern)
         ));
     }
 
@@ -392,6 +392,18 @@ pub fn escape_doublequote(s: &str) -> String {
     s.replace('\"', "\\\"")
 }
 
+/// Escape a regex so it can be embedded in a double-quoted query string literal.
+///
+/// Both servers read a backslash before a quote as an escaped quote, so a regex ending in a
+/// backslash (`C:\\`) would never close its string literal. An empty group matches the same text.
+fn escape_regex(regex: &str) -> String {
+    let mut escaped = escape_doublequote(regex);
+    if regex.ends_with('\\') {
+        escaped.push_str("(?:)");
+    }
+    escaped
+}
+
 /// Trim every line of a query and drop blank lines, e.g. to log or compare generated queries.
 pub fn pretty_query(query: &str) -> String {
     query
@@ -421,10 +433,15 @@ mod tests {
         assert_eq!(escape_doublequote("plain"), "plain");
     }
 
-    /// A category name or regex containing `"` must not break the generated query: both
-    /// aw-query and aw-server-python's query2 reject an unescaped quote in a string literal.
-    #[test]
-    fn test_canonical_events_with_quotes_in_classes() {
+    /// Runs the desktop query on one minute of a window with this app and title, during which the
+    /// user was AFK or not, and returns the resulting events.
+    fn run_desktop_query(
+        app: &str,
+        title: &str,
+        afk_status: &str,
+        class: (Vec<String>, crate::classes::CategorySpec),
+        always_active_pattern: Option<String>,
+    ) -> serde_json::Value {
         use aw_datastore::Datastore;
         use aw_models::{Bucket, BucketMetadata, Event, TimeInterval};
         use chrono::{Duration, TimeZone, Utc};
@@ -433,11 +450,8 @@ mod tests {
         let ds = Datastore::new_in_memory(false);
         let start = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
         for (id, data) in [
-            (
-                "aw-watcher-window_h",
-                json!({"app": "x", "title": "say \"hi\""}),
-            ),
-            ("aw-watcher-afk_h", json!({"status": "not-afk"})),
+            ("aw-watcher-window_h", json!({"app": app, "title": title})),
+            ("aw-watcher-afk_h", json!({"status": afk_status})),
         ] {
             ds.create_bucket(&Bucket {
                 bid: None,
@@ -460,32 +474,65 @@ mod tests {
         let params = QueryParams::Desktop(DesktopQueryParams {
             base: QueryParamsBase {
                 bid_browsers: vec![],
-                classes: vec![(
-                    vec!["Quotes \"q\"".to_string()],
-                    crate::classes::CategorySpec {
-                        spec_type: "regex".to_string(),
-                        regex: r#"say "hi""#.to_string(),
-                        ignore_case: false,
-                        fields: None,
-                    },
-                )],
+                classes: vec![class],
                 filter_classes: vec![],
                 filter_afk: true,
                 include_audible: true,
             },
             bid_window: "aw-watcher-window_h".to_string(),
             bid_afk: "aw-watcher-afk_h".to_string(),
-            always_active_pattern: None,
+            always_active_pattern,
         });
         let query = format!("{}\nRETURN = events;", params.canonical_events());
         let ti = TimeInterval::new(start, start + Duration::hours(1));
-        let result = aw_query::query(&query, &ti, &ds).expect("query with quotes should run");
-        let result = serde_json::to_value(result).unwrap();
+        let result = aw_query::query(&query, &ti, &ds).expect("query should run");
+        serde_json::to_value(result).unwrap()
+    }
+
+    fn regex_spec(regex: &str) -> crate::classes::CategorySpec {
+        crate::classes::CategorySpec {
+            spec_type: "regex".to_string(),
+            regex: regex.to_string(),
+            ignore_case: false,
+            fields: None,
+        }
+    }
+
+    /// A category name or regex containing `"` must not break the generated query: both
+    /// aw-query and aw-server-python's query2 reject an unescaped quote in a string literal.
+    #[test]
+    fn test_canonical_events_with_quotes_in_classes() {
+        let class = (vec!["Quotes \"q\"".to_string()], regex_spec(r#"say "hi""#));
+        let result = run_desktop_query("x", "say \"hi\"", "not-afk", class, None);
         assert_eq!(
             result[0]["data"]["$category"],
-            json!(["Quotes \"q\""]),
+            serde_json::json!(["Quotes \"q\""]),
             "{result}"
         );
+    }
+
+    /// A rule for a Windows path (`C:\\Work\\`) ends in a backslash. It must still match, and not
+    /// break the query for every other category.
+    #[test]
+    fn test_canonical_events_with_regex_ending_in_backslash() {
+        let pattern = r"C:\\Work\\";
+        let class = || (vec!["Work".to_string()], regex_spec(pattern));
+        let title = r"C:\Work\report.txt";
+
+        let result = run_desktop_query("explorer.exe", title, "not-afk", class(), None);
+        assert_eq!(result[0]["data"]["$category"][0], "Work", "{result}");
+
+        let mut by_field = class();
+        by_field.1.fields = Some([("title".to_string(), pattern.to_string())].into());
+        let result = run_desktop_query("explorer.exe", title, "not-afk", by_field, None);
+        assert_eq!(result[0]["data"]["$category"][0], "Work", "{result}");
+
+        // Only the always-active pattern keeps the event while the user is AFK.
+        let result = run_desktop_query("explorer.exe", title, "afk", class(), None);
+        assert_eq!(result, serde_json::json!([]));
+        let active = Some(pattern.to_string());
+        let result = run_desktop_query("explorer.exe", title, "afk", class(), active);
+        assert_eq!(result[0]["data"]["$category"][0], "Work", "{result}");
     }
 
     #[test]

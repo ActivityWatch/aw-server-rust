@@ -32,7 +32,7 @@ pub fn pull_all(client: &AwClient) -> Result<SyncReport, Box<dyn Error>> {
 pub fn pull_all_partial(client: &AwClient) -> Result<(SyncReport, Option<String>), Box<dyn Error>> {
     let sync_root = crate::dirs::get_sync_dir().map_err(|_| "Could not get sync dir")?;
     let dbs = crate::util::list_remote_dbs(&sync_root)?;
-    let selection = crate::util::select_remote_dbs_detailed(dbs);
+    let selection = crate::util::select_remote_dbs_detailed(&sync_root, dbs);
     let mut report = SyncReport::new(SyncMode::Pull);
     for skipped in &selection.skipped {
         report.peers.push(PeerReport::skipped(

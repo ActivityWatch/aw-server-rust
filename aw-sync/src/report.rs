@@ -9,6 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,19 @@ impl SyncReport {
         }
     }
 
+    /// [`Self::capture_warnings`] for what the sync folder looks like.
+    ///
+    /// That is the same on nearly every pass of the daemon, and a folder with
+    /// many skipped databases takes hundreds of lines. Log the complete block
+    /// only when it changes; the report always keeps all of it.
+    pub fn capture_discovery_warnings(&mut self, warnings: Vec<String>) {
+        static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        for line in take_new_lines(&LOGGED, &warnings) {
+            warn!("{line}");
+        }
+        self.warnings.extend(warnings);
+    }
+
     /// Record a push abort so the persisted report is not a silent success.
     ///
     /// The caller still returns the `Err`. Without this, `aw-sync status` shows
@@ -211,14 +225,36 @@ impl SyncReport {
             .count()
     }
 
+    /// [`Self::summary_message`] for the daemon, which has logged the warnings
+    /// already and would repeat them on every pass.
+    #[allow(dead_code)] // only the binary has a daemon
+    pub fn short_summary_message(&self) -> String {
+        let msg = self.counts_message();
+        match self.warnings.len() {
+            0 => msg,
+            n => format!("{msg}; {n} line(s) of warnings, see `aw-sync status`"),
+        }
+    }
+
     pub fn summary_message(&self) -> String {
+        let mut msg = self.counts_message();
+        // The CLI and JNI log this string. Warnings (push abort, empty-dir
+        // diagnosis) must ride along or the line looks like a no-op success.
+        if !self.warnings.is_empty() {
+            msg.push_str("; ");
+            msg.push_str(&self.warnings.join("; "));
+        }
+        msg
+    }
+
+    fn counts_message(&self) -> String {
         let pulled = self.events_pulled();
         let pushed = self.events_pushed();
         let imported = self.peers_imported();
         let skipped = self.peers_skipped();
         let failed = self.peers_failed();
         let peer_n = self.peers.len();
-        let mut msg = match self.mode {
+        match self.mode {
             SyncMode::Pull => format!(
                 "Pulled {pulled} new events from {imported}/{peer_n} peers \
                  ({skipped} skipped, {failed} failed)"
@@ -236,14 +272,7 @@ impl SyncReport {
                 "Synced {pulled} events in from {imported}/{peer_n} peers \
                  ({skipped} skipped, {failed} failed); pushed {pushed} events"
             ),
-        };
-        // Daemon and JNI log this string. Warnings (push abort, empty-dir
-        // diagnosis) must ride along or the line looks like a no-op success.
-        if !self.warnings.is_empty() {
-            msg.push_str("; ");
-            msg.push_str(&self.warnings.join("; "));
         }
-        msg
     }
 
     /// JSON `SyncInterface.performSyncAsync` already parses (`success` + `message`),
@@ -269,6 +298,19 @@ impl SyncReport {
         })
         .to_string()
     }
+}
+
+/// Log a changed discovery snapshot as a whole: its headings and entries
+/// explain one another. `now` is the new `last`, including an empty snapshot.
+fn take_new_lines<'a>(last: &Mutex<Vec<String>>, now: &'a [String]) -> Vec<&'a String> {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    let new = if last.as_slice() == now {
+        Vec::new()
+    } else {
+        now.iter().collect()
+    };
+    *last = now.to_vec();
+    new
 }
 
 impl PeerReport {
@@ -536,6 +578,63 @@ mod tests {
         let text = report.to_string();
         assert!(text.contains("Last pass"));
         assert!(text.contains("skipped  duplicate device_id abc"));
+    }
+
+    #[test]
+    fn changed_discovery_warnings_are_logged_as_complete_snapshots() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let last = Mutex::default();
+        let (both, one) = (lines(&["2 skipped", "a", "b"]), lines(&["1 skipped", "a"]));
+        assert_eq!(take_new_lines(&last, &both), ["2 skipped", "a", "b"]);
+        assert!(take_new_lines(&last, &both).is_empty());
+        assert_eq!(take_new_lines(&last, &one), ["1 skipped", "a"]);
+        assert_eq!(take_new_lines(&last, &both), ["2 skipped", "a", "b"]);
+        assert!(take_new_lines(&last, &[]).is_empty());
+        assert_eq!(take_new_lines(&last, &both), ["2 skipped", "a", "b"]);
+    }
+
+    #[test]
+    fn growing_staging_db_does_not_repeat_discovery_warnings() {
+        let root = std::env::temp_dir().join(format!(
+            "aw-sync-growing-staging-{}",
+            crate::util::unique_test_suffix()
+        ));
+        let own = root.join("own-device");
+        fs::create_dir_all(&own).unwrap();
+        let db = own.join("test.db");
+        fs::write(&db, [0u8; 8]).unwrap();
+        let last = Mutex::default();
+        let warnings = crate::util::pull_discovery_warnings(&root, Some("own-device"), &[]);
+        assert_eq!(take_new_lines(&last, &warnings).len(), warnings.len());
+        fs::write(&db, vec![0u8; 200_000]).unwrap();
+        let grown = crate::util::pull_discovery_warnings(&root, Some("own-device"), &[]);
+        assert!(
+            take_new_lines(&last, &grown).is_empty(),
+            "size is not a layout change"
+        );
+        let mut report = SyncReport::new(SyncMode::Pull);
+        report.capture_discovery_warnings(grown.clone());
+        assert_eq!(
+            report.warnings, grown,
+            "reports still retain the full diagnostics"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_report_keeps_discovery_warnings_that_are_not_logged_again() {
+        let warnings = vec!["2 skipped".to_string(), "a".to_string()];
+        for _ in 0..2 {
+            let mut report = SyncReport::new(SyncMode::Pull);
+            report.capture_discovery_warnings(warnings.clone());
+            assert_eq!(report.warnings, warnings);
+            assert!(report.summary_message().ends_with("; 2 skipped; a"));
+            let short = report.short_summary_message();
+            assert!(
+                short.ends_with("; 2 line(s) of warnings, see `aw-sync status`"),
+                "{short}"
+            );
+        }
     }
 
     /// ActivityWatch/aw-server-rust#682 / #695: a pass that finds zero peers

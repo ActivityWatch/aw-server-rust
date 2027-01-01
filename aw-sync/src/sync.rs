@@ -24,7 +24,8 @@ use crate::accessmethod::AccessMethod;
 use crate::checkpoint::{self, Checkpoint, CheckpointedDestination};
 use crate::report::{BucketReport, PeerReport};
 use crate::util::{
-    find_remotes_nonlocal_selection, list_remote_dbs, select_remote_dbs_detailed, RemoteDb,
+    find_remotes_nonlocal_dbs, find_remotes_nonlocal_selection, list_remote_dbs,
+    select_remote_dbs_detailed, RemoteDb,
 };
 
 pub use crate::report::{SyncMode, SyncReport};
@@ -58,7 +59,7 @@ impl Default for SyncSpec {
 /// Discover all sync peers reachable from `sync_root`, excluding `own_device_id`.
 ///
 /// Unions the 3-level Android/new-desktop walker (`list_remote_dbs`) with the
-/// 2-level legacy-desktop walker (`find_remotes_nonlocal_selection`), then
+/// 2-level legacy-desktop walker (`find_remotes_nonlocal_dbs`), then
 /// deduplicates by device_id keeping the largest file per device
 /// (`select_remote_dbs_detailed`).  Called by `sync_run` when `path_db` is
 /// `None` (daemon / root call) and by the regression tests so both exercise the
@@ -71,10 +72,8 @@ pub(crate) fn discover_peers(
         .into_iter()
         .filter(|db| db.device_id != own_device_id)
         .collect();
-    let two_level = find_remotes_nonlocal_selection(sync_root, own_device_id, None)?;
-    all_dbs.extend(two_level.selected);
-    all_dbs.extend(two_level.skipped.into_iter().map(|s| s.db));
-    Ok(select_remote_dbs_detailed(all_dbs))
+    all_dbs.extend(find_remotes_nonlocal_dbs(sync_root, own_device_id, None)?);
+    Ok(select_remote_dbs_detailed(sync_root, all_dbs))
 }
 
 /// Performs a single sync pass and returns what it did.
@@ -146,7 +145,7 @@ pub fn sync_run(
     // ActivityWatch/aw-server-rust#682 / #695. Do not stay silent: keep the
     // warnings on the report, not just in the log.
     if mode == SyncMode::Pull || mode == SyncMode::Both {
-        report.capture_warnings(crate::util::pull_discovery_warnings(
+        report.capture_discovery_warnings(crate::util::pull_discovery_warnings(
             sync_spec.path.as_path(),
             Some(device_id),
             &remote_dbfiles,
@@ -173,36 +172,14 @@ pub fn sync_run(
     // staging datastore, and unreadable/incompatible peers would otherwise
     // block or silently taint a push pass.
     let pulling = mode == SyncMode::Pull || mode == SyncMode::Both;
-    let mut ds_remotes = Vec::new();
-    let mut open_err: Option<String> = None;
-    if pulling {
-        match open_peer_datastores(&selection.selected, &mut report, true) {
-            Ok(opened) => ds_remotes = opened,
-            Err(e) => open_err = Some(e),
-        }
-    }
-
-    if !ds_remotes.is_empty() {
-        info!(
-            "Found {} remote datastores: {:?}",
-            ds_remotes.len(),
-            ds_remotes.iter().map(|(_, ds)| ds).collect::<Vec<_>>()
-        );
-    }
-
-    let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = ds_remotes
-        .iter()
-        .map(|(db, ds)| (db, ds as &dyn AccessMethod))
-        .collect();
-    let peers = pulling.then_some(match open_err {
-        Some(e) => Err(e),
-        None => Ok(remotes.as_slice()),
+    let pull = pulling.then_some(|report: &mut SyncReport| {
+        pull_from_peers(&selection.selected, client, sync_spec, report)
     });
     let staging = ds_localremote.as_ref().map(|ds| ds as &dyn AccessMethod);
-    if let Err(e) = pull_then_push(peers, client, staging, device_id, sync_spec, &mut report) {
+    if let Err(e) = pull_then_push(pull, client, staging, device_id, sync_spec, &mut report) {
         report.finish();
         crate::report::persist_last_report_warn(&report);
-        close_opened_datastores(&ds_remotes, &ds_localremote);
+        close_staging(&ds_localremote);
         return Err(e.into());
     }
 
@@ -219,12 +196,11 @@ pub fn sync_run(
     }
 
     // Close open database connections
-    close_opened_datastores(&ds_remotes, &ds_localremote);
+    close_staging(&ds_localremote);
 
     // Dropping also works to close the database connections, weirdly enough.
     // Probably because once the database is dropped, the thread will stop,
     // and then the Connection will be dropped, which closes the connection.
-    std::mem::drop(ds_remotes);
     std::mem::drop(ds_localremote);
 
     // NOTE: Will fail if db connections not closed (as it will open them again)
@@ -234,13 +210,10 @@ pub fn sync_run(
     Ok(report)
 }
 
-/// Peers opened for a pull, or why none could be opened.
-type OpenedPeers<'a> = Result<&'a [(&'a RemoteDb, &'a dyn AccessMethod)], String>;
-
 /// One pass's pull phase, then its push phase.
 ///
-/// `peers` is `None` when the pass does not pull, and `Err` when every
-/// discovered peer failed to open. `staging` is `None` when it does not push.
+/// `pull` is `None` when the pass does not pull. `staging` is `None` when it
+/// does not push.
 ///
 /// A failed pull is about other devices' data and must not stop this device
 /// publishing its own: when one bad peer breaks every device's pull, an early
@@ -249,7 +222,7 @@ type OpenedPeers<'a> = Result<&'a [(&'a RemoteDb, &'a dyn AccessMethod)], String
 /// runs. A pull failure is recorded and returned after it; when the push fails
 /// too, both errors are returned.
 fn pull_then_push(
-    peers: Option<OpenedPeers<'_>>,
+    pull: Option<impl FnOnce(&mut SyncReport) -> Result<(), String>>,
     local: &dyn AccessMethod,
     staging: Option<&dyn AccessMethod>,
     device_id: &str,
@@ -257,11 +230,9 @@ fn pull_then_push(
     report: &mut SyncReport,
 ) -> Result<(), String> {
     let mut pull_err = None;
-    if let Some(peers) = peers {
+    if let Some(pull) = pull {
         info!("Pulling...");
-        let pulled =
-            peers.and_then(|remotes| pull_from_remotes(remotes, local, sync_spec, report, true));
-        if let Err(e) = pulled {
+        if let Err(e) = pull(report) {
             if staging.is_some() {
                 warn!("Pull failed, still pushing local data: {e}");
             } else {
@@ -605,17 +576,11 @@ mod shared_folder_tests {
     }
 }
 
-/// Stop datastore worker threads. Drop alone does not wait for the sqlite
+/// Stop the staging datastore's worker thread. Drop alone does not wait for the sqlite
 /// lock; the success path already called `close()` for that reason. Error
 /// returns must do the same or a long-lived daemon can leak connections
 /// across failed passes.
-fn close_opened_datastores(
-    ds_remotes: &[(crate::util::RemoteDb, Datastore)],
-    ds_localremote: &Option<Datastore>,
-) {
-    for (_, ds_from) in ds_remotes {
-        ds_from.close();
-    }
+fn close_staging(ds_localremote: &Option<Datastore>) {
     if let Some(ds) = ds_localremote {
         ds.close();
     }
@@ -842,107 +807,112 @@ fn open_peer_datastore(path: &Path) -> Result<OpenedPeer, String> {
     }
 }
 
-/// Open each discovered peer db, skipping unreadable ones.
+/// Pull each peer, with only one database open at a time.
 ///
-/// A single unreadable peer is recorded (when `record_peers`) and skipped, not
-/// fatal (ActivityWatch/aw-server-rust#688). Only a total open failure — every
-/// discovered peer failed to open, none usable — is `Err`, so a broken folder
-/// is not reported as a clean empty pass.
-fn open_peer_datastores(
+/// Every open datastore has its own worker thread, and glibc gives threads that
+/// run side by side a heap each. All peers open at once meant as many heaps, and
+/// the daemon kept what each had needed at its highest.
+///
+/// A peer that can't be opened or synced is recorded on the report and must not
+/// stop the others (ActivityWatch/aw-server-rust#688). Only when every peer
+/// failed is this `Err`, so that a broken folder or a destination that is down
+/// isn't reported as success. A peer with an incompatible database version is
+/// skipped and counts as neither.
+fn pull_from_peers(
     selected: &[RemoteDb],
+    dest: &dyn AccessMethod,
+    sync_spec: &SyncSpec,
     report: &mut SyncReport,
-    record_peers: bool,
-) -> Result<Vec<(RemoteDb, Datastore)>, String> {
-    let mut opened: Vec<(RemoteDb, Datastore)> = Vec::new();
-    let mut failures = 0usize;
-    let mut last_err: Option<String> = None;
+) -> Result<(), String> {
+    let mut pulls = PullOutcomes::default();
     for db in selected {
         match open_peer_datastore(&db.path) {
-            Ok(OpenedPeer::Ready(ds)) => opened.push((db.clone(), ds)),
-            Ok(OpenedPeer::Incompatible(msg)) => {
-                if record_peers {
-                    report.peers.push(PeerReport::skipped(
-                        db.device_id.clone(),
-                        db.hostname.clone(),
-                        db.path.clone(),
-                        format!("incompatible database version: {msg}"),
-                    ));
-                }
+            Ok(OpenedPeer::Ready(ds)) => {
+                pulls.pull(db, &ds, dest, sync_spec, report);
+                ds.close();
             }
-            Err(e) => {
-                warn!("Skipping unreadable peer db {}: {e}", db.path.display());
-                failures += 1;
-                last_err = Some(e.clone());
-                if record_peers {
-                    report.peers.push(PeerReport::failed(
-                        db.device_id.clone(),
-                        db.hostname.clone(),
-                        db.path.clone(),
-                        e.clone(),
-                    ));
-                }
-            }
+            Ok(OpenedPeer::Incompatible(msg)) => report.peers.push(PeerReport::skipped(
+                db.device_id.clone(),
+                db.hostname.clone(),
+                db.path.clone(),
+                format!("incompatible database version: {msg}"),
+            )),
+            Err(e) => pulls.failed(db, e, report),
         }
     }
-    if opened.is_empty() && failures > 0 {
-        return Err(format!(
-            "all {failures} discovered peers failed to open; last error: {}",
-            last_err.as_deref().unwrap_or("unknown")
-        ));
-    }
-    Ok(opened)
+    pulls.result()
 }
 
-/// Pull each remote independently so a broken peer does not abort the pass
-/// (ActivityWatch/aw-server-rust#688). Partial failure is recorded (when
-/// `record_peers`) and non-fatal; total failure (every remote failed, none
-/// succeeded) is still Err so a down destination is not reported as success.
+/// Counts the peers of one pull, to tell a partial failure from a total one.
+#[derive(Default)]
+struct PullOutcomes {
+    attempted: usize,
+    succeeded: usize,
+    last_err: Option<String>,
+}
+
+impl PullOutcomes {
+    fn pull(
+        &mut self,
+        db: &RemoteDb,
+        ds_from: &dyn AccessMethod,
+        dest: &dyn AccessMethod,
+        sync_spec: &SyncSpec,
+        report: &mut SyncReport,
+    ) {
+        match sync_from_peer(ds_from, dest, &db.device_id, sync_spec) {
+            Ok(buckets) => {
+                self.attempted += 1;
+                self.succeeded += 1;
+                report.record_bucket_failures(&db.hostname, &buckets);
+                report.peers.push(PeerReport::imported(
+                    db.device_id.clone(),
+                    db.hostname.clone(),
+                    db.path.clone(),
+                    buckets,
+                ));
+            }
+            Err(e) => self.failed(db, e, report),
+        }
+    }
+
+    fn failed(&mut self, db: &RemoteDb, e: String, report: &mut SyncReport) {
+        warn!("Skipping peer {}: {e}", db.hostname);
+        self.attempted += 1;
+        self.last_err = Some(e.clone());
+        report.peers.push(PeerReport::failed(
+            db.device_id.clone(),
+            db.hostname.clone(),
+            db.path.clone(),
+            e,
+        ));
+    }
+
+    fn result(self) -> Result<(), String> {
+        if self.attempted > 0 && self.succeeded == 0 {
+            return Err(format!(
+                "all {} peers failed; last error: {}",
+                self.attempted,
+                self.last_err.as_deref().unwrap_or("unknown")
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// [`pull_from_peers`] for datastores that are already open.
+#[cfg(test)]
 fn pull_from_remotes(
     remotes: &[(&RemoteDb, &dyn AccessMethod)],
     dest: &dyn AccessMethod,
     sync_spec: &SyncSpec,
     report: &mut SyncReport,
-    record_peers: bool,
 ) -> Result<(), String> {
-    let mut attempted = 0usize;
-    let mut succeeded = 0usize;
-    let mut last_err: Option<String> = None;
+    let mut pulls = PullOutcomes::default();
     for (db, ds_from) in remotes {
-        attempted += 1;
-        match sync_from_peer(*ds_from, dest, &db.device_id, sync_spec) {
-            Ok(buckets) => {
-                succeeded += 1;
-                if record_peers {
-                    report.record_bucket_failures(&db.hostname, &buckets);
-                    report.peers.push(PeerReport::imported(
-                        db.device_id.clone(),
-                        db.hostname.clone(),
-                        db.path.clone(),
-                        buckets,
-                    ));
-                }
-            }
-            Err(e) => {
-                warn!("Skipping peer {}: {e}", db.hostname);
-                last_err = Some(e.clone());
-                if record_peers {
-                    report.peers.push(PeerReport::failed(
-                        db.device_id.clone(),
-                        db.hostname.clone(),
-                        db.path.clone(),
-                        e.clone(),
-                    ));
-                }
-            }
-        }
+        pulls.pull(db, *ds_from, dest, sync_spec, report);
     }
-    if attempted > 0 && succeeded == 0 {
-        return Err(format!(
-            "all {attempted} peers failed; last error: {}",
-            last_err.as_deref().unwrap_or("unknown")
-        ));
-    }
-    Ok(())
+    pulls.result()
 }
 
 fn utf8_db_path(path: &Path) -> Result<&str, String> {
@@ -3181,7 +3151,7 @@ mod peer_isolation_tests {
         let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> =
             vec![(&db_a, &broken), (&db_b, &healthy)];
         let mut report = dummy_report();
-        pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report, false)
+        pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report)
             .expect("partial failure must be Ok");
 
         let dest_buckets = dest.get_buckets().unwrap();
@@ -3212,7 +3182,7 @@ mod peer_isolation_tests {
         let db = peer_db("dev-a", "host-ok", PathBuf::from("/nonexistent-a.db"));
         let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = vec![(&db, &src)];
         let mut report = dummy_report();
-        pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report, true)
+        pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report)
             .expect("one bucket failing must stay Ok");
 
         assert!(
@@ -3245,7 +3215,7 @@ mod peer_isolation_tests {
         let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> =
             vec![(&db_a, &broken_a), (&db_b, &broken_b)];
         let mut report = dummy_report();
-        let err = pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report, false)
+        let err = pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report)
             .expect_err("total failure must be Err");
         assert!(
             err.contains("all 2 peers failed"),
@@ -3280,7 +3250,9 @@ mod peer_isolation_tests {
         let mut report = SyncReport::new(SyncMode::Both);
 
         let err = pull_then_push(
-            Some(Ok(remotes.as_slice())),
+            Some(|report: &mut SyncReport| {
+                pull_from_remotes(&remotes, &local, &SyncSpec::default(), report)
+            }),
             &local,
             Some(&staging),
             "own-device",
@@ -3338,7 +3310,7 @@ mod peer_isolation_tests {
         let mut report = SyncReport::new(SyncMode::Both);
 
         let err = pull_then_push(
-            Some(Err("all 2 discovered peers failed to open".to_string())),
+            Some(|_: &mut SyncReport| Err("all 2 peers failed to open".to_string())),
             &local,
             Some(&staging),
             "own-device",
@@ -3373,7 +3345,9 @@ mod peer_isolation_tests {
         let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = vec![(&db, &broken)];
         let mut report = SyncReport::new(SyncMode::Pull);
         pull_then_push(
-            Some(Ok(remotes.as_slice())),
+            Some(|report: &mut SyncReport| {
+                pull_from_remotes(&remotes, &local, &SyncSpec::default(), report)
+            }),
             &local,
             None,
             "own-device",
@@ -3386,11 +3360,18 @@ mod peer_isolation_tests {
         local.close();
     }
 
+    fn pull_from_disk(selected: &[RemoteDb], report: &mut SyncReport) -> Result<(), String> {
+        let dest = Datastore::new_in_memory(false);
+        let result = pull_from_peers(selected, &dest, &SyncSpec::default(), report);
+        dest.close();
+        result
+    }
+
     #[test]
     fn no_discovered_peers_is_ok() {
         let mut report = dummy_report();
-        let opened = open_peer_datastores(&[], &mut report, false).expect("zero peers is a no-op");
-        assert!(opened.is_empty());
+        pull_from_disk(&[], &mut report).expect("zero peers is a no-op");
+        assert!(report.peers.is_empty());
     }
 
     #[test]
@@ -3403,10 +3384,9 @@ mod peer_isolation_tests {
         ));
         let db = peer_db("dev-missing", "host-missing", missing);
         let mut report = dummy_report();
-        let err =
-            open_peer_datastores(&[db], &mut report, false).expect_err("missing file must be Err");
+        let err = pull_from_disk(&[db], &mut report).expect_err("missing file must be Err");
         assert!(
-            err.contains("all 1 discovered peers failed to open"),
+            err.contains("all 1 peers failed"),
             "error should report total open failure, got: {err}"
         );
     }
@@ -3420,10 +3400,9 @@ mod peer_isolation_tests {
         ));
         let db = peer_db("dev-bad", "host-bad", bad);
         let mut report = dummy_report();
-        let err = open_peer_datastores(&[db], &mut report, false)
-            .expect_err("all open failures must be Err");
+        let err = pull_from_disk(&[db], &mut report).expect_err("all open failures must be Err");
         assert!(
-            err.contains("all 1 discovered peers failed to open"),
+            err.contains("all 1 peers failed"),
             "error should report total open failure, got: {err}"
         );
     }
@@ -3456,12 +3435,9 @@ mod peer_isolation_tests {
         let db_bad = peer_db("dev-bad", "host-bad", bad);
         let db_good = peer_db("dev-good", "host-ok", good);
         let mut report = dummy_report();
-        let opened = open_peer_datastores(&[db_bad, db_good], &mut report, false)
-            .expect("partial open failure must be Ok");
-        assert_eq!(opened.len(), 1);
-        for (_, ds) in opened {
-            ds.close();
-        }
+        pull_from_disk(&[db_bad, db_good], &mut report).expect("partial open failure must be Ok");
+        assert_eq!(report.peers_imported(), 1);
+        assert_eq!(report.peers_failed(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3486,14 +3462,14 @@ mod peer_isolation_tests {
         let db_old = peer_db("dev-old", "host-old", old);
         let db_missing = peer_db("dev-missing", "host-missing", missing);
         let mut report = dummy_report();
-        let err = open_peer_datastores(&[db_old, db_missing], &mut report, false)
+        let err = pull_from_disk(&[db_old, db_missing], &mut report)
             .expect_err("hard open failure with no usable peer is Err");
         assert!(
-            err.contains("all 1 discovered peers failed to open"),
+            err.contains("all 1 peers failed"),
             "count must be hard failures only, not discovered paths, got: {err}"
         );
         assert!(
-            !err.contains("all 2 discovered peers failed to open"),
+            !err.contains("all 2 peers failed"),
             "must not count the version-mismatch skip as an open failure, got: {err}"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -3561,16 +3537,14 @@ mod peer_isolation_tests {
 
         let db = peer_db("dev-v4", "host-v4", path);
         let mut report = dummy_report();
-        let opened = open_peer_datastores(&[db], &mut report, true).expect("v4 peer must open");
-        assert_eq!(opened.len(), 1, "v4 peer must not be skipped: {report:?}");
-
         let dest = Datastore::new_in_memory(false);
-        let remotes: Vec<(&RemoteDb, &dyn AccessMethod)> = opened
-            .iter()
-            .map(|(db, ds)| (db, ds as &dyn AccessMethod))
-            .collect();
-        pull_from_remotes(&remotes, &dest, &SyncSpec::default(), &mut report, false)
+        pull_from_peers(&[db], &dest, &SyncSpec::default(), &mut report)
             .expect("pull from v4 peer must succeed");
+        assert_eq!(
+            report.peers_imported(),
+            1,
+            "v4 peer must not be skipped: {report:?}"
+        );
         let events = dest
             .get_events(
                 "aw-watcher-window_host-v4-synced-from-host-v4",
@@ -3580,9 +3554,6 @@ mod peer_isolation_tests {
             )
             .unwrap();
         assert_eq!(events.len(), 3);
-        for (_, ds) in opened {
-            ds.close();
-        }
         dest.close();
     }
 
@@ -3594,8 +3565,7 @@ mod peer_isolation_tests {
         ));
         let db = peer_db("dev-failed", "host-failed", dir.join("nope.db"));
         let mut report = dummy_report();
-        let _err =
-            open_peer_datastores(&[db], &mut report, true).expect_err("missing file must be Err");
+        let _err = pull_from_disk(&[db], &mut report).expect_err("missing file must be Err");
         assert_eq!(report.peers.len(), 1, "one peer entry expected");
         let peer = &report.peers[0];
         assert_eq!(peer.device_id, "dev-failed");
@@ -3621,7 +3591,7 @@ mod peer_isolation_tests {
         }
         let db = peer_db("dev-old", "host-old", old.clone());
         let mut report = dummy_report();
-        open_peer_datastores(&[db], &mut report, true)
+        pull_from_disk(&[db], &mut report)
             .expect("version-skip only must be Ok (no hard failures)");
         assert_eq!(report.peers.len(), 1, "one peer entry expected");
         let peer = &report.peers[0];

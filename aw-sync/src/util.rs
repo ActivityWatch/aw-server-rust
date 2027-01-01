@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 // Only used by the binary (main.rs) and the Android entrypoint, so these are
 // dead code in the plain library build.
@@ -87,6 +88,7 @@ pub fn host_for_url(host: &str) -> String {
 mod tests {
     use super::{get_server_config, host_for_url, is_loopback_host};
     use std::fs;
+    use std::path::Path;
 
     #[test]
     fn reads_port_and_api_key_from_config_override() {
@@ -257,6 +259,142 @@ mod tests {
         assert_eq!(selected, vec![a, b]);
     }
 
+    /// The daemon repeats the choice on every pass, so only a new one is news.
+    #[test]
+    fn an_unchanged_selection_is_not_news() {
+        let db = |path: &str, size| super::RemoteDb {
+            hostname: "host".into(),
+            device_id: "device-selection-news".into(),
+            path: path.into(),
+            size,
+        };
+        let changed = |winner: &super::RemoteDb, losers: &[super::RemoteDb]| {
+            super::selection_changed(Path::new("/s"), "device-selection-news", winner, losers)
+        };
+        let (a, b, c) = (
+            db("/s/a/d/sync.db", 9),
+            db("/s/b/d/sync.db", 5),
+            db("/s/c/d/sync.db", 1),
+        );
+        assert!(changed(&a, &[b.clone(), c.clone()]));
+        assert!(!changed(&a, &[c.clone(), b.clone()]), "order doesn't count");
+        assert!(
+            !changed(&db("/s/a/d/sync.db", 99), &[b.clone(), c.clone()]),
+            "nor does size"
+        );
+        assert!(changed(&b, &[a.clone(), c.clone()]));
+        assert!(changed(&b, &[a]));
+    }
+
+    /// A pass looks at the folder twice, and only the first look also sees the
+    /// legacy layout. The second must not make the next pass's choice look new.
+    #[test]
+    fn a_device_in_both_layouts_is_logged_once() {
+        let root = temp_sync_root();
+        let device = "device-both-layouts";
+        write_remote_db(&root, "host", device, 64);
+        write_remote_db(&root, "host-old", device, 8);
+        fs::create_dir_all(root.join(device)).unwrap();
+        fs::write(root.join(device).join("test.db"), [0u8; 16]).unwrap();
+
+        let selection = crate::sync::discover_peers(&root, "own-device").unwrap();
+        let found: Vec<_> = selection.selected.iter().map(|d| d.path.clone()).collect();
+        super::pull_discovery_warnings(&root, Some("own-device"), &found);
+        fs::remove_dir_all(&root).unwrap();
+
+        let losers: Vec<_> = selection.skipped.into_iter().map(|s| s.db).collect();
+        assert_eq!(losers.len(), 2);
+        assert!(!super::selection_changed(
+            &root,
+            device,
+            &selection.selected[0],
+            &losers
+        ));
+    }
+
+    #[test]
+    fn a_returning_duplicate_is_warned_again() {
+        use std::sync::Mutex;
+
+        struct Capture(Mutex<Vec<String>>);
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if record.level() == log::Level::Warn {
+                    self.0.lock().unwrap().push(record.args().to_string());
+                }
+            }
+            fn flush(&self) {}
+        }
+        static LOG: Capture = Capture(Mutex::new(Vec::new()));
+        log::set_logger(&LOG).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+
+        for legacy_duplicate in [false, true] {
+            let root = temp_sync_root();
+            let device = format!("returning-{}", super::unique_test_suffix());
+            let winner = write_remote_db(&root, "host", &device, 64);
+            let duplicate = if legacy_duplicate {
+                let dir = root.join(&device);
+                fs::create_dir_all(&dir).unwrap();
+                let db = dir.join("test.db");
+                fs::write(&db, [0u8; 8]).unwrap();
+                db
+            } else {
+                write_remote_db(&root, "old-host", &device, 8)
+            };
+            let count = || {
+                LOG.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| line.starts_with(&format!("device_id {device} has")))
+                    .count()
+            };
+            let discover = || {
+                let selection = crate::sync::discover_peers(&root, "own-device").unwrap();
+                let found: Vec<_> = selection.selected.iter().map(|d| d.path.clone()).collect();
+                super::pull_discovery_warnings(&root, Some("own-device"), &found);
+            };
+            discover();
+            discover();
+            assert_eq!(count(), 1, "unchanged duplicates should warn once");
+            let other_root = temp_sync_root();
+            crate::sync::discover_peers(&other_root, "own-device").unwrap();
+            discover();
+            assert_eq!(
+                count(),
+                1,
+                "an empty scan of another folder must not reset this one"
+            );
+            fs::remove_dir_all(other_root).unwrap();
+            fs::remove_file(&duplicate).unwrap();
+            discover();
+            assert_eq!(count(), 1, "a single database is not a warning");
+            fs::write(&duplicate, [0u8; 8]).unwrap();
+            discover();
+            assert_eq!(count(), 2, "a returning duplicate must warn again");
+            fs::write(&winner, [0u8; 96]).unwrap();
+            discover();
+            assert_eq!(count(), 2, "size alone must not repeat the warning");
+            fs::remove_file(&winner).unwrap();
+            fs::remove_file(&duplicate).unwrap();
+            discover();
+            assert_eq!(count(), 2, "an absent device is not a duplicate warning");
+            fs::write(&winner, [0u8; 96]).unwrap();
+            fs::write(&duplicate, [0u8; 8]).unwrap();
+            discover();
+            assert_eq!(
+                count(),
+                3,
+                "a fully absent device returning must warn again"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn select_remote_dbs_detailed_reports_duplicate_skips() {
         let winner = super::RemoteDb {
@@ -277,8 +415,10 @@ mod tests {
             path: std::path::PathBuf::from("/sync/host-b/bbb/test.db"),
             size: 1,
         };
-        let selection =
-            super::select_remote_dbs_detailed(vec![winner.clone(), loser.clone(), other.clone()]);
+        let selection = super::select_remote_dbs_detailed(
+            Path::new("/sync"),
+            vec![winner.clone(), loser.clone(), other.clone()],
+        );
         assert_eq!(selection.selected, vec![winner.clone(), other]);
         assert_eq!(selection.skipped.len(), 1);
         assert_eq!(selection.skipped[0].db, loser);
@@ -307,7 +447,10 @@ mod tests {
             path: std::path::PathBuf::from("/sync/host-a/aaa/test.db"),
             size: 64, // larger — but it's the legacy name
         };
-        let selection = super::select_remote_dbs_detailed(vec![test_db.clone(), sync_db.clone()]);
+        let selection = super::select_remote_dbs_detailed(
+            Path::new("/sync"),
+            vec![test_db.clone(), sync_db.clone()],
+        );
 
         assert_eq!(selection.selected.len(), 1, "should collapse to one entry");
         assert_eq!(
@@ -330,7 +473,10 @@ mod tests {
                 path: std::path::Path::new("/sync/aaa").join(name),
                 size,
             };
-            let selection = super::select_remote_dbs_detailed(vec![db(name, 64), db("sync.db", 8)]);
+            let selection = super::select_remote_dbs_detailed(
+                Path::new("/sync"),
+                vec![db(name, 64), db("sync.db", 8)],
+            );
             assert_eq!(selection.selected, vec![db("sync.db", 8)], "{name}");
             assert_eq!(selection.skipped.len(), 1);
         }
@@ -354,8 +500,10 @@ mod tests {
             path: std::path::PathBuf::from("/sync/host-a-old/POCO F8 Ultra/aaa/test.db"),
             size: 64,
         };
-        let selection =
-            super::select_remote_dbs_detailed(vec![small_sync.clone(), large_test.clone()]);
+        let selection = super::select_remote_dbs_detailed(
+            Path::new("/sync"),
+            vec![small_sync.clone(), large_test.clone()],
+        );
 
         assert_eq!(selection.selected.len(), 1);
         assert_eq!(
@@ -597,7 +745,7 @@ pub(crate) struct RemoteSelection {
 /// bucket hostname, so both land in the same destination bucket, and resume
 /// then silently drops the older history. See ActivityWatch/aw-server-rust#683.
 pub(crate) fn select_remote_dbs_by_device_id(dbs: Vec<RemoteDb>) -> Vec<RemoteDb> {
-    select_remote_dbs_detailed(dbs).selected
+    select_remote_dbs(dbs, |_, _, _| {}).selected
 }
 
 /// Index of the database to import among `(path, size)` candidates.
@@ -634,9 +782,28 @@ pub(crate) fn select_best_candidate(candidates: &[(PathBuf, u64)]) -> Option<usi
         .map(|(i, _)| i)
 }
 
+type DuplicateChoices = BTreeMap<String, Vec<PathBuf>>;
+static LAST_SELECTIONS: Mutex<BTreeMap<PathBuf, DuplicateChoices>> = Mutex::new(BTreeMap::new());
+
 /// Same collapse as [`select_remote_dbs_by_device_id`], but keeps the losers
-/// so a `SyncReport` can record `PeerOutcome::Skipped` instead of a log line.
-pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection {
+/// so a `SyncReport` can record `PeerOutcome::Skipped`, and logs them.
+/// `scope` identifies the folder whose complete discovery snapshot `dbs` holds.
+pub(crate) fn select_remote_dbs_detailed(scope: &Path, dbs: Vec<RemoteDb>) -> RemoteSelection {
+    let mut last = LAST_SELECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let choices = last.entry(scope.to_path_buf()).or_default();
+    let present: HashSet<_> = dbs.iter().map(|db| db.device_id.as_str()).collect();
+    choices.retain(|device_id, _| present.contains(device_id.as_str()));
+    drop(last);
+    select_remote_dbs(dbs, |device_id, winner, losers| {
+        log_selection(scope, device_id, winner, losers)
+    })
+}
+
+/// `on_selection` gets each device ID, the database in use and any duplicates.
+fn select_remote_dbs(
+    dbs: Vec<RemoteDb>,
+    on_selection: impl Fn(&str, &RemoteDb, &[RemoteDb]),
+) -> RemoteSelection {
     let mut by_device: HashMap<String, Vec<RemoteDb>> = HashMap::new();
     for db in dbs {
         by_device.entry(db.device_id.clone()).or_default().push(db);
@@ -650,18 +817,10 @@ pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection 
         let winner_idx = select_best_candidate(&candidates).expect("device_id group is non-empty");
         let winner = group.swap_remove(winner_idx);
         let losers: Vec<RemoteDb> = group;
+        // Observe single-database choices too, so a resolved duplicate can
+        // warn again if its old folder returns on a later pass.
+        on_selection(&device_id, &winner, &losers);
         if !losers.is_empty() {
-            let skip_paths: Vec<String> = losers
-                .iter()
-                .map(|d| format!("{} ({} bytes)", d.path.display(), d.size))
-                .collect();
-            warn!(
-                "device_id {device_id} has {} databases; using {} ({} bytes), skipping: {:?}",
-                losers.len() + 1,
-                winner.path.display(),
-                winner.size,
-                skip_paths
-            );
             for db in losers {
                 let reason = format!(
                     "duplicate device_id {device_id}; kept {}",
@@ -680,6 +839,55 @@ pub(crate) fn select_remote_dbs_detailed(dbs: Vec<RemoteDb>) -> RemoteSelection 
     });
     skipped.sort_by(|a, b| a.db.path.cmp(&b.db.path));
     RemoteSelection { selected, skipped }
+}
+
+fn log_selection(scope: &Path, device_id: &str, winner: &RemoteDb, losers: &[RemoteDb]) {
+    let changed = selection_changed(scope, device_id, winner, losers);
+    if losers.is_empty() {
+        return;
+    }
+    let level = if changed {
+        log::Level::Warn
+    } else {
+        log::Level::Debug
+    };
+    let skip_paths: Vec<String> = losers
+        .iter()
+        .map(|d| format!("{} ({} bytes)", d.path.display(), d.size))
+        .collect();
+    log!(
+        level,
+        "device_id {device_id} has {} databases; using {} ({} bytes), skipping: {:?}",
+        losers.len() + 1,
+        winner.path.display(),
+        winner.size,
+        skip_paths
+    );
+}
+
+/// Whether this process last chose differently among this device's databases.
+///
+/// The daemon chooses again on every pass, and saying so once is enough. Sizes
+/// don't count: the database in use grows all the time.
+fn selection_changed(
+    scope: &Path,
+    device_id: &str,
+    winner: &RemoteDb,
+    losers: &[RemoteDb],
+) -> bool {
+    let mut paths: Vec<PathBuf> = losers.iter().map(|d| d.path.clone()).collect();
+    paths.sort_unstable();
+    paths.insert(0, winner.path.clone());
+    let mut scopes = LAST_SELECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let last = scopes.entry(scope.to_path_buf()).or_default();
+    if losers.is_empty() {
+        return last.remove(device_id).is_some();
+    }
+    if last.get(device_id) == Some(&paths) {
+        return false;
+    }
+    last.insert(device_id.to_string(), paths);
+    true
 }
 
 /// 2-level walker: `{sync_directory}/{x}/*.db`.
@@ -763,6 +971,16 @@ pub(crate) fn find_remotes_nonlocal_selection(
     device_id: &str,
     sync_db: Option<&PathBuf>,
 ) -> std::io::Result<RemoteSelection> {
+    find_remotes_nonlocal_dbs(sync_directory, device_id, sync_db)
+        .map(|dbs| select_remote_dbs_detailed(sync_directory, dbs))
+}
+
+/// Same as [`find_remotes_nonlocal`], before choosing one database per device.
+pub(crate) fn find_remotes_nonlocal_dbs(
+    sync_directory: &Path,
+    device_id: &str,
+    sync_db: Option<&PathBuf>,
+) -> std::io::Result<Vec<RemoteDb>> {
     let remotes_all = find_remotes(sync_directory)?;
     let filtered: Vec<PathBuf> = remotes_all
         .into_iter()
@@ -777,7 +995,7 @@ pub(crate) fn find_remotes_nonlocal_selection(
             }
         })
         .collect();
-    Ok(paths_to_remote_selection(filtered))
+    Ok(paths_to_remote_dbs(filtered))
 }
 
 /// A unique suffix for test temp paths: process id, time, and a per-process counter.
@@ -801,15 +1019,15 @@ pub(crate) fn unique_test_suffix() -> String {
 /// Collapse `{…}/{device_id}/*.db` paths to the largest file per device_id.
 #[cfg(test)]
 fn select_db_paths_by_device_id(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    paths_to_remote_selection(paths)
+    select_remote_dbs(paths_to_remote_dbs(paths), |_, _, _| {})
         .selected
         .into_iter()
         .map(|d| d.path)
         .collect()
 }
 
-fn paths_to_remote_selection(paths: Vec<PathBuf>) -> RemoteSelection {
-    let dbs: Vec<RemoteDb> = paths
+fn paths_to_remote_dbs(paths: Vec<PathBuf>) -> Vec<RemoteDb> {
+    paths
         .into_iter()
         .filter_map(|path| {
             let device_id = path.parent()?.file_name()?.to_str()?.to_string();
@@ -828,8 +1046,7 @@ fn paths_to_remote_selection(paths: Vec<PathBuf>) -> RemoteSelection {
                 size,
             })
         })
-        .collect();
-    select_remote_dbs_detailed(dbs)
+        .collect()
 }
 
 /// How a database sits in the sync folder.
@@ -881,13 +1098,29 @@ pub struct SyncDirEntry {
 
 impl SyncDirEntry {
     pub fn diagnostic_line(&self) -> String {
-        let size = self
-            .db_size
-            .map(format_bytes)
-            .unwrap_or_else(|| "-".to_string());
+        self.format_diagnostic(true)
+    }
+
+    // File growth is not a discovery change. Status keeps the size column,
+    // but repeated daemon warnings describe only the layout and paths.
+    fn discovery_line(&self) -> String {
+        self.format_diagnostic(false)
+    }
+
+    fn format_diagnostic(&self, include_size: bool) -> String {
+        let size = if include_size {
+            format!(
+                "  {}",
+                self.db_size
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "-".to_string())
+            )
+        } else {
+            String::new()
+        };
         let layout = self.layout.map(|l| l.as_str()).unwrap_or("-");
         let mut line = format!(
-            "  [{:<12} {layout}] {}  {size}",
+            "  [{:<12} {layout}] {}{size}",
             self.kind.as_str(),
             self.path.display()
         );
@@ -1318,7 +1551,7 @@ pub fn pull_discovery_warnings(
             );
         } else {
             for entry in &scan {
-                lines.push(entry.diagnostic_line());
+                lines.push(entry.discovery_line());
             }
         }
     } else {
@@ -1338,7 +1571,7 @@ pub fn pull_discovery_warnings(
                 unreadable.len()
             ));
             for entry in unreadable {
-                lines.push(entry.diagnostic_line());
+                lines.push(entry.discovery_line());
             }
         }
         if !missed.is_empty() {
@@ -1347,7 +1580,7 @@ pub fn pull_discovery_warnings(
                 missed.len()
             ));
             for entry in missed {
-                lines.push(entry.diagnostic_line());
+                lines.push(entry.discovery_line());
             }
         }
     }

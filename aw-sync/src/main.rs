@@ -36,6 +36,9 @@ mod sync;
 mod sync_wrapper;
 mod util;
 
+/// How long the daemon waits between two passes.
+const DEFAULT_INTERVAL_SECS: u64 = 300;
+
 #[derive(Parser)]
 #[clap(version = "0.1", author = "Erik Bjäreholt")]
 struct Opts {
@@ -80,6 +83,10 @@ enum Commands {
     /// Daemon subcommand
     /// Starts aw-sync as a daemon, which will sync every 5 minutes.
     Daemon {
+        /// Seconds to wait between two passes.
+        #[clap(long, default_value_t = DEFAULT_INTERVAL_SECS, value_parser = clap::value_parser!(u64).range(1..))]
+        interval: u64,
+
         /// Date to start syncing from.
         /// If not specified, start from beginning.
         /// Format: YYYY-MM-DD
@@ -298,6 +305,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // if opts.command is None, then we're using the default subcommand (Daemon)
     match opts.command.unwrap_or(Commands::Daemon {
+        interval: DEFAULT_INTERVAL_SECS,
         start_date: None,
         buckets: None,
         mode: None,
@@ -305,6 +313,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }) {
         // Start daemon
         Commands::Daemon {
+            interval,
             start_date,
             buckets,
             mode,
@@ -343,6 +352,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 effective_buckets,
                 sync_db,
                 effective_mode,
+                Duration::from_secs(interval),
             )?;
         }
         // Perform sync
@@ -481,6 +491,7 @@ fn daemon(
     buckets: Option<Vec<String>>,
     sync_db: Option<PathBuf>,
     mode: sync::SyncMode,
+    interval: Duration,
 ) -> Result<(), Box<dyn Error>> {
     let (tx, rx) = channel();
 
@@ -510,20 +521,21 @@ fn daemon(
     loop {
         match sync::sync_run(client, &sync_spec, mode) {
             Ok(report) => {
-                info!("{}", report.summary_message());
+                info!("{}", report.short_summary_message());
                 aw_sync_persist(&report);
             }
             Err(e) => {
                 // A failed cycle (server not yet listening at login, sync folder
                 // briefly unavailable) is retried on the next tick. Exiting here
                 // made aw-qt restart the daemon until it gave up with a dialog.
-                error!("Error during sync cycle, retrying in 5 minutes: {}", e);
+                error!("Error during sync cycle, retrying in {interval:?}: {e}");
             }
         }
 
-        info!("Sync pass done, sleeping for 5 minutes");
+        release_freed_memory();
+        info!("Sync pass done, sleeping for {interval:?}");
 
-        match rx.recv_timeout(Duration::from_secs(300)) {
+        match rx.recv_timeout(interval) {
             Ok(_) | Err(RecvTimeoutError::Disconnected) => {
                 info!("Termination signal received, shutting down.");
                 break;
@@ -535,6 +547,16 @@ fn daemon(
     }
 
     Ok(())
+}
+
+/// Give what the pass freed back to the system. glibc keeps it otherwise, and
+/// the daemon does nothing until the next pass.
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` is thread-safe and has no preconditions.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 fn aw_sync_persist(report: &sync::SyncReport) {
@@ -568,6 +590,13 @@ mod tests {
             }
             _ => panic!("expected daemon"),
         }
+
+        let opts = Opts::try_parse_from(["aw-sync", "daemon", "--interval", "2"]).unwrap();
+        assert!(matches!(
+            opts.command,
+            Some(Commands::Daemon { interval: 2, .. })
+        ));
+        assert!(Opts::try_parse_from(["aw-sync", "daemon", "--interval", "0"]).is_err());
 
         let opts = Opts::try_parse_from(["aw-sync", "dedupe", "--bucket", "y,z"]).unwrap();
         match opts.command {

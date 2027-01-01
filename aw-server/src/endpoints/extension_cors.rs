@@ -6,6 +6,12 @@
 //! that any installed extension can talk to the local API, with no host
 //! permission and therefore no install-time prompt naming ActivityWatch.
 //!
+//! Safari's extension origins are random as well, so
+//! `safari-web-extension://.*` is allowed and scoped the same way. Safari sends
+//! that origin with every `POST`, even when the user has given the extension
+//! access to the server's address and Safari itself skips CORS. Its `GET`s then
+//! carry no origin, so they are not scoped.
+//!
 //! Chrome extension IDs are stable, but the testing profile still allows any
 //! `chrome-extension://` origin (the same wildcard), so it gets the same
 //! scoping as Firefox. Without this, every installed Chrome extension has full
@@ -26,7 +32,7 @@
 //! # Accepted limitation
 //!
 //! The bucket prefix is a coarse scope, not an origin-to-bucket ownership
-//! boundary. Any wildcard-matched Firefox extension can still create or send
+//! boundary. Any wildcard-matched extension can still create or send
 //! heartbeats to another existing `aw-watcher-web-*` bucket. This preserves
 //! the official watcher's zero-configuration flow while blocking writes to
 //! other watcher types; eliminating web-bucket poisoning requires pairing an
@@ -77,7 +83,11 @@ use crate::endpoints::HttpErrorJson;
 static FAIRING_ROUTE_BASE: &str = "/extension_cors_fairing";
 
 /// Schemes of the origins covered by the built-in extension wildcards.
-const EXTENSION_ORIGIN_SCHEMES: &[&str] = &["moz-extension://", "chrome-extension://"];
+const EXTENSION_ORIGIN_SCHEMES: &[&str] = &[
+    "moz-extension://",
+    "chrome-extension://",
+    "safari-web-extension://",
+];
 
 /// The origin of the official `aw-watcher-web` Chrome extension. Its popup
 /// queries the time per website (`POST /api/0/query`), which is allowed in
@@ -154,8 +164,8 @@ impl ExtensionCorsScope {
     }
 }
 
-/// Origins matched by the built-in extension wildcards (`moz-extension://.*`
-/// and, in testing mode, `chrome-extension://.*`).
+/// Origins matched by the built-in extension wildcards (`moz-extension://.*`,
+/// `safari-web-extension://.*` and, in testing mode, `chrome-extension://.*`).
 fn is_extension_origin(origin: &str) -> bool {
     let origin = origin.to_ascii_lowercase();
     EXTENSION_ORIGIN_SCHEMES
@@ -573,6 +583,73 @@ mod tests {
             .dispatch();
         assert_eq!(res.status(), Status::Ok, "heartbeat blocked");
         assert_eq!(allow_origin(&res).as_deref(), Some(EXT_ORIGIN));
+    }
+
+    /// Safari's extension gets what aw-watcher-web needs, and nothing else.
+    #[test]
+    fn test_safari_extension_origin_scoped_to_watcher_endpoints() {
+        use rocket::http::Method;
+
+        let client = client();
+        let origin = "safari-web-extension://f021c27a-d631-4366-8209-22b35217d10a";
+        let bucket = "/api/0/buckets/aw-watcher-web-safari_testhost";
+        let heartbeat = format!("{bucket}/heartbeat?pulsetime=60");
+
+        let res = client
+            .options(heartbeat.as_str())
+            .header(Header::new("Host", "localhost:5600"))
+            .header(Header::new("Origin", origin))
+            .header(Header::new("Access-Control-Request-Method", "POST"))
+            .header(Header::new(
+                "Access-Control-Request-Headers",
+                "content-type",
+            ))
+            .dispatch();
+        assert_eq!(allow_origin(&res).as_deref(), Some(origin), "preflight");
+
+        for (method, path, body) in [
+            (Method::Get, "/api/0/info", ""),
+            (
+                Method::Post,
+                bucket,
+                r#"{"type":"web.tab.current","client":"aw-client-web","hostname":"testhost"}"#,
+            ),
+            (
+                Method::Post,
+                heartbeat.as_str(),
+                r#"{"timestamp":"2027-01-01T09:00:00+00:00","duration":0,
+                    "data":{"url":"https://example.com","title":"Example","audible":false,
+                    "incognito":false,"tabCount":1}}"#,
+            ),
+        ] {
+            let res = client
+                .req(method, path)
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "localhost:5600"))
+                .header(Header::new("Origin", origin))
+                .body(body)
+                .dispatch();
+            assert_eq!(res.status(), Status::Ok, "{method} {path}");
+            assert_eq!(allow_origin(&res).as_deref(), Some(origin));
+        }
+
+        for (method, path) in [
+            (Method::Get, "/api/0/export"),
+            (Method::Post, "/api/0/import"),
+            (Method::Post, "/api/0/query"),
+            (Method::Delete, bucket),
+            (Method::Post, "/api/0/buckets/aw-watcher-window_testhost"),
+        ] {
+            let res = client
+                .req(method, path)
+                .header(ContentType::JSON)
+                .header(Header::new("Host", "localhost:5600"))
+                .header(Header::new("Origin", origin))
+                .body("{}")
+                .dispatch();
+            assert_eq!(res.status(), Status::Forbidden, "{method} {path}");
+            assert_eq!(allow_origin(&res), None, "{method} {path}");
+        }
     }
 
     /// A wildcard-matched extension must not create or write to buckets owned

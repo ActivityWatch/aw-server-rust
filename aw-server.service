@@ -16,6 +16,10 @@
 [Service]
 Type=notify
 ExecStart=aw-server
+Restart=on-failure
+RestartSec=5
+# The first start may have to import an old database, which can take long
+TimeoutStartSec=infinity
 
 [Unit]
 Description=ActivityWatch Server (Rust implementation)

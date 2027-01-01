@@ -1257,6 +1257,28 @@ pub fn format_bytes(n: u64) -> String {
     }
 }
 
+/// The folders that hold databases of one device, each named once. A file syncer's
+/// conflict copy beside `sync.db` is no second folder, and no pull imports it.
+pub(crate) fn device_folders(entries: &[&SyncDirEntry]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .filter(|e| {
+            seen.insert(
+                e.db_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .unwrap_or(&e.path),
+            )
+        })
+        .map(|e| {
+            e.hostname_folder
+                .clone()
+                .unwrap_or_else(|| e.path.display().to_string())
+        })
+        .collect()
+}
+
 /// Warn-lines for a pull that found no remotes, missed peers, or could not scan directories.
 ///
 /// `local_device_id` is `None` when the local server was not contacted
@@ -1363,18 +1385,11 @@ pub fn pull_discovery_warnings(
         }
     }
     for (did, group) in by_device {
-        if group.len() > 1 {
-            let folders: Vec<String> = group
-                .iter()
-                .map(|e| {
-                    e.hostname_folder
-                        .clone()
-                        .unwrap_or_else(|| e.path.display().to_string())
-                })
-                .collect();
+        let folders = device_folders(&group);
+        if folders.len() > 1 {
             lines.push(format!(
                 "device_id {did} appears under {} folders: {} — pulling both can truncate history (see ActivityWatch/aw-server-rust#683)",
-                group.len(),
+                folders.len(),
                 folders.join(", ")
             ));
         }
@@ -1388,7 +1403,7 @@ pub fn pull_discovery_warnings(
 /// Opens like a pull does (`immutable=1`): with `SQLITE_OPEN_READ_ONLY` alone,
 /// SQLite creates `-wal`/`-shm` next to a WAL database and can't remove them
 /// again, so a doctor command would leave files in other devices' folders. Only
-/// when a `-wal` is already there is it opened normally, to see what is in it.
+/// our own staging uses normal read-only locking, including before a WAL exists.
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone)]
 pub struct DbInspect {
@@ -1407,17 +1422,20 @@ pub struct BucketInspect {
 }
 
 #[cfg(feature = "cli")]
-pub fn inspect_sync_db(path: &Path) -> Result<DbInspect, String> {
+pub fn inspect_sync_db(path: &Path, kind: SyncEntryKind) -> Result<DbInspect, String> {
     use rusqlite::{Connection, OpenFlags};
 
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    let conn = match path.to_str() {
-        Some(p) if !Path::new(&wal).exists() => Connection::open_with_flags(
+    let conn = if kind == SyncEntryKind::OwnStaging {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    } else {
+        // The URI needs a UTF-8 path. Without one, a plain open is no substitute.
+        let p = path
+            .to_str()
+            .ok_or_else(|| format!("not read, its path is not UTF-8: {}", path.display()))?;
+        Connection::open_with_flags(
             aw_datastore::sqlite_readonly_uri(p),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        ),
-        _ => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY),
+        )
     }
     .map_err(|e| format!("failed to open {} read-only: {e}", path.display()))?;
 
@@ -1563,6 +1581,29 @@ mod scan_tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_conflict_copy_is_not_a_second_folder() {
+        let root = temp_sync_dir();
+        let peer = "41662faa-aaaa-bbbb-cccc-dddddddddddd";
+        let dir = root.join("host-a").join(peer);
+        touch_db(&dir.join("sync.db"), 64);
+        touch_db(
+            &dir.join("sync.sync-conflict-20261220-101010-ABCDEFG.db"),
+            273,
+        );
+
+        let one = pull_discovery_warnings(&root, None, &[dir.join("sync.db")]).join("\n");
+        assert!(!one.contains("appears under"), "one folder: {one}");
+
+        touch_db(&root.join("host-b").join(peer).join("sync.db"), 9);
+        let two = pull_discovery_warnings(&root, None, &[dir.join("sync.db")]).join("\n");
+        assert!(
+            two.contains("appears under 2 folders: host-a, host-b"),
+            "each folder once: {two}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1823,7 +1864,7 @@ mod scan_tests {
         .unwrap();
         conn.close().unwrap();
 
-        inspect_sync_db(&db_path).unwrap();
+        inspect_sync_db(&db_path, SyncEntryKind::Peer).unwrap();
 
         let names: Vec<_> = fs::read_dir(&root)
             .unwrap()
@@ -1831,6 +1872,98 @@ mod scan_tests {
             .collect();
         assert_eq!(names, ["sync.db"]);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Linux only: macOS and Windows don't allow such a file name.
+    #[cfg(all(feature = "cli", target_os = "linux"))]
+    #[test]
+    fn inspect_sync_db_adds_nothing_beside_a_peer_db_with_a_non_utf8_name() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = temp_sync_dir();
+        fs::create_dir_all(&root).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.db");
+        let conn = rusqlite::Connection::open(root.join("sync.db")).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE buckets (id INTEGER PRIMARY KEY, name TEXT, hostname TEXT);
+             CREATE TABLE events (id INTEGER PRIMARY KEY, bucketrow INTEGER, endtime INTEGER);",
+        )
+        .unwrap();
+        conn.close().unwrap();
+        fs::rename(root.join("sync.db"), root.join(name)).unwrap();
+
+        let result = inspect_sync_db(&root.join(name), SyncEntryKind::Peer);
+
+        let names: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [name]);
+        assert!(result.unwrap_err().contains("not UTF-8"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A file syncer copies `sync.db-wal` along while the other device writes.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn inspect_sync_db_adds_nothing_beside_a_peers_wal() {
+        let root = temp_sync_dir();
+        let (owner, peer) = (root.join("owner"), root.join("peer"));
+        fs::create_dir_all(&owner).unwrap();
+        fs::create_dir_all(&peer).unwrap();
+        let conn = rusqlite::Connection::open(owner.join("sync.db")).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE buckets (id INTEGER PRIMARY KEY, name TEXT, hostname TEXT);
+             CREATE TABLE events (id INTEGER PRIMARY KEY, bucketrow INTEGER, endtime INTEGER);
+             INSERT INTO buckets (name, hostname) VALUES ('old', 'phone');
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO buckets (name, hostname) VALUES ('in-wal', 'phone');",
+        )
+        .unwrap();
+        for name in ["sync.db", "sync.db-wal"] {
+            fs::copy(owner.join(name), peer.join(name)).unwrap();
+        }
+
+        let info = inspect_sync_db(&peer.join("sync.db"), SyncEntryKind::Peer).unwrap();
+        assert_eq!(info.bucket_count, 1, "what a pull reads");
+        let mut names: Vec<_> = fs::read_dir(&peer)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["sync.db", "sync.db-wal"]);
+
+        let own = inspect_sync_db(&owner.join("sync.db"), SyncEntryKind::OwnStaging).unwrap();
+        assert_eq!(own.bucket_count, 2, "our own staging is read with its WAL");
+        drop(conn);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn inspect_own_staging_respects_writer_lock_without_a_wal() {
+        let root = temp_sync_dir();
+        let db_path = root.join("sync.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE buckets (id INTEGER PRIMARY KEY, name TEXT, hostname TEXT);
+             CREATE TABLE events (id INTEGER PRIMARY KEY, bucketrow INTEGER, endtime INTEGER);
+             INSERT INTO buckets (name, hostname) VALUES ('old', 'local');
+             BEGIN EXCLUSIVE;",
+        )
+        .unwrap();
+        assert!(!root.join("sync.db-wal").exists());
+
+        let result = inspect_sync_db(&db_path, SyncEntryKind::OwnStaging);
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            result.unwrap_err().contains("database is locked"),
+            "own staging must use SQLite locking even before a WAL exists"
+        );
+        drop(conn);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(feature = "cli")]
@@ -1869,7 +2002,7 @@ mod scan_tests {
             .unwrap();
         }
 
-        let info = inspect_sync_db(&db_path).unwrap();
+        let info = inspect_sync_db(&db_path, SyncEntryKind::Peer).unwrap();
         assert_eq!(info.hostname.as_deref(), Some("POCO F8 Ultra"));
         assert_eq!(info.bucket_count, 1);
         assert_eq!(info.event_count, 1);

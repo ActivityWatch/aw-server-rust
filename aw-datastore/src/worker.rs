@@ -28,6 +28,7 @@ use crate::legacy_import::{
 };
 use crate::privacy_filter::PrivacyFilterEngine;
 use crate::request_channel;
+use crate::salvage::{forget_source, has_unfinished_replacement, is_unreadable, lock, salvage};
 use crate::DatastoreError;
 use crate::DatastoreInstance;
 use crate::DatastoreMethod;
@@ -183,8 +184,8 @@ fn spawn_integrity_check(path: String, damaged: Arc<AtomicBool>) {
 }
 
 /// Repair a database that failed the integrity check, if only its indexes are
-/// damaged. Otherwise say what the user can do.
-fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
+/// damaged. Otherwise say what the user can do, unless the events are saved next.
+fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64, salvage_next: bool) -> bool {
     let start = std::time::Instant::now();
     match rebuild_indexes(conn, path) {
         Ok(copy) => {
@@ -204,6 +205,10 @@ fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
             }
             true
         }
+        Err(e) if salvage_next => {
+            warn!("Could not repair {path} by rebuilding its indexes ({e}).");
+            false
+        }
         Err(e) => {
             error!(
                 "Could not repair {path} by rebuilding its indexes ({e}). \
@@ -214,6 +219,72 @@ fn repair(conn: &mut Connection, path: &str, repairs: &AtomicU64) -> bool {
             );
             false
         }
+    }
+}
+
+/// Save the readable events of a database the server can't start with.
+fn salvage_or_panic(path: &str) {
+    let start = std::time::Instant::now();
+    let lock = lock(path);
+    let needs_salvage = || {
+        has_unfinished_replacement(path)
+            || is_unreadable(path)
+            || !quick_check(path).is_ok_and(|problems| problems.is_empty())
+    };
+    if lock.is_ok() && !needs_salvage() {
+        info!("Another process has just saved the events of {path}");
+        return;
+    }
+    match lock.and_then(|_lock| salvage(path)) {
+        Ok(saved) => {
+            let lost = match saved.lost {
+                Some(lost) => format!("{lost} could not be read"),
+                None => "the damaged part could not be read".to_string(),
+            };
+            error!(
+                "The database {path} was damaged. Saved {} events into a new file in {:.2?}; {lost}. \
+                 The damaged file was kept as {}.",
+                saved.events,
+                start.elapsed(),
+                saved.copy.display()
+            );
+        }
+        Err(e) => panic!(
+            "The database {path} is damaged and could not be saved: {e}. Back up the file, then \
+             recover it with `sqlite3 <db> .recover | sqlite3 <new db>` \
+             (https://sqlite.org/recovery.html) or restore a backup."
+        ),
+    }
+}
+
+/// Settings SQLite does not keep in the file, and the switch to WAL.
+fn configure(conn: &Connection, method: &DatastoreMethod, read_only: bool) {
+    // System SQLite may default to foreign keys off; match the bundled build
+    // explicitly before opening any transaction.
+    conn.pragma_update(None, "foreign_keys", true)
+        .expect("Failed to enable foreign key enforcement");
+
+    // Set busy timeout to handle concurrent access on systems with strict file locking (e.g., Windows)
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("Failed to set busy timeout");
+
+    // WAL / synchronous=FULL are writes. Skip them on a peer file: a pull
+    // must not create `-wal`/`-shm` in a directory this device does not
+    // own (ActivityWatch/aw-server-rust#693). In-memory databases ignore
+    // the request (journal_mode stays "memory").
+    if !read_only {
+        let journal_mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .expect("Failed to query journal_mode");
+        if !matches!(method, DatastoreMethod::Memory()) && journal_mode != "wal" {
+            warn!("Failed to enable WAL (journal_mode={journal_mode}), continuing without it");
+        }
+        conn.pragma_update(None, "synchronous", "FULL")
+            .expect("Failed to set synchronous=FULL");
+        // Overwrite deleted events. SQLite only marks their space as free
+        // otherwise, and the text stays readable in the file.
+        conn.pragma_update_and_check(None, "secure_delete", "ON", |_| Ok(()))
+            .expect("Failed to set secure_delete=ON");
     }
 }
 
@@ -414,7 +485,7 @@ const MAX_UNCOMMITTED_EVENTS: usize = 100;
 /// The worker's in-memory PrivacyFilterEngine is the only thing that actually
 /// filters inserts/heartbeats, so every write/delete of this key (and startup)
 /// must reload the engine. RefreshPrivacyFilter exists for explicit reloads.
-const PRIVACY_FILTERS_KEY: &str = "settings.privacy_filters";
+pub(crate) const PRIVACY_FILTERS_KEY: &str = "settings.privacy_filters";
 const STOPWATCH_BUCKET_TYPE: &str = "general.stopwatch";
 
 /// Resync the bucket cache with the database after a failed commit.
@@ -521,6 +592,8 @@ struct DatastoreWorker {
     /// one starts a new event, so that the time of the dropped one isn't counted
     /// for what was there before.
     dropped_heartbeat: HashSet<String>,
+    /// Whether to start with what is left of a file that is too damaged to open.
+    salvage: bool,
     /// The database is damaged and could not be repaired.
     beyond_repair: bool,
     /// Buckets whose last heartbeat failed in such a database, most likely
@@ -553,6 +626,7 @@ impl DatastoreWorker {
             writes_failing: Arc::default(),
             last_heartbeat: HashMap::new(),
             dropped_heartbeat: HashSet::new(),
+            salvage: true,
             beyond_repair: false,
             failed_heartbeat: HashSet::new(),
             privacy_engine: PrivacyFilterEngine::new(vec![]),
@@ -613,6 +687,9 @@ impl DatastoreWorker {
                 Connection::open_in_memory().expect("Failed to create in-memory datastore")
             }
             DatastoreMethod::File(path) => {
+                if self.salvage && (has_unfinished_replacement(path) || is_unreadable(path)) {
+                    salvage_or_panic(path);
+                }
                 Connection::open(path).expect("Failed to create datastore")
             }
             DatastoreMethod::FileReadOnly(path) => {
@@ -648,40 +725,7 @@ impl DatastoreWorker {
             self.write_protected.store(true, Ordering::SeqCst);
         }
 
-        // System SQLite may default to foreign keys off; match the bundled build
-        // explicitly before opening any transaction.
-        conn.pragma_update(None, "foreign_keys", true)
-            .expect("Failed to enable foreign key enforcement");
-
-        // Set busy timeout to handle concurrent access on systems with strict file locking (e.g., Windows)
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .expect("Failed to set busy timeout");
-
-        // WAL / synchronous=FULL are writes. Skip them on a peer file: a pull
-        // must not create `-wal`/`-shm` in a directory this device does not
-        // own (ActivityWatch/aw-server-rust#693). In-memory databases ignore
-        // the request (journal_mode stays "memory").
-        if !read_only {
-            let journal_mode: String = conn
-                .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-                .expect("Failed to query journal_mode");
-            if !matches!(&method, DatastoreMethod::Memory()) && journal_mode != "wal" {
-                warn!("Failed to enable WAL (journal_mode={journal_mode}), continuing without it");
-            }
-            conn.pragma_update(None, "synchronous", "FULL")
-                .expect("Failed to set synchronous=FULL");
-            // Overwrite deleted events. SQLite only marks their space as free
-            // otherwise, and the text stays readable in the file.
-            conn.pragma_update_and_check(None, "secure_delete", "ON", |_| Ok(()))
-                .expect("Failed to set secure_delete=ON");
-        }
-
-        // After the WAL switch: that needs an exclusive lock a concurrent
-        // reader would hold up. Encrypted files would need the key; skipped.
-        let mut damaged = Arc::new(AtomicBool::new(false));
-        if let DatastoreMethod::File(path) = &method {
-            spawn_integrity_check(path.clone(), damaged.clone());
-        }
+        configure(&conn, &method, read_only);
 
         let mut ds = match (DatastoreInstance::new(&conn, !read_only), &method) {
             // Loading the buckets reads a whole index. If that is what is
@@ -690,13 +734,27 @@ impl DatastoreWorker {
                 if quick_check(path).is_ok_and(|problems| !problems.is_empty()) =>
             {
                 error!("Failed to load the buckets of {path}, which is damaged: {e:?}");
-                repair(&mut conn, path, &self.repairs);
-                // The check above may still be reading the old state.
-                damaged = Arc::default();
+                if !repair(&mut conn, path, &self.repairs, self.salvage) && self.salvage {
+                    drop(conn);
+                    salvage_or_panic(path);
+                    conn = Connection::open(path).expect("Failed to open the new datastore");
+                    configure(&conn, &method, read_only);
+                }
                 DatastoreInstance::new(&conn, true).unwrap()
             }
             (ds, _) => ds.unwrap(),
         };
+
+        // After the WAL switch: that needs an exclusive lock a concurrent
+        // reader would hold up. And after the repairs above, which it would
+        // hold up too. Encrypted files would need the key; skipped.
+        let damaged = Arc::new(AtomicBool::new(false));
+        if let DatastoreMethod::File(path) = &method {
+            if self.salvage && !self.write_protected.load(Ordering::SeqCst) {
+                forget_source(path);
+            }
+            spawn_integrity_check(path.clone(), damaged.clone());
+        }
 
         // A durable migration request survives a process dying between path
         // resolution and actual Python import (including embedded/Tauri startup).
@@ -806,7 +864,7 @@ impl DatastoreWorker {
         loop {
             if let DatastoreMethod::File(path) = &method {
                 if damaged.swap(false, Ordering::AcqRel) {
-                    if repair(&mut conn, path, &self.repairs) {
+                    if repair(&mut conn, path, &self.repairs, false) {
                         // Queries answered from a damaged index may have left
                         // wrong time spans in the bucket cache.
                         if let Err(e) = ds.reload_buckets(&conn) {
@@ -1416,6 +1474,17 @@ impl Datastore {
         )
     }
 
+    /// Like [`Datastore::new`], for a file that is only a copy of another
+    /// database. If it is damaged it must be written anew: what is left of it
+    /// would pass for the whole, and nobody would fill the gaps.
+    pub fn new_without_salvage(dbpath: String) -> Self {
+        Datastore::_new_with(
+            DatastoreMethod::File(dbpath),
+            LegacyImportOptions::default(),
+            false,
+        )
+    }
+
     /// Like [`Datastore::new`], but with full control over the legacy
     /// import behavior (forcing it, overriding the lookup path). Used by
     /// `aw-server --import-legacy` / `--legacy-dbpath`.
@@ -1546,6 +1615,14 @@ impl Datastore {
     }
 
     fn _new_internal(method: DatastoreMethod, legacy_import_opts: LegacyImportOptions) -> Self {
+        Datastore::_new_with(method, legacy_import_opts, true)
+    }
+
+    fn _new_with(
+        method: DatastoreMethod,
+        legacy_import_opts: LegacyImportOptions,
+        salvage: bool,
+    ) -> Self {
         let (requester, responder) =
             request_channel::channel::<Command, Result<Response, DatastoreError>>();
         let repairs = Arc::new(AtomicU64::new(0));
@@ -1558,6 +1635,7 @@ impl Datastore {
             let mut di = DatastoreWorker::new(responder, legacy_import_opts, worker_flag);
             di.repairs = worker_repairs;
             di.writes_failing = worker_writes_failing;
+            di.salvage = salvage;
             di.work_loop(method);
         });
         Datastore {
@@ -2048,8 +2126,9 @@ mod sqlite_readonly_uri_tests {
 
 #[cfg(test)]
 mod integrity_tests {
-    use super::{quick_check, rebuild_indexes, Datastore};
+    use super::{is_unreadable, quick_check, rebuild_indexes, salvage, Datastore};
     use crate::index_repair::replace_indexes;
+    use crate::salvage::{name_finished, replace, replace_with};
     use aw_models::Event;
     use rusqlite::Connection;
     use std::io::{Seek, SeekFrom, Write};
@@ -2108,8 +2187,12 @@ mod integrity_tests {
         let events = (0..5000).map(|i| event(i * 60)).collect::<Vec<_>>();
         ds.insert_events("b", &events).unwrap();
         ds.close();
+        overwrite_root(&path, name);
+        path
+    }
 
-        let conn = Connection::open(&path).unwrap();
+    fn overwrite_root(path: &str, name: &str) {
+        let conn = Connection::open(path).unwrap();
         let page: u64 = conn
             .query_row(
                 "SELECT rootpage FROM sqlite_master WHERE name = ?1",
@@ -2118,8 +2201,7 @@ mod integrity_tests {
             )
             .unwrap();
         drop(conn);
-        overwrite_page(&path, page);
-        path
+        overwrite_page(path, page);
     }
 
     fn overwrite_page(path: &str, page: u64) {
@@ -2142,6 +2224,7 @@ mod integrity_tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.to_str().unwrap().contains(".corrupt-"))
+            .filter(|path| !path.to_str().unwrap().ends_with("-wal"))
             .collect()
     }
 
@@ -2244,6 +2327,877 @@ mod integrity_tests {
 
         assert!(std::fs::read(&path).unwrap() == before);
         assert!(copies(&dir).is_empty());
+    }
+
+    /// A closed database with 5000 events of which some data is long enough to
+    /// fill many pages, and a setting.
+    fn full_db(dir: &tempfile::TempDir) -> String {
+        let path = dir.path().join("test.db").to_str().unwrap().to_string();
+        let ds = Datastore::new(path.clone(), false);
+        let bucket = serde_json::json!({
+            "id": "b", "type": "t", "client": "c", "hostname": "h"
+        });
+        ds.create_bucket(&serde_json::from_value(bucket).unwrap())
+            .unwrap();
+        ds.set_key_value("settings.test", "\"kept\"").unwrap();
+        let mut events = (0..5000).map(|i| event(i * 60)).collect::<Vec<_>>();
+        for (i, event) in events.iter_mut().enumerate() {
+            let title = format!("window {i:0>100}");
+            event.data.insert("title".into(), title.into());
+        }
+        ds.insert_events("b", &events).unwrap();
+        ds.close();
+        path
+    }
+
+    fn overwrite_page_with(path: &str, marker: &str) {
+        let file = std::fs::read(path).unwrap();
+        let marker = marker.as_bytes();
+        let at = file.windows(marker.len()).position(|w| w == marker);
+        overwrite_page(path, at.unwrap() as u64 / 4096 + 1);
+    }
+
+    /// After a power-off in the middle of a write the file can end too early,
+    /// and SQLite refuses to read any of it.
+    #[test]
+    fn cut_off_file_is_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        file.set_len(len - 3 * 4096 - 100).unwrap();
+        drop(file);
+        assert!(is_unreadable(&path));
+
+        let ds = Datastore::new_without_salvage(path.clone());
+        assert!(!ds.wait_until_open());
+        assert!(copies(&dir).is_empty());
+
+        let ds = Datastore::new(path.clone(), false);
+        let saved = ds.get_events("b", None, None, None).unwrap();
+        assert!((4800..=5000).contains(&saved.len()), "{}", saved.len());
+        assert_eq!(ds.get_key_value("settings.test").unwrap(), "\"kept\"");
+        // Goes on recording, without giving out a lost event's number again.
+        let new = ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+        assert!(new[0].id.unwrap() > 5000);
+        ds.close();
+        assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
+        assert_eq!(copies(&dir).len(), 1);
+
+        // The next start finds nothing to do.
+        let ds = Datastore::new(path, false);
+        let events = ds.get_events("b", None, None, None).unwrap();
+        assert_eq!(events.len(), saved.len() + 1);
+        ds.close();
+        assert_eq!(copies(&dir).len(), 1);
+    }
+
+    /// Rebuilding the indexes is not enough here, and without this one the
+    /// server can't load its buckets.
+    #[test]
+    fn damaged_index_and_events_are_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        overwrite_page_with(&path, &format!("window {:0>100}", 2500));
+        let conn = Connection::open(&path).unwrap();
+        let index = "SELECT rootpage FROM sqlite_master
+                     WHERE name = 'events_bucketrow_endtime_starttime_index'";
+        let page = conn.query_row(index, [], |row| row.get(0)).unwrap();
+        drop(conn);
+        overwrite_page(&path, page);
+
+        let ds = Datastore::new(path.clone(), false);
+        let saved = ds.get_events("b", None, None, None).unwrap().len();
+        assert!((4900..5000).contains(&saved), "{saved}");
+        ds.close();
+        assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
+        assert_eq!(copies(&dir).len(), 1);
+    }
+
+    /// Without the settings the privacy filters would be gone.
+    #[test]
+    fn nothing_changes_if_buckets_or_settings_are_lost() {
+        for table in ["buckets", "key_value"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = damaged_db(&dir, table);
+            let before = std::fs::read(&path).unwrap();
+            let error = salvage(&path).err().unwrap();
+            assert!(error.contains(table), "{error}");
+            assert!(std::fs::read(&path).unwrap() == before);
+            let files = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(files, 1, "{table}");
+        }
+    }
+
+    /// SQLite returns the damaged text without an error, and the server would
+    /// start without any filters.
+    #[test]
+    fn nothing_changes_if_the_privacy_filters_are_damaged() {
+        for (filters, readable) in [("[]", true), ("[\u{1}", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let conn = Connection::open(&path).unwrap();
+            let insert = "INSERT INTO key_value (key, value, last_modified) VALUES (?1, ?2, 0)";
+            conn.execute(insert, [super::PRIVACY_FILTERS_KEY, filters])
+                .unwrap();
+            conn.close().unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let result = salvage(&path);
+            assert_eq!(result.is_ok(), readable, "{filters:?}");
+            if let Err(error) = result {
+                assert!(error.contains("privacy filters"), "{error}");
+                assert!(std::fs::read(&path).unwrap() == before);
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            }
+        }
+    }
+
+    /// Damage inside one rule leaves the rest readable, but what that rule keeps
+    /// out would be recorded.
+    #[test]
+    fn one_damaged_privacy_filter_stops_the_salvage() {
+        let good = r#"{"enabled":true,"field":"title","pattern":"secret","action":"drop"}"#;
+        let bad = good.replace("secret", "(secret");
+        let good_only = format!("[{good}]");
+        let one_bad = format!("[{good},{bad}]");
+        let set = |path: &str, filters: &str| {
+            let conn = Connection::open(path).unwrap();
+            let insert = "INSERT OR REPLACE INTO key_value (key, value, last_modified)
+                          VALUES (?1, ?2, 0)";
+            conn.execute(insert, [super::PRIVACY_FILTERS_KEY, filters])
+                .unwrap();
+            conn.close().unwrap();
+        };
+        for (filters, opens) in [(&good_only, true), (&one_bad, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            set(&path, filters);
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(file.metadata().unwrap().len() - 3 * 4096)
+                .unwrap();
+            drop(file);
+            let before = std::fs::read(&path).unwrap();
+            let ds = Datastore::new(path.clone(), false);
+            assert_eq!(ds.wait_until_open(), opens, "{filters}");
+            if !opens {
+                assert!(std::fs::read(&path).unwrap() == before);
+                assert!(copies(&dir).is_empty());
+            }
+        }
+
+        // The same for a new file that was finished before the computer stopped.
+        for (filters, opens) in [(&good_only, true), (&one_bad, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            set(&path, filters);
+            let done = format!("{path}.salvaged");
+            let copy = format!("{path}.corrupt-test");
+            let (wal, copy_wal) = (format!("{path}-wal"), format!("{copy}-wal"));
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 DELETE FROM events WHERE id = 1;",
+            )
+            .unwrap();
+            conn.execute("VACUUM INTO ?1", [&done]).unwrap();
+            std::fs::copy(&path, &copy).unwrap();
+            std::fs::copy(&wal, &copy_wal).unwrap();
+            crate::salvage::record_source(&path, &copy).unwrap();
+            conn.close().unwrap();
+            std::fs::copy(&copy, &path).unwrap();
+            std::fs::copy(&copy_wal, &wal).unwrap();
+            let before = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+            set(&done, &one_bad);
+
+            let ds = Datastore::new(path.clone(), false);
+            assert_eq!(ds.wait_until_open(), opens, "{filters}");
+            if opens {
+                // Read again from the damaged file, where the rules are whole.
+                let found = ds.get_key_value(super::PRIVACY_FILTERS_KEY).unwrap();
+                assert_eq!(&found, filters);
+                assert_eq!(ds.get_event_count("b", None, None).unwrap(), 4999);
+                ds.close();
+            } else {
+                let after = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+                assert!(after == before);
+            }
+        }
+    }
+
+    /// `sqlite3 .dump` leaves the version out, so a restored file has 0.
+    #[test]
+    fn restored_database_without_a_version_is_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 0).unwrap();
+        conn.close().unwrap();
+        overwrite_page_with(&path, &format!("window {:0>100}", 2500));
+        let saved = salvage(&path).unwrap().events;
+        assert!((4900..5000).contains(&saved), "{saved}");
+        let ds = Datastore::new(path, false);
+        assert_eq!(ds.get_key_value("settings.test").unwrap(), "\"kept\"");
+        ds.close();
+    }
+
+    /// Otherwise it would be written back in the format of this version.
+    #[test]
+    fn database_of_a_newer_version_is_not_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
+        conn.close().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(salvage(&path).err().unwrap().contains("newer"));
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert!(copies(&dir).is_empty());
+    }
+
+    /// Damage the number of event `id`, so that it reads `wrong`.
+    fn renumber(path: &str, id: u16, wrong: u16) {
+        let varint = |id: u16| [0x80 | (id >> 7) as u8, (id & 0x7f) as u8];
+        let mut file = std::fs::read(path).unwrap();
+        let marker = format!("window {:0>100}", id - 1);
+        let at = file
+            .windows(marker.len())
+            .position(|w| w == marker.as_bytes())
+            .unwrap();
+        // The number is in front of the event.
+        let start = at - 60;
+        let number = file[start..at].windows(2).position(|w| w == varint(id));
+        let number = start + number.unwrap();
+        file[number..number + 2].copy_from_slice(&varint(wrong));
+        std::fs::write(path, file).unwrap();
+    }
+
+    #[test]
+    fn event_with_a_wrong_number_does_not_stop_the_salvage() {
+        // Read before, still to come, and more than there are.
+        for wrong in [100, 4500, 16383] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            renumber(&path, 2501, wrong);
+            // The others are all there.
+            let copy = format!("{path}2");
+            std::fs::copy(&path, &copy).unwrap();
+            assert!(salvage(&copy).unwrap().events >= 4998, "{wrong}");
+
+            // Then a page that can't be read.
+            overwrite_page_with(&path, &format!("window {:0>100}", 4000));
+            let saved = salvage(&path).unwrap().events;
+            assert!((4900..5000).contains(&saved), "{wrong}: {saved}");
+        }
+    }
+
+    /// Nothing between the two shows that the number was wrong.
+    #[test]
+    fn wrong_number_just_before_a_damaged_page_hides_no_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = full_db(&dir);
+        let path = format!("{whole}2");
+        // One of these is the last event on the page before.
+        for id in 3960..4001 {
+            std::fs::copy(&whole, &path).unwrap();
+            renumber(&path, id, 4500);
+            overwrite_page_with(&path, &format!("window {:0>100}", 4000));
+            let saved = salvage(&path).unwrap().events;
+            assert!((4900..5000).contains(&saved), "{id}: {saved}");
+        }
+    }
+
+    #[test]
+    fn damage_at_the_start_middle_and_end_is_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        for i in [0, 2499, 4999] {
+            overwrite_page_with(&path, &format!("window {i:0>100}"));
+        }
+        let saved = salvage(&path).unwrap().events;
+        assert!((4800..5000).contains(&saved), "{saved}");
+    }
+
+    /// If the page above all events is lost there is nothing to start with.
+    #[test]
+    fn nothing_changes_if_no_event_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = damaged_db(&dir, "events");
+        let before = std::fs::read(&path).unwrap();
+        assert!(salvage(&path).err().unwrap().contains("any events"));
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn events_with_unusual_numbers_and_durations_are_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO events (id, bucketrow, starttime, endtime, data)
+             SELECT -7, id, 5, 5, '{}' FROM buckets UNION ALL
+             SELECT 0, id, 5, 5, '{}' FROM buckets UNION ALL
+             SELECT 6000, id, 9, 5, '{}' FROM buckets;",
+        )
+        .unwrap();
+        conn.close().unwrap();
+        assert_eq!(salvage(&path).unwrap().events, 5003);
+    }
+
+    #[test]
+    fn events_are_salvaged_without_the_number_of_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM sqlite_sequence", []).unwrap();
+        conn.close().unwrap();
+        assert_eq!(salvage(&path).unwrap().events, 5000);
+
+        // The page it is on can't be read, and neither can some events.
+        for damaged in [vec![4999], vec![4095], vec![4095, 4999]] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            overwrite_root(&path, "sqlite_sequence");
+            for i in &damaged {
+                overwrite_page_with(&path, &format!("window {i:0>100}"));
+            }
+            let saved = salvage(&path).unwrap().events;
+            assert!((4900..5000).contains(&saved), "{damaged:?}: {saved}");
+        }
+    }
+
+    #[test]
+    fn a_low_sequence_does_not_hide_readable_events() {
+        for damaged_event in [2500, 4999] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq = 100 WHERE name = 'events'",
+                [],
+            )
+            .unwrap();
+            conn.close().unwrap();
+            overwrite_page_with(&path, &format!("window {:0>100}", damaged_event));
+            let saved = salvage(&path).unwrap().events;
+            assert!((4900..5000).contains(&saved), "{saved}");
+            let ds = Datastore::new(path, false);
+            let inserted = ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+            assert!(inserted[0].id.unwrap() > 5000, "{damaged_event}");
+            ds.close();
+        }
+    }
+
+    #[test]
+    fn event_with_damaged_data_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let mut file = std::fs::read(&path).unwrap();
+        let data = format!("{{\"title\":\"window {:0>100}", 2500);
+        let at = file.windows(data.len()).position(|w| w == data.as_bytes());
+        file[at.unwrap()] = b'x';
+        std::fs::write(&path, file).unwrap();
+        assert_eq!(salvage(&path).unwrap().events, 4999);
+        let ds = Datastore::new(path, false);
+        assert_eq!(ds.get_events("b", None, None, None).unwrap().len(), 4999);
+        ds.close();
+    }
+
+    #[test]
+    fn only_one_process_salvages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        #[cfg(unix)]
+        let path = {
+            let link = format!("{path}-link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            link
+        };
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 8192]).unwrap();
+        let salvages: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || super::salvage_or_panic(&path))
+            })
+            .collect();
+        for salvage in salvages {
+            salvage.join().unwrap();
+        }
+        assert_eq!(copies(&dir).len(), 1);
+    }
+
+    #[test]
+    fn nothing_changes_if_no_event_makes_sense() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("UPDATE events SET data = 'x'", []).unwrap();
+        conn.close().unwrap();
+        assert!(salvage(&path).err().unwrap().contains("any events"));
+        assert!(copies(&dir).is_empty());
+    }
+
+    #[test]
+    fn recording_goes_on_after_a_very_high_number() {
+        for damaged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO events (id, bucketrow, starttime, endtime, data)
+                 SELECT 1 << 62, id, 5, 5, '{}' FROM buckets;
+                 DELETE FROM sqlite_sequence;",
+            )
+            .unwrap();
+            conn.close().unwrap();
+            if damaged {
+                overwrite_page_with(&path, &format!("window {:0>100}", 4999));
+            }
+            salvage(&path).unwrap();
+            let ds = Datastore::new(path, false);
+            ds.insert_events("b", &[event(9_000_000)]).unwrap();
+            ds.force_commit().unwrap();
+            ds.close();
+        }
+    }
+
+    #[test]
+    fn the_only_copy_of_the_wal_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db").to_str().unwrap().to_string();
+        let copy = format!("{path}.corrupt-1");
+        let done = format!("{path}.salvaged");
+        let copy_wal = format!("{copy}-wal");
+        for file in [&path, &copy, &copy_wal, &done] {
+            std::fs::write(file, "x").unwrap();
+        }
+        crate::salvage::clean_up(&path, &copy);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+        // With the WAL back in its place they are not needed.
+        std::fs::write(format!("{path}-wal"), "x").unwrap();
+        crate::salvage::clean_up(&path, &copy);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// The computer stopped again after the WAL was removed.
+    #[test]
+    fn interrupted_salvage_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let done = format!("{path}.salvaged");
+        std::fs::copy(&path, &done).unwrap();
+        // In the damaged file there is one event less.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM events WHERE id = 1", []).unwrap();
+        conn.close().unwrap();
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let set_modified = |path: &str, time| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let damaged = std::fs::read(&path).unwrap();
+
+        set_modified(&path, older);
+        let copy = format!("{path}.corrupt-test");
+        std::fs::copy(&path, &copy).unwrap();
+        crate::salvage::record_source(&path, &copy).unwrap();
+        let resumed = salvage(&path).unwrap();
+        assert_eq!(resumed.events, 5000);
+        assert_eq!(resumed.copy, std::path::PathBuf::from(&copy));
+        assert!(!std::path::Path::new(&done).exists());
+
+        // Source contents, not timestamps, decide whether the file is current.
+        std::fs::rename(&path, &done).unwrap();
+        std::fs::write(&path, &damaged).unwrap();
+        set_modified(&done, older);
+        std::fs::write(format!("{path}.salvaged-source"), b"invalid receipt").unwrap();
+        assert_eq!(salvage(&path).unwrap().events, 4999);
+        assert!(!std::path::Path::new(&done).exists());
+        assert!(std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .contains("salvaged-stale-")));
+    }
+
+    #[test]
+    fn startup_resumes_unfinished_replacement_even_if_checkpoint_is_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let done = format!("{path}.salvaged");
+        // `.salvaged` has all 5000 events (including those recovered from the removed WAL).
+        std::fs::copy(&path, &done).unwrap();
+        // The main database is a healthy older checkpoint with one fewer event and no WAL.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM events WHERE id = 1", []).unwrap();
+        conn.close().unwrap();
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(older).unwrap();
+        drop(file);
+
+        let copy = format!("{path}.corrupt-test");
+        std::fs::copy(&path, &copy).unwrap();
+        crate::salvage::record_source(&path, &copy).unwrap();
+        assert!(!is_unreadable(&path));
+        let ds = Datastore::new(path.clone(), false);
+        assert_eq!(ds.get_event_count("b", None, None).unwrap(), 5000);
+        ds.close();
+        assert!(!std::path::Path::new(&done).exists());
+    }
+
+    #[test]
+    fn startup_preserves_a_restored_backup_with_an_old_mtime() {
+        for with_receipt in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let done = format!("{path}.salvaged");
+            let stale = std::fs::read(&path).unwrap();
+            if with_receipt {
+                let copy = format!("{path}.corrupt-test");
+                std::fs::copy(&path, &copy).unwrap();
+                crate::salvage::record_source(&path, &copy).unwrap();
+            }
+            // A restored backup has data absent from the stale salvage, but cp -p
+            // and backup tools can give it a modification time older than `done`.
+            let ds = Datastore::new(path.clone(), false);
+            ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+            ds.close();
+            std::fs::write(&done, stale).unwrap();
+            let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(older).unwrap();
+            drop(file);
+            let restored = std::fs::read(&path).unwrap();
+            let ds = Datastore::new(path.clone(), false);
+            assert_eq!(ds.get_event_count("b", None, None).unwrap(), 5001);
+            ds.close();
+            assert_eq!(std::fs::read(&path).unwrap(), restored);
+            assert!(std::path::Path::new(&done).exists());
+            // Comparing with it reads the whole database, so not on every start.
+            assert!(!std::path::Path::new(&format!("{path}.salvaged-source")).exists());
+        }
+    }
+
+    #[test]
+    fn interrupted_salvage_resumes_before_the_source_wal_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let done = format!("{path}.salvaged");
+        let copy = format!("{path}.corrupt-test");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; DELETE FROM events WHERE id=1;",
+        )
+        .unwrap();
+        conn.execute("VACUUM INTO ?1", [&done]).unwrap();
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(format!("{path}-wal"), format!("{copy}-wal")).unwrap();
+        crate::salvage::record_source(&path, &copy).unwrap();
+        conn.close().unwrap();
+        // Closing the fixture checkpoints it; restore the pre-checkpoint state
+        // to model an exit between publishing `done` and unlinking the WAL.
+        std::fs::copy(&copy, &path).unwrap();
+        std::fs::copy(format!("{copy}-wal"), format!("{path}-wal")).unwrap();
+        assert!(crate::salvage::has_unfinished_replacement(&path));
+        // A later SQLite commit can change only the WAL, not the main file.
+        let conn = Connection::open(&path).unwrap();
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        conn.execute("DELETE FROM events WHERE id=2", []).unwrap();
+        conn.close().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(&copy).unwrap());
+        assert!(!crate::salvage::has_unfinished_replacement(&path));
+        std::fs::copy(format!("{copy}-wal"), format!("{path}-wal")).unwrap();
+        assert!(crate::salvage::has_unfinished_replacement(&path));
+        let ds = Datastore::new(path.clone(), false);
+        assert_eq!(ds.get_event_count("b", None, None).unwrap(), 4999);
+        ds.close();
+        assert!(!std::path::Path::new(&done).exists());
+    }
+
+    /// After a power cut the old WAL must not be there beside the new file:
+    /// SQLite would apply it.
+    #[test]
+    fn removed_wal_is_synced_before_the_new_file_takes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db").to_str().unwrap().to_string();
+        let (new, copy) = (format!("{path}.salvaged"), format!("{path}.corrupt-1"));
+        let (wal, copy_wal) = (format!("{path}-wal"), format!("{copy}-wal"));
+        let read = |file: &str| std::fs::read_to_string(file).ok();
+        let fill = || {
+            for (file, text) in [
+                (&path, "old"),
+                (&wal, "wal"),
+                (&copy, "old"),
+                (&copy_wal, "wal"),
+                (&new, "new"),
+            ] {
+                std::fs::write(file, text).unwrap();
+            }
+        };
+
+        fill();
+        let synced = std::cell::RefCell::new(vec![]);
+        replace_with(&path, &new, &copy, |_| {
+            synced.borrow_mut().push((read(&wal), read(&path).unwrap()));
+            Ok(())
+        })
+        .unwrap();
+        let expected = [(None, "old".to_string()), (None, "new".to_string())];
+        assert_eq!(*synced.borrow(), expected);
+
+        // If that is not possible, everything stays as it was, however often it
+        // is tried.
+        fill();
+        let failing = |_: &str| Err(std::io::Error::other("no sync"));
+        for attempt in 1..=3 {
+            assert!(replace_with(&path, &new, &copy, failing).is_err());
+            assert_eq!(read(&path).unwrap(), "old");
+            assert_eq!(read(&wal).as_deref(), Some("wal"), "attempt {attempt}");
+            assert_eq!(read(&new).unwrap(), "new");
+        }
+        // The copy is complete again afterwards.
+        replace_with(&path, &new, &copy, |_| Ok(())).unwrap();
+        assert_eq!((read(&wal), read(&copy_wal)), (None, Some("wal".into())));
+    }
+
+    /// The new file was damaged as well before it could take its place. The
+    /// events that were only in the removed WAL are still in the copy of it.
+    #[test]
+    fn damaged_new_file_does_not_replace_the_database() {
+        for wal_removed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let done = format!("{path}.salvaged");
+            let copy = format!("{path}.corrupt-test");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 INSERT INTO events (id, bucketrow, starttime, endtime, data)
+                 SELECT 6000, id, 5, 9, '{}' FROM buckets;",
+            )
+            .unwrap();
+            conn.execute("VACUUM INTO ?1", [&done]).unwrap();
+            std::fs::copy(&path, &copy).unwrap();
+            std::fs::copy(format!("{path}-wal"), format!("{copy}-wal")).unwrap();
+            crate::salvage::record_source(&path, &copy).unwrap();
+            conn.close().unwrap();
+            std::fs::copy(&copy, &path).unwrap();
+            if !wal_removed {
+                std::fs::copy(format!("{copy}-wal"), format!("{path}-wal")).unwrap();
+            }
+            overwrite_root(&done, "key_value");
+
+            let ds = Datastore::new(path.clone(), false);
+            assert_eq!(ds.get_key_value("settings.test").unwrap(), "\"kept\"");
+            let count = ds.get_event_count("b", None, None).unwrap();
+            assert_eq!(count, 5001, "WAL removed: {wal_removed}");
+            ds.close();
+            assert_eq!(quick_check(&path).unwrap(), Vec::<String>::new());
+            assert!(!std::path::Path::new(&done).exists());
+        }
+    }
+
+    /// Every search from a lower number than there is ends at the first page.
+    #[test]
+    fn damaged_first_page_does_not_hide_negative_numbers() {
+        for lowest in [1, -2499] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = full_db(&dir);
+            let conn = Connection::open(&path).unwrap();
+            // In two steps, because the numbers must stay unique.
+            conn.execute("UPDATE events SET id = id + 100000", [])
+                .unwrap();
+            conn.execute("UPDATE events SET id = id - 100001 + ?1", [lowest])
+                .unwrap();
+            conn.execute_batch("VACUUM").unwrap();
+            conn.close().unwrap();
+            overwrite_page_with(&path, &format!("window {:0>100}", 0));
+            // Below this nothing is searched.
+            let conn = Connection::open(&path).unwrap();
+            let found = crate::salvage::lowest_id(&conn).unwrap();
+            conn.close().unwrap();
+            assert!((lowest..lowest + 100).contains(&found), "{lowest}: {found}");
+            assert!(lowest < 1 || found == 1, "{found}");
+            let saved = salvage(&path).unwrap().events;
+            assert!((4900..5000).contains(&saved), "{lowest}: {saved}");
+        }
+    }
+
+    #[test]
+    fn a_stale_candidate_does_not_prevent_later_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let done = format!("{path}.salvaged");
+        std::fs::copy(&path, &done).unwrap();
+        let stale = std::fs::read(&done).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        file.set_len(len - 3 * 4096 - 100).unwrap();
+        drop(file);
+        let ds = Datastore::new(path, false);
+        assert!(ds.get_event_count("b", None, None).unwrap() >= 4900);
+        ds.close();
+        let archived = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("salvaged-stale-")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(archived.path()).unwrap(), stale);
+    }
+
+    #[test]
+    fn damaged_max_sequence_does_not_exhaust_autoincrement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'events'",
+            [i64::MAX],
+        )
+        .unwrap();
+        conn.close().unwrap();
+
+        assert_eq!(salvage(&path).unwrap().events, 5000);
+        let ds = Datastore::new(path, false);
+        let inserted = ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+        assert!(inserted[0].id.unwrap() > 5000);
+        ds.close();
+    }
+
+    #[test]
+    fn numbers_are_not_reused_if_no_event_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM events", []).unwrap();
+        conn.close().unwrap();
+        assert_eq!(salvage(&path).unwrap().events, 0);
+        let ds = Datastore::new(path, false);
+        let new = ds.insert_events("b", &[event(0)]).unwrap();
+        assert_eq!(new[0].id, Some(5001));
+        ds.close();
+    }
+
+    #[test]
+    fn database_in_use_is_not_salvaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        // A server that keeps running with a damaged page of events.
+        let running = Datastore::new(path.clone(), false);
+        running.insert_events("b", &[event(5000 * 60)]).unwrap();
+        running.force_commit().unwrap();
+        let error = salvage(&path).err();
+        running.insert_events("b", &[event(5001 * 60)]).unwrap();
+        running.close();
+        let ds = Datastore::new(path.clone(), false);
+        assert_eq!(ds.get_event_count("b", None, None).unwrap(), 5002);
+        ds.close();
+        assert!(error.unwrap().contains("using it"));
+        // Nothing is left of the attempt, and it works once the server is gone.
+        assert_eq!(copies(&dir).len(), 0);
+        assert_eq!(salvage(&path).unwrap().events, 5002);
+    }
+
+    #[test]
+    fn interrupted_salvages_do_not_pile_up_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        // What is left when the computer stops while the events are read.
+        for name in ["salvaging", "salvaging-copy", "salvaging-copy-wal"] {
+            std::fs::write(format!("{path}.{name}"), "old").unwrap();
+        }
+        assert_eq!(salvage(&path).unwrap().events, 5000);
+        assert_eq!(copies(&dir).len(), 1);
+        assert!(!std::path::Path::new(&format!("{path}.salvaging-copy")).exists());
+        assert!(!std::path::Path::new(&format!("{path}.salvaging-copy-wal")).exists());
+    }
+
+    #[test]
+    fn new_file_is_finished_only_after_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(file("new"), "new").unwrap();
+        // Without the copy, the next start must not use the new file.
+        let name = || name_finished(&file("partial"), &file("copy"), &file("new"), &file("done"));
+        assert!(name().is_err());
+        assert!(!std::path::Path::new(&file("done")).exists());
+        std::fs::write(file("partial"), "old").unwrap();
+        name().unwrap();
+        assert_eq!(std::fs::read(file("copy")).unwrap(), b"old");
+        assert_eq!(std::fs::read(file("done")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn failed_replacement_puts_the_wal_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        // A file can't take the place of a folder.
+        std::fs::create_dir(file("db")).unwrap();
+        // Different contents, to see that the WAL was removed and then put back.
+        for name in ["db-wal", "copy-wal", "new"] {
+            std::fs::write(file(name), name).unwrap();
+        }
+        assert!(replace(&file("db"), &file("new"), &file("copy")).is_err());
+        assert_eq!(std::fs::read(file("db-wal")).unwrap(), b"copy-wal");
+        assert!(!std::path::Path::new(&file("copy-wal")).exists());
+    }
+
+    #[test]
+    fn salvage_keeps_events_that_are_only_in_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        let ds = Datastore::new(path.clone(), false);
+        ds.insert_events("b", &[event(5000 * 60)]).unwrap();
+        ds.force_commit().unwrap();
+        // As a power-off would leave it.
+        let crashed = dir.path().join("crashed.db").to_str().unwrap().to_string();
+        std::fs::copy(&path, &crashed).unwrap();
+        std::fs::copy(format!("{path}-wal"), format!("{crashed}-wal")).unwrap();
+        ds.close();
+        overwrite_page_with(&crashed, &format!("window {:0>100}", 2500));
+
+        let saved = salvage(&crashed).unwrap();
+        assert!((4900..5001).contains(&saved.events), "{}", saved.events);
+        assert!(!std::path::Path::new(&format!("{crashed}-wal")).exists());
+        let ds = Datastore::new(crashed, false);
+        let newest = ds.get_events("b", None, None, Some(1)).unwrap();
+        assert_eq!(newest[0].timestamp, event(5000 * 60).timestamp);
+        ds.close();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn salvage_keeps_links_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = full_db(&dir);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        let saved = salvage(link.to_str().unwrap()).unwrap();
+        assert_eq!((saved.events, saved.lost), (5000, Some(0)));
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        // The database, the link and the copy.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        for file in [std::path::Path::new(&path), &saved.copy] {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
     }
 
     #[test]

@@ -5,6 +5,57 @@ use fern::colors::{Color, ColoredLevelConfig};
 
 use crate::dirs;
 
+/// Replace the API key in a log line with `***`.
+///
+/// At debug level Rocket logs each request with its headers and address, and
+/// people attach these logs to bug reports. The key is found by its place, not
+/// by its value: the logger starts before the config is read, and an old or
+/// mistyped key should not be logged either.
+fn hide_api_key(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    // ASCII lowercasing keeps the byte offsets. Build it only once, and scan
+    // forward for any marker rather than searching each remaining suffix.
+    let lower = line.to_ascii_lowercase();
+    let mut offset = 0;
+    loop {
+        let rest = &line[offset..];
+        let next = lower[offset..].char_indices().find_map(|(at, _)| {
+            ["bearer ", "?token=", "&token="]
+                .into_iter()
+                .find(|mark| lower[offset + at..].starts_with(mark))
+                .map(|mark| (at + mark.len(), mark))
+        });
+        let Some((start, mark)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        let value = &rest[start..];
+        let end = if mark == "bearer " {
+            // A quoted header value: up to the closing quote, not an escaped one.
+            let mut escaped = false;
+            value.find(|c| {
+                let closes = c == '\n' || (c == '"' && !escaped);
+                escaped = c == '\\' && !escaped;
+                closes
+            })
+        } else {
+            // Query values in serialized headers can contain escaped quotes too.
+            let mut escaped = false;
+            value.find(|c: char| {
+                let closes = c.is_whitespace() || matches!(c, '&' | '#') || (c == '"' && !escaped);
+                escaped = c == '\\' && !escaped;
+                closes
+            })
+        }
+        .unwrap_or(value.len());
+        out.push_str(&rest[..start]);
+        if end > 0 {
+            out.push_str("***");
+        }
+        offset += start + end;
+    }
+}
+
 /// Render a single log line.
 ///
 /// `level` is taken as a `Display` so the caller decides whether it is colored:
@@ -19,7 +70,7 @@ fn format_log_line(
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         level,
         target,
-        message,
+        hide_api_key(&message.to_string()),
     )
 }
 
@@ -107,7 +158,7 @@ pub fn setup_logger(module: &str, profile: &str, verbose: bool) -> Result<(), fe
 
 #[cfg(test)]
 mod tests {
-    use super::{format_log_line, setup_logger};
+    use super::{format_log_line, hide_api_key, setup_logger};
     use fern::colors::{Color, ColoredLevelConfig};
 
     /* disable this test.
@@ -133,6 +184,54 @@ mod tests {
             line.ends_with("[INFO][aw_server::test]: hello"),
             "unexpected log line: {line:?}"
         );
+    }
+
+    #[test]
+    fn test_log_lines_do_not_contain_the_api_key() {
+        for (logged, expected) in [
+            (
+                r#"{"authorization": "Bearer s3cret", "accept": "*/*"}"#,
+                r#"{"authorization": "Bearer ***", "accept": "*/*"}"#,
+            ),
+            // A key with a space, an escaped quote and a backslash in it
+            (
+                r#"{"authorization": "bearer s3 \"cret\\", "accept": "*/*"}"#,
+                r#"{"authorization": "bearer ***", "accept": "*/*"}"#,
+            ),
+            (
+                r#"{"referer": "http://localhost:5600/?token=prefix\"s3cret"}"#,
+                r#"{"referer": "http://localhost:5600/?token=***"}"#,
+            ),
+            (
+                r#"{"referer": "http://localhost:5600/?a=1&token=prefix\"s3cret\\", "accept": "*/*"}"#,
+                r#"{"referer": "http://localhost:5600/?a=1&token=***", "accept": "*/*"}"#,
+            ),
+            (
+                "GET /?token=s3cret text/html:",
+                "GET /?token=*** text/html:",
+            ),
+            (
+                r#""referer": "http://localhost:5600/?a=ü&token=s3%20cret&b=1#/home""#,
+                r#""referer": "http://localhost:5600/?a=ü&token=***&b=1#/home""#,
+            ),
+            (
+                "/?token=s3cret Bearer s3cret\nnext line",
+                "/?token=*** Bearer ***\nnext line",
+            ),
+            ("/?token= and nothing else", "/?token= and nothing else"),
+            (
+                "GET /?token=one&TOKEN=two&token=three&view=é text/html:",
+                "GET /?token=***&TOKEN=***&token=***&view=é text/html:",
+            ),
+            (
+                "é /?TOKEN=one&token=&ToKeN=two#尾",
+                "é /?TOKEN=***&token=&ToKeN=***#尾",
+            ),
+        ] {
+            assert_eq!(hide_api_key(logged), expected);
+            let line = format_log_line(&log::Level::Debug, "_", &format_args!("{logged}"));
+            assert!(line.ends_with(expected), "unexpected log line: {line:?}");
+        }
     }
 
     #[test]

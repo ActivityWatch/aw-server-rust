@@ -309,11 +309,12 @@ mod sync_tests {
             .unwrap();
         state.ds_dest.force_commit().unwrap();
 
-        // Two source events: one before T0 (already covered) and one after T0 (new).
+        // Two source events: one more than a week before T0 (out of reach for late events)
+        // and one after T0 (new).
         // The sync must read the cursor from the reused bucket and import only the
         // post-T0 event — not re-import everything from scratch.
         let before_t0: Event = serde_json::from_value(serde_json::json!({
-            "timestamp": (t0 - Duration::hours(1)).to_rfc3339(),
+            "timestamp": (t0 - Duration::days(8)).to_rfc3339(),
             "duration": 1,
             "data": {"app": "old"}
         }))

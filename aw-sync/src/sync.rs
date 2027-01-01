@@ -1273,9 +1273,10 @@ const BATCH_SIZE: usize = 5000;
 const BATCH_SIZE: usize = 5;
 
 /// How far before the resume cursor to look for owner-originated edits of
-/// already-synced events (ActivityWatch/aw-android#253). Bounded so a full
-/// historical bucket is never loaded into memory on Android.
-const EDIT_RECONCILE_LOOKBACK: Duration = Duration::days(7);
+/// already-synced events (ActivityWatch/aw-android#253) and for events that were
+/// added late. Bounded so a full historical bucket is never loaded into memory
+/// on Android.
+pub(crate) const EDIT_RECONCILE_LOOKBACK: Duration = Duration::days(7);
 
 /// Whether a bucket holds data synced from another host, rather than data
 /// collected on this host.
@@ -1515,7 +1516,12 @@ fn is_partial_import(src: &Event, dst: &Event) -> bool {
 }
 
 enum ReconcileMode {
-    EditWindow(Option<DateTime<Utc>>),
+    EditWindow {
+        /// Start of the destination's newest event
+        newest: Option<DateTime<Utc>>,
+        /// `SyncSpec::start`: what is before it is left out on purpose
+        sync_start: Option<DateTime<Utc>>,
+    },
     RetryPage,
 }
 
@@ -1539,9 +1545,9 @@ fn reconcile_updated_events(
     reconcile_through: Option<DateTime<Utc>>,
     mode: ReconcileMode,
 ) -> Result<Reconciliation, String> {
-    let (newest_timestamp, insert_missing) = match mode {
-        ReconcileMode::EditWindow(newest) => (newest, true),
-        ReconcileMode::RetryPage => (None, false),
+    let (newest_timestamp, sync_start, insert_missing) = match mode {
+        ReconcileMode::EditWindow { newest, sync_start } => (newest, sync_start, true),
+        ReconcileMode::RetryPage => (None, None, false),
     };
     let mut reconciled = Reconciliation::default();
     let Some(resume) = reconcile_through else {
@@ -1879,6 +1885,7 @@ fn reconcile_updated_events(
     // Use only destination rows left after same-start reconciliation, and
     // consume matches once so genuine same-end/data siblings are preserved.
     let mut partials: Vec<Event> = dest_by_start.into_values().flatten().collect();
+    let mut late_events: Vec<Event> = Vec::new();
     for src in unmatched_starts {
         if let Some(idx) = partials.iter().position(|dst| is_partial_import(&src, dst)) {
             partials.swap_remove(idx);
@@ -1901,6 +1908,33 @@ fn reconcile_updated_events(
             let mut complete = src;
             complete.id = None;
             reconciled.tail_replacements.push(complete);
+        } else if insert_missing
+            && newest_timestamp.is_some()
+            && src.timestamp + src.duration < resume
+            && sync_start
+                .is_none_or(|start| src.timestamp >= start || src.timestamp + src.duration > start)
+        {
+            // The event got into the source after newer ones were synced: added by hand,
+            // imported, or delivered late by a watcher. The incremental copy starts at `resume`
+            // and never sees it (ActivityWatch/aw-server-rust#696).
+            reconciled.source_ids.insert(
+                src.id
+                    .ok_or("Cannot reconcile a source event without an ID")?,
+            );
+            let mut late = Event { id: None, ..src };
+            // Cut it at the start date, as a first import does
+            if let Some(start) = sync_start.filter(|start| late.timestamp < *start) {
+                late.duration -= start - late.timestamp;
+                late.timestamp = start;
+            }
+            late_events.push(late);
+        }
+    }
+    if !late_events.is_empty() {
+        late_events.sort_by_key(|event| event.timestamp);
+        info!("   + Adding {} late events", late_events.len());
+        for batch in late_events.chunks(BATCH_SIZE) {
+            ds_to.insert_events(bucket_to.id.as_str(), batch.to_vec())?;
         }
     }
     Ok(reconciled)
@@ -2086,7 +2120,10 @@ fn sync_one(
             &bucket_to,
             resume_sync_at.map(|start| start - EDIT_RECONCILE_LOOKBACK),
             resume_sync_at,
-            ReconcileMode::EditWindow(newest_timestamp),
+            ReconcileMode::EditWindow {
+                newest: newest_timestamp,
+                sync_start: sync_spec.start,
+            },
         )?
     };
 

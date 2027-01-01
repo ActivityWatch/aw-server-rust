@@ -1285,3 +1285,33 @@ fn python_pull_keeps_late_overlapping_row_that_ends_at_the_cursor() {
         assert_rows(&dest, &[first.clone(), late.clone()]);
     }
 }
+
+/// A late event is added once, although Python stores its start floored
+/// (ActivityWatch/aw-server-rust#696).
+#[test]
+fn python_pull_adds_late_events_once() {
+    let (source, dest, t0) = setup();
+    let hour = Duration::hours(1);
+    write(
+        &source,
+        &[event(t0, hour, "a"), event(t0 + hour * 5, hour, "b")],
+    );
+    pull(&source, &dest);
+
+    let late = t0 + hour * 2 + Duration::nanoseconds(456_789);
+    let sibling = late + Duration::microseconds(200);
+    let point = event(t0 + hour * 3, Duration::zero(), "point");
+    write(
+        &source,
+        &[
+            event(late, Duration::nanoseconds(1_234_567), "late"),
+            event(sibling, Duration::minutes(1), "sibling"),
+            point.clone(),
+            point,
+        ],
+    );
+    for _ in 0..4 {
+        pull(&source, &dest);
+        assert_eq!(rows(&dest).len(), 6);
+    }
+}

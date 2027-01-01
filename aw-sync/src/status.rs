@@ -9,9 +9,9 @@ use std::io::{self, Write};
 
 use aw_client_rust::blocking::AwClient;
 use aw_models::Bucket;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 
-use crate::sync::{is_synced_bucket, sanitize_hostname};
+use crate::sync::{is_synced_bucket, sanitize_hostname, EDIT_RECONCILE_LOOKBACK};
 use crate::util::{
     inspect_sync_db, scan_sync_dir, DbInspect, SyncDirEntry, SyncEntryKind, SyncLayout,
 };
@@ -377,10 +377,13 @@ fn collect_warnings(
                 }
             }
         }
-        if let Some(newest) = info.newest_event.filter(|t| *t > now + Duration::days(1)) {
+        if let Some(newest) = info
+            .newest_event
+            .filter(|t| *t > now + EDIT_RECONCILE_LOOKBACK)
+        {
             warnings.push(format!(
                 "{} has an event in the future ({}), probably from a time when that device's clock was wrong — \
-                 only newer events are synced, so its bucket stands still until then (ActivityWatch/aw-server-rust#696)",
+                 only events up to 7 days older are synced, so its bucket stands still until a week before then (ActivityWatch/aw-server-rust#696)",
                 entry.path.display(),
                 newest.to_rfc3339()
             ));
@@ -413,6 +416,7 @@ fn collect_warnings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
 
     fn bucket_with_origin(id: &str, hostname: &str, origin: Option<&str>) -> Bucket {
         let mut data = serde_json::Map::new();
@@ -720,6 +724,8 @@ mod tests {
 
         // An AFK event may end a few minutes ahead.
         assert!(warnings_for(Utc::now() + Duration::hours(1)).is_empty());
+        // Everything recorded until then is a late event, and gets synced.
+        assert!(warnings_for(Utc::now() + Duration::days(6)).is_empty());
         let warnings = warnings_for(Utc::now() + Duration::days(365));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("in the future"), "{}", warnings[0]);

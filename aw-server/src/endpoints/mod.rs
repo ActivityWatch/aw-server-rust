@@ -341,7 +341,7 @@ pub fn build_rocket(server_state: ServerState, config: AWConfig) -> rocket::Rock
         // Rocket panics on both, and a page that can't be shown must not
         // keep the server from recording.
         if !Path::new(&dir).is_dir() {
-            error!("Not serving {base}: the custom_static folder {dir} doesn't exist");
+            error!("Not serving {base}: the custom_static path {dir} is missing, not a folder, or can't be read");
             continue;
         }
         if Origin::parse(&base).is_err() {

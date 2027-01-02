@@ -9,7 +9,7 @@ use serde_json;
 
 pub type CategoryId = Vec<String>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CategorySpec {
     #[serde(rename = "type")]
     pub spec_type: String,
@@ -21,6 +21,12 @@ pub struct CategorySpec {
     /// is then empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select_keys: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,7 +98,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "Google Docs|libreoffice|ReText".to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -102,7 +108,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 regex: "GitHub|Stack Overflow|BitBucket|Gitlab|vim|Spyder|kate|Ghidra|Scite"
                     .to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -115,7 +121,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "ActivityWatch|aw-".to_string(),
                 ignore_case: true,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -124,7 +130,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "Gimp|Inkscape".to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -133,7 +139,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "Kdenlive".to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -142,7 +148,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "Audacity".to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -151,7 +157,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "Blender".to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -160,7 +166,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "Minecraft|RimWorld".to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -169,7 +175,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "YouTube|Plex|VLC".to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -178,7 +184,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "reddit|Facebook|Twitter|Instagram|devRant".to_string(),
                 ignore_case: true,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -187,7 +193,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "Spotify|Deezer".to_string(),
                 ignore_case: true,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -197,7 +203,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 regex: "Messenger|Telegram|Signal|WhatsApp|Rambox|Slack|Riot|Discord|Nheko"
                     .to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
         (
@@ -206,7 +212,7 @@ pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
                 spec_type: "regex".to_string(),
                 regex: "Gmail|Thunderbird|mutt|alpine".to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         ),
     ]

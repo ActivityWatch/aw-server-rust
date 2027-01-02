@@ -83,133 +83,71 @@ fn decode_maybe_double_encoded(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// The rules of `defaultCategories` in aw-webui (`src/util/classes.ts`), in the
+/// same order: category path, pattern, and whether case is ignored. Categories
+/// without a rule (`Media`, `Comms`) are left out, they never match an event.
+///
+/// Keep in sync with aw-webui; `default_classes_match_the_webui` checks it.
+const DEFAULT_RULES: &[(&[&str], &str, bool)] = &[
+    (
+        &["Work"],
+        r"Google Docs|Google Sheets|libreoffice|ReText|TextEdit|^Pages$|Obsidian|Microsoft Word|WINWORD|Microsoft Excel|EXCEL\.EXE|PowerPoint|POWERPNT|Adobe Acrobat|^Acrobat( Reader|\.exe)?$|AcroRd|Zotero|^Notion(\.exe)?$",
+        false,
+    ),
+    (
+        &["Work", "Programming"],
+        r"GitHub|Stack Overflow|BitBucket|Gitlab|vim(rc|diff|tutor)?\b|Spyder|^kate$|Ghidra|Scite|iTerm|Visual Studio Code|^(Windows)?Terminal(\.exe)?$|^kitty$|Alacritty|alacritty|WezTerm|wezterm|JetBrains|jetbrains|PyCharm|pycharm|IntelliJ|^idea(64)?\.exe$|WebStorm|webstorm|DBeaver|dbeaver|^[Pp]ostman(\.exe)?$",
+        false,
+    ),
+    (
+        &["Work", "Programming", "ActivityWatch"],
+        r"ActivityWatch|\baw-",
+        true,
+    ),
+    (
+        &["Work", "Image"],
+        r"GIMP|Inkscape|^Figma(\.exe)?$|– Figma|^(Adobe )?(Photoshop|Illustrator)( \d+|\.exe)?$",
+        false,
+    ),
+    (&["Work", "Video"], "Kdenlive", false),
+    (&["Work", "Audio"], "Audacity", false),
+    (&["Work", "3D"], "Blender", false),
+    (&["Media", "Games"], "Minecraft|RimWorld", false),
+    (&["Media", "Video"], "YouTube|Plex|VLC|Netflix", false),
+    (
+        &["Media", "Social Media"],
+        "reddit|Facebook|Twitter|Instagram|devRant|LinkedIn|Hacker News",
+        true,
+    ),
+    (&["Media", "Music"], "Spotify|Deezer|Amazon Music", true),
+    (
+        &["Comms", "IM"],
+        r"Messenger|Telegram|Signal|WhatsApp|Rambox|Slack|Riot|Element|Discord|Nheko|NeoChat|Mattermost|^Texts$|^(Zoom|zoom\.us|Zoom\.exe|zoom)$|Zoom Workplace|Microsoft Teams",
+        false,
+    ),
+    (
+        &["Comms", "Email"],
+        "Gmail|Thunderbird|mutt|alpine|Superhuman",
+        false,
+    ),
+];
+
 /// Returns the default categorization classes
 pub fn default_classes() -> Vec<(CategoryId, CategorySpec)> {
-    vec![
-        (
-            vec!["Work".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "Google Docs|libreoffice|ReText".to_string(),
-                ignore_case: false,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Work".to_string(), "Programming".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "GitHub|Stack Overflow|BitBucket|Gitlab|vim|Spyder|kate|Ghidra|Scite"
-                    .to_string(),
-                ignore_case: false,
-                fields: None,
-            },
-        ),
-        (
-            vec![
-                "Work".to_string(),
-                "Programming".to_string(),
-                "ActivityWatch".to_string(),
-            ],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "ActivityWatch|aw-".to_string(),
-                ignore_case: true,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Work".to_string(), "Image".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "Gimp|Inkscape".to_string(),
-                ignore_case: false,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Work".to_string(), "Video".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "Kdenlive".to_string(),
-                ignore_case: false,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Work".to_string(), "Audio".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "Audacity".to_string(),
-                ignore_case: false,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Work".to_string(), "3D".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "Blender".to_string(),
-                ignore_case: false,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Media".to_string(), "Games".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "Minecraft|RimWorld".to_string(),
-                ignore_case: false,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Media".to_string(), "Video".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "YouTube|Plex|VLC".to_string(),
-                ignore_case: false,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Media".to_string(), "Social Media".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "reddit|Facebook|Twitter|Instagram|devRant".to_string(),
-                ignore_case: true,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Media".to_string(), "Music".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "Spotify|Deezer".to_string(),
-                ignore_case: true,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Comms".to_string(), "IM".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "Messenger|Telegram|Signal|WhatsApp|Rambox|Slack|Riot|Discord|Nheko"
-                    .to_string(),
-                ignore_case: false,
-                fields: None,
-            },
-        ),
-        (
-            vec!["Comms".to_string(), "Email".to_string()],
-            CategorySpec {
-                spec_type: "regex".to_string(),
-                regex: "Gmail|Thunderbird|mutt|alpine".to_string(),
-                ignore_case: false,
-                fields: None,
-            },
-        ),
-    ]
+    DEFAULT_RULES
+        .iter()
+        .map(|(name, regex, ignore_case)| {
+            (
+                name.iter().map(|s| s.to_string()).collect(),
+                CategorySpec {
+                    spec_type: "regex".to_string(),
+                    regex: regex.to_string(),
+                    ignore_case: *ignore_case,
+                    fields: None,
+                },
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -308,5 +246,55 @@ mod tests {
         assert_eq!(classes.len(), 1);
         assert_eq!(classes[0].0, vec!["Media".to_string(), "Video".to_string()]);
         assert_eq!(classes[0].1.regex, "YouTube|Plex");
+    }
+
+    /// The single-quoted strings in `source`, with `\\\\` read as one backslash.
+    fn js_strings(source: &str) -> Vec<String> {
+        source
+            .split('\'')
+            .skip(1)
+            .step_by(2)
+            .map(|s| s.replace("\\\\", "\\"))
+            .collect()
+    }
+
+    #[test]
+    fn default_classes_match_the_webui() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../aw-webui/src/util/classes.ts"
+        );
+        let source = match std::fs::read_to_string(path) {
+            Ok(source) => source.replace("\r\n", "\n"),
+            Err(e) if std::env::var_os("CI").is_none() => {
+                eprintln!("skipped, the aw-webui submodule is not checked out: {e}");
+                return;
+            }
+            Err(e) => panic!("{path}: {e}"),
+        };
+        let list = source
+            .split_once("defaultCategories: Category[] = [")
+            .and_then(|(_, rest)| rest.split_once("\n];"))
+            .expect("defaultCategories not found")
+            .0;
+
+        let webui: Vec<(CategoryId, String, bool)> = list
+            .split("name: [")
+            .skip(1)
+            .filter_map(|category| {
+                let (name, rest) = category.split_once(']').unwrap();
+                let (_, pattern) = rest.split_once("regex:")?;
+                Some((
+                    js_strings(name),
+                    js_strings(pattern).swap_remove(0),
+                    rest.contains("ignore_case: true"),
+                ))
+            })
+            .collect();
+        let ours: Vec<(CategoryId, String, bool)> = default_classes()
+            .into_iter()
+            .map(|(name, spec)| (name, spec.regex, spec.ignore_case))
+            .collect();
+        assert_eq!(ours, webui, "update DEFAULT_RULES from {path}");
     }
 }

@@ -750,4 +750,64 @@ mod tests {
         assert_eq!(result["window"]["duration"], serde_json::json!(3600.0));
         assert_eq!(result["browser"]["duration"], serde_json::json!(3600.0));
     }
+
+    /// ActivityWatch/aw-server-rust#1083: on a phone without saved categories the
+    /// widget and the alerts use these defaults, so they have to agree with the
+    /// dashboard.
+    #[test]
+    fn test_android_default_categories() {
+        use aw_datastore::Datastore;
+        use aw_models::{Bucket, Event, TimeInterval};
+        use serde_json::json;
+
+        for (app, package, expected) in [
+            (
+                "Netflix",
+                "com.netflix.mediaclient",
+                json!(["Media", "Video"]),
+            ),
+            (
+                "LinkedIn",
+                "com.linkedin.android",
+                json!(["Media", "Social Media"]),
+            ),
+            ("Zoom", "us.zoom.videomeetings", json!(["Comms", "IM"])),
+            ("Notion", "notion.id", json!(["Work"])),
+            // "vim" must not match inside "vimeo".
+            (
+                "Vimeo",
+                "com.vimeo.android.videoapp",
+                json!(["Uncategorized"]),
+            ),
+        ] {
+            let ds = Datastore::new_in_memory(false);
+            let bucket: Bucket = serde_json::from_value(
+                json!({"id": "android", "type": "t", "client": "t", "hostname": "h"}),
+            )
+            .unwrap();
+            ds.create_bucket(&bucket).unwrap();
+            let event: Event = serde_json::from_value(json!({
+                "timestamp": "2026-01-01T12:00:00Z",
+                "duration": 3600,
+                "data": {"app": app, "package": package, "classname": "x"},
+            }))
+            .unwrap();
+            ds.insert_events("android", &[event]).unwrap();
+            let query = build_android_canonical_events(&AndroidQueryParams {
+                base: QueryParamsBase {
+                    bid_browsers: vec![],
+                    classes: crate::classes::default_classes(),
+                    filter_classes: vec![],
+                    filter_afk: false,
+                    include_audible: false,
+                },
+                bid_android: "android".to_string(),
+            });
+            let day =
+                TimeInterval::new_from_string("2026-01-01T00:00:00Z/2026-01-02T00:00:00Z").unwrap();
+            let result = aw_query::query(&format!("{query}\nRETURN = events;"), &day, &ds).unwrap();
+            let events = serde_json::to_value(result).unwrap();
+            assert_eq!(events[0]["data"]["$category"], expected, "{app}");
+        }
+    }
 }

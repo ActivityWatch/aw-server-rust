@@ -37,8 +37,8 @@ pub struct ClassSetting {
 ///
 /// Accepts the payload the webui writes to `settings.classes`: a JSON array of
 /// `{name, rule, ...}` objects. `id` is optional (the webui assigns it in
-/// memory). `null`, missing fields, or unparseable JSON fall back to
-/// [`default_classes`].
+/// memory). `null` or unparseable JSON fall back to [`default_classes`]. For a
+/// single damaged category, see [`class_settings_from_json`].
 ///
 /// An empty array is a deliberate "no categories" save and yields no classes,
 /// matching the webui (`classesLookUnconfigured([])` is false there). Mapping
@@ -49,17 +49,59 @@ pub struct ClassSetting {
 /// server settings migration bug, ActivityWatch/activitywatch#1067) and decoded
 /// once more before parsing.
 pub fn classes_from_settings_json(value: &serde_json::Value) -> Vec<(CategoryId, CategorySpec)> {
-    let value = decode_maybe_double_encoded(value);
-    match value {
-        serde_json::Value::Null => default_classes(),
-        other => match serde_json::from_value::<Vec<ClassSetting>>(other) {
-            Ok(classes) => classes.into_iter().map(|c| (c.name, c.rule)).collect(),
-            Err(e) => {
-                log::warn!("Failed to parse settings.classes, using defaults: {:?}", e);
-                default_classes()
-            }
-        },
+    match class_settings_from_json(value) {
+        Some(classes) => classes.into_iter().map(|c| (c.name, c.rule)).collect(),
+        None => default_classes(),
     }
+}
+
+/// Like [`classes_from_settings_json`], with each category's `id` and `data`.
+/// `None` means that no categories were saved, so the defaults apply.
+///
+/// Each category is read on its own: one that cannot be read is left out, and
+/// does not replace all the others with the defaults.
+pub fn class_settings_from_json(value: &serde_json::Value) -> Option<Vec<ClassSetting>> {
+    match decode_maybe_double_encoded(value) {
+        serde_json::Value::Null => None,
+        serde_json::Value::Array(classes) => {
+            Some(classes.into_iter().filter_map(read_category).collect())
+        }
+        _ => {
+            log::warn!("settings.classes is not a list, using defaults");
+            None
+        }
+    }
+}
+
+/// Read one category. Repairs what earlier category editors saved
+/// (ActivityWatch/activitywatch#1355), the way aw-webui does in
+/// `repairCategorySettings`: `null` in names, and rules without a type.
+fn read_category(mut category: serde_json::Value) -> Option<ClassSetting> {
+    let has_regex = category["rule"]["regex"]
+        .as_str()
+        .is_some_and(|regex| !regex.is_empty());
+
+    if let Some(name) = category.get_mut("name").and_then(|n| n.as_array_mut()) {
+        let unnamed = name.last().is_some_and(|part| part.is_null());
+        if unnamed && !has_regex {
+            return None;
+        }
+        name.retain(|part| !part.is_null());
+        if unnamed {
+            name.push("Unnamed".into());
+        }
+    }
+    if let Some(rule) = category.get_mut("rule").and_then(|r| r.as_object_mut()) {
+        if !rule.contains_key("type") && has_regex {
+            rule.insert("type".to_string(), "regex".into());
+        }
+        rule.retain(|_, value| !value.is_null());
+        rule.entry("type").or_insert_with(|| "none".into());
+    }
+
+    serde_json::from_value(category)
+        .map_err(|e| log::warn!("Ignoring a category that cannot be read: {e}"))
+        .ok()
 }
 
 /// Parse `settings.classes` from the raw datastore/HTTP body string.
@@ -281,6 +323,36 @@ mod tests {
             work_regex(&classes_from_settings_json(&json!({"name": "Work"}))),
             work_regex(&defaults)
         );
+    }
+
+    #[test]
+    fn a_damaged_category_keeps_the_others() {
+        let value = json!([
+            {"id": 0, "name": ["Deep Work"], "rule": {"type": "regex", "regex": "Editor"}},
+            {"name": ["Null type"], "rule": {"type": null}},
+            {"name": ["No type"], "rule": {}},
+            {"name": ["Untyped"], "rule": {"regex": "x", "ignore_case": null}},
+            {"name": [null, "Programming"], "rule": {"type": "regex", "regex": "vim"}},
+            {"name": ["Work", null], "rule": {"type": "regex", "regex": "y"}},
+            {"name": [null], "rule": {"type": "none"}},
+            {"name": "not a list", "rule": {"type": "none"}},
+            {"name": ["No rule"]},
+            null,
+        ]);
+        let read: Vec<_> = classes_from_settings_json(&value)
+            .into_iter()
+            .map(|(name, rule)| (name.join(" > "), rule.spec_type))
+            .collect();
+        let expected = [
+            ("Deep Work", "regex"),
+            ("Null type", "none"),
+            ("No type", "none"),
+            ("Untyped", "regex"),
+            ("Programming", "regex"),
+            ("Work > Unnamed", "regex"),
+        ]
+        .map(|(name, rule)| (name.to_string(), rule.to_string()));
+        assert_eq!(read, expected);
     }
 
     #[test]

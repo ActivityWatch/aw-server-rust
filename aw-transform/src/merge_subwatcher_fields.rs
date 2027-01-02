@@ -29,6 +29,9 @@ type Overlap<'a> = (&'a Event, DateTime<Utc>, DateTime<Utc>, DateTime<Utc>);
 /// start wins (ties: the one ending last), so a later transition is not
 /// smeared backward by an older, longer pulse. Adjacent segments with equal
 /// data are collapsed.
+///
+/// A base event without a duration is kept as one event, with the fields of the
+/// subwatcher event that covers that instant.
 pub fn merge_subwatcher_fields(
     base_events: Vec<Event>,
     subwatcher_events: Vec<Event>,
@@ -73,6 +76,23 @@ pub fn merge_subwatcher_fields(
             }
             endings.pop();
             active.remove(&index);
+        }
+
+        if base_start == base_end {
+            // There is no slice to split. `active` has the subs that cover this instant, by start.
+            let mut base = base;
+            let newest = active.last().map(|&i| sub_sorted[i].0.timestamp);
+            let best = active
+                .iter()
+                .rev()
+                .map(|&i| (i, sub_sorted[i]))
+                .take_while(|(_, (sub, _))| Some(sub.timestamp) == newest)
+                .max_by_key(|&(i, (_, sub_end))| (sub_end, Reverse(i)));
+            if let Some((_, (sub, _))) = best {
+                copy_fields(sub, &mut base, keys, conflict);
+            }
+            by_base[base_index].push(base);
+            continue;
         }
 
         // In ascending sub_sorted order.
@@ -143,14 +163,7 @@ pub fn merge_subwatcher_fields(
             enriched.timestamp = start;
             enriched.duration = end - start;
             if let Some(sub) = best {
-                for key in keys {
-                    if let Some(value) = sub.data.get(key) {
-                        if conflict == "base_wins" && enriched.data.contains_key(key) {
-                            continue;
-                        }
-                        enriched.data.insert(key.clone(), value.clone());
-                    }
-                }
+                copy_fields(sub, &mut enriched, keys, conflict);
             }
 
             match segments.last_mut() {
@@ -167,6 +180,17 @@ pub fn merge_subwatcher_fields(
     }
 
     Ok(by_base.into_iter().flatten().collect())
+}
+
+fn copy_fields(sub: &Event, event: &mut Event, keys: &[String], conflict: &str) {
+    for key in keys {
+        if let Some(value) = sub.data.get(key) {
+            if conflict == "base_wins" && event.data.contains_key(key) {
+                continue;
+            }
+            event.data.insert(key.clone(), value.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +294,36 @@ mod tests {
         assert_eq!(r[0].data["project"], json!("alpha"));
         assert_eq!(r[1].data["project"], json!("beta"));
         assert_eq!(total(&r), m(60));
+    }
+
+    #[test]
+    fn test_base_without_duration() {
+        let zero = Duration::zero();
+        let project = |base: Event, sub: &[Event], conflict: &str| {
+            let r =
+                merge_subwatcher_fields(vec![base], sub.to_vec(), &keys(&["project"]), conflict)
+                    .unwrap();
+            assert_eq!(r.len(), 1);
+            assert_eq!(r[0].duration, zero);
+            r[0].data.get("project").cloned()
+        };
+        let at = |start| ev(start, zero, json!({"app": "vim"}));
+        let sub = [
+            ev(m(0), m(40), json!({"project": "long"})),
+            ev(m(10), m(20), json!({"project": "late"})),
+            ev(m(10), m(5), json!({"project": "late but short"})),
+            ev(m(12), zero, json!({"project": "instant"})),
+        ];
+        assert_eq!(project(at(m(5)), &sub, "base_wins"), Some(json!("long")));
+        // One that starts at the instant covers it, one that ends there doesn't
+        assert_eq!(project(at(m(10)), &sub, "base_wins"), Some(json!("late")));
+        assert_eq!(project(at(m(12)), &sub, "base_wins"), Some(json!("late")));
+        assert_eq!(project(at(m(30)), &sub, "base_wins"), Some(json!("long")));
+        assert_eq!(project(at(m(40)), &sub, "base_wins"), None);
+
+        let own = ev(m(5), zero, json!({"project": "own"}));
+        assert_eq!(project(own.clone(), &sub, "base_wins"), Some(json!("own")));
+        assert_eq!(project(own, &sub, "sub_wins"), Some(json!("long")));
     }
 
     #[test]

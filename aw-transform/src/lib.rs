@@ -40,6 +40,9 @@ mod chunk;
 #[allow(deprecated)]
 pub use chunk::chunk_events_by_key;
 
+mod simplify;
+pub use simplify::simplify_string;
+
 mod sort;
 pub use sort::{sort_by_duration, sort_by_timestamp};
 

@@ -1,0 +1,73 @@
+name: Rerun macOS jobs without a runner
+
+# The ActivityWatch organization has 5 macOS runners. GitHub gives up on a job that
+# waited 15 minutes for one and marks the run as failed, although nothing was tested.
+# Rerun those jobs, at most twice. A run in which any job really failed is left alone.
+# This checks out no code; it only reads the state of runs, jobs and pull requests.
+
+on:
+  workflow_run:
+    workflows: [ Build ]
+    types: [ completed ]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  rerun:
+    name: Rerun
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { actions, checks, pulls, repos } = github.rest;
+
+            const { data: { jobs } } = await actions.listJobsForWorkflowRun({
+              ...context.repo, run_id: run.id, per_page: 100,
+            });
+            const unsuccessful = jobs.filter(job => !['success', 'skipped'].includes(job.conclusion));
+            for (const job of unsuccessful) {
+              const { data: annotations } = await checks.listAnnotations({
+                ...context.repo, check_run_id: job.id,
+              });
+              if (!annotations.some(a => a.message.includes('was not acquired by Runner'))) {
+                core.info(`Not rerunning: "${job.name}" ended as ${job.conclusion} for another reason.`);
+                return;
+              }
+            }
+            if (!unsuccessful.length) {
+              core.info('Not rerunning: no failed job found.');
+              return;
+            }
+
+            // A rerun joins the concurrency group of its branch, where it would cancel or
+            // replace a newer build. So only rerun the newest run of the current commit.
+            let head;
+            if (run.event === 'pull_request') {
+              const { data: open } = await pulls.list({
+                ...context.repo, state: 'open', head: `${run.head_repository?.owner.login}:${run.head_branch}`,
+              });
+              head = open.find(pull => !pull.draft)?.head.sha;
+            } else {
+              head = (await repos.getBranch({ ...context.repo, branch: run.head_branch })).data.commit.sha;
+            }
+            // Read last and by branch, so that a build of a commit pushed just now is seen too.
+            const { data: { workflow_runs: sameBranch } } = await actions.listWorkflowRuns({
+              ...context.repo, workflow_id: run.workflow_id, event: run.event, branch: run.head_branch,
+            });
+            const newer = sameBranch.some(other => other.run_number > run.run_number
+              && other.head_repository?.id === run.head_repository?.id);
+            if (head !== run.head_sha || newer) {
+              core.info('Not rerunning: there is a newer commit or run, or no open pull request that is ready.');
+              return;
+            }
+
+            await actions.reRunWorkflowFailedJobs({ ...context.repo, run_id: run.id });
+            core.notice(`Rerunning ${unsuccessful.map(job => job.name).join(', ')} of ${run.html_url}`);

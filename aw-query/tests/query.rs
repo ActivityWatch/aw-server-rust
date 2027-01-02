@@ -1434,6 +1434,23 @@ mod query_tests {
         assert_eq!(events[0].data.get("file").unwrap(), &json!("src/main.rs"));
         assert_eq!(events[1].data.get("file").unwrap(), &json!("base.rs"));
 
+        // An event without a duration gets the fields too
+        let code = r#"
+            web = query_bucket("editor-testid");
+            return merge_subwatcher_fields(query_bucket("instant-testid"), web, ["project"]);"#;
+        let instant_bucket = Bucket {
+            id: "instant-testid".to_string(),
+            ..editor_bucket.clone()
+        };
+        ds.create_bucket(&instant_bucket).unwrap();
+        let instant_event = Event::new(now, Duration::zero(), json_map! {"app": json!("Firefox")});
+        ds.insert_events("instant-testid", &[instant_event])
+            .unwrap();
+        let result: DataType = aw_query::query(code, &interval, &ds).unwrap();
+        let events: Vec<Event> = Vec::try_from(&result).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data.get("project").unwrap(), &json!("gptme"));
+
         // An invalid conflict policy is a query error, not a panic
         let code = format!(
             r#"
@@ -1442,6 +1459,33 @@ mod query_tests {
             BUCKET_ID
         );
         assert!(aw_query::query(&code, &interval, &ds).is_err());
+    }
+
+    #[test]
+    fn test_simplify_window_titles() {
+        let ds = setup_datastore_with_bucket();
+        let interval = TimeInterval::new_from_string(TIME_INTERVAL).unwrap();
+        let now = chrono::Utc::now();
+        let events: Vec<Event> = ["Facebook", "(2) Facebook"]
+            .iter()
+            .enumerate()
+            .map(|(i, title)| Event {
+                id: None,
+                timestamp: now + Duration::seconds(i as i64),
+                duration: Duration::seconds(1),
+                data: json_map! {"app": json!("Firefox"), "title": json!(title)},
+            })
+            .collect();
+        ds.insert_events(BUCKET_ID, &events).unwrap();
+        let code = format!(
+            r#"events = simplify_window_titles(query_bucket("{BUCKET_ID}"), "title");
+            return merge_events_by_keys(events, ["title"]);"#
+        );
+        let result = aw_query::query(&code, &interval, &ds).unwrap();
+        let events: Vec<Event> = Vec::try_from(&result).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data.get("title").unwrap(), &json!("Facebook"));
+        assert_eq!(events[0].duration, Duration::seconds(2));
     }
 
     #[test]

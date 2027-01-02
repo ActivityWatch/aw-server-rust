@@ -104,6 +104,13 @@ pub fn fill_env(env: &mut VarEnv) {
         ),
     );
     env.insert(
+        "simplify_window_titles".to_string(),
+        DataType::Function(
+            "simplify_window_titles".to_string(),
+            qfunctions::simplify_window_titles,
+        ),
+    );
+    env.insert(
         "split_url_events".to_string(),
         DataType::Function("split_url_events".to_string(), qfunctions::split_url_events),
     );
@@ -651,6 +658,23 @@ mod qfunctions {
             filtered_tagged_events.push(DataType::Event(event));
         }
         Ok(DataType::List(filtered_tagged_events))
+    }
+
+    pub fn simplify_window_titles(
+        args: Vec<DataType>,
+        _env: &VarEnv,
+        _ds: &Datastore,
+    ) -> Result<DataType, QueryError> {
+        // typecheck
+        validate::args_length(&args, 2)?;
+        let mut args = args.into_iter();
+        let events: Vec<Event> = args.next().unwrap().try_into()?;
+        let key: String = args.next().unwrap().try_into()?;
+
+        let simplified = aw_transform::simplify_string(events, &key);
+        Ok(DataType::List(
+            simplified.into_iter().map(DataType::Event).collect(),
+        ))
     }
 
     pub fn split_url_events(

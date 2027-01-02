@@ -31,6 +31,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        submodules: true  # a test compares the default categories with aw-webui
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable
     - name: Cache cargo build
@@ -156,6 +158,8 @@ jobs:
     timeout-minutes: 25
     steps:
     - uses: actions/checkout@v7
+      with:
+        submodules: true  # a test compares the default categories with aw-webui
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable
     - name: Cache cargo build

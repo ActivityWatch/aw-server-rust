@@ -61,6 +61,11 @@ lexer! {
         Token::String(text.to_owned()[1..text.len()-1].replace("\\\"", "\"")),
         text
     ),
+    // Single quotes work the same way, as they do in aw-server (Python)
+    r#"'([^']|(\\'))*'"# => (
+        Token::String(text.to_owned()[1..text.len()-1].replace("\\'", "'")),
+        text
+    ),
     r#"[0-9]+[\.]?[0-9]*"# => {
         let tok = match text.parse() {
             Ok(n) => Token::Number(n),

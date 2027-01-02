@@ -58,10 +58,13 @@ jobs:
             } else {
               head = (await repos.getBranch({ ...context.repo, branch: run.head_branch })).data.commit.sha;
             }
-            const { data: { workflow_runs: sameCommit } } = await actions.listWorkflowRuns({
-              ...context.repo, workflow_id: run.workflow_id, event: run.event, head_sha: run.head_sha,
+            // Read last and by branch, so that a build of a commit pushed just now is seen too.
+            const { data: { workflow_runs: sameBranch } } = await actions.listWorkflowRuns({
+              ...context.repo, workflow_id: run.workflow_id, event: run.event, branch: run.head_branch,
             });
-            if (head !== run.head_sha || sameCommit.some(other => other.run_number > run.run_number)) {
+            const newer = sameBranch.some(other => other.run_number > run.run_number
+              && other.head_repository?.id === run.head_repository?.id);
+            if (head !== run.head_sha || newer) {
               core.info('Not rerunning: there is a newer commit or run, or no open pull request that is ready.');
               return;
             }

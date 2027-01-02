@@ -180,6 +180,22 @@ fn serialize_classes(classes: &[ClassRule]) -> String {
                 "\"regex\": \"{}\"",
                 escape_doublequote(&category_spec.regex)
             ));
+            if let Some(keys) = category_spec
+                .select_keys
+                .as_ref()
+                .filter(|keys| !keys.is_empty())
+            {
+                let keys = keys
+                    .iter()
+                    .map(|key| format!("\"{}\"", escape_doublequote(key)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                spec_parts.push(format!("\"select_keys\": [{keys}]"));
+            }
+        }
+
+        if let Some(priority) = category_spec.priority.or(category_spec.weight) {
+            spec_parts.push(format!("\"priority\": {priority}"));
         }
 
         // Always include ignore_case field
@@ -466,7 +482,7 @@ mod tests {
                         spec_type: "regex".to_string(),
                         regex: r#"say "hi""#.to_string(),
                         ignore_case: false,
-                        fields: None,
+                        ..CategorySpec::default()
                     },
                 )],
                 filter_classes: vec![],
@@ -536,7 +552,7 @@ mod tests {
                     spec_type: "regex".to_string(),
                     regex: "Google Docs".to_string(),
                     ignore_case: false,
-                    fields: None,
+                    ..CategorySpec::default()
                 },
             ),
             (
@@ -545,7 +561,7 @@ mod tests {
                     spec_type: "regex".to_string(),
                     regex: "GitHub|vim".to_string(),
                     ignore_case: true,
-                    fields: None,
+                    ..CategorySpec::default()
                 },
             ),
         ];
@@ -573,6 +589,70 @@ mod tests {
             serialize_classes(&classes),
             r#"[[["Remote"], {"type": "regex", "regex": "", "fields": {"app": "mstsc\.exe", "title": "say \"hi\""}, "ignore_case": false}]]"#
         );
+    }
+
+    #[test]
+    fn test_android_category_rules_from_settings() {
+        use aw_datastore::Datastore;
+        use aw_models::{Bucket, Event, TimeInterval};
+        use serde_json::json;
+
+        let ds = Datastore::new_in_memory(false);
+        ds.create_bucket(
+            &serde_json::from_value::<Bucket>(json!({
+                "id": "android", "type": "t", "client": "t", "hostname": "h"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let events: Vec<Event> = serde_json::from_value(json!([
+            {"timestamp": "2026-01-01T10:00:00Z", "duration": 60,
+             "data": {"app": "Google Maps", "package": "com.google.android.apps.maps"}},
+            {"timestamp": "2026-01-01T10:01:00Z", "duration": 60,
+             "data": {"app": "YouTube"}},
+            {"timestamp": "2026-01-01T10:02:00Z", "duration": 60,
+             "data": {"app": "Vimeo"}}
+        ]))
+        .unwrap();
+        ds.insert_events("android", &events).unwrap();
+
+        let classes = crate::classes::classes_from_settings_json(&json!([
+            {"name": ["Search"], "rule": {"type": "regex", "regex": "google", "select_keys": ["app"]}},
+            {"name": ["Media", "Video"], "rule": {"type": "regex", "regex": "YouTube|Vimeo"}},
+            {"name": ["Focus"], "rule": {"type": "regex", "regex": "YouTube", "priority": 50, "weight": -1}},
+            {"name": ["Editing"], "rule": {"type": "regex", "regex": "Vimeo", "weight": 50, "select_keys": []}}
+        ]));
+        let params = AndroidQueryParams {
+            base: QueryParamsBase {
+                bid_browsers: vec![],
+                classes,
+                filter_classes: vec![],
+                filter_afk: false,
+                include_audible: false,
+            },
+            bid_android: "android".to_string(),
+        };
+        let query = format!(
+            "{}\nRETURN = events;",
+            build_android_canonical_events(&params)
+        );
+        let interval =
+            TimeInterval::new_from_string("2026-01-01T10:00:00Z/2026-01-01T11:00:00Z").unwrap();
+        let result =
+            serde_json::to_value(aw_query::query(&query, &interval, &ds).unwrap()).unwrap();
+        let events = result.as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        for (app, category) in [
+            ("Google Maps", "Uncategorized"),
+            ("YouTube", "Focus"),
+            ("Vimeo", "Editing"),
+        ] {
+            let event = events
+                .iter()
+                .find(|event| event["data"]["app"] == app)
+                .unwrap();
+            assert_eq!(event["data"]["$category"], json!([category]), "{app}");
+        }
     }
 
     #[test]
@@ -606,7 +686,7 @@ mod tests {
                 spec_type: "regex".to_string(),
                 regex: "test".to_string(),
                 ignore_case: false,
-                fields: None,
+                ..CategorySpec::default()
             },
         )];
 
